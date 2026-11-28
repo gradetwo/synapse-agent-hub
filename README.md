@@ -389,7 +389,7 @@ print(r["issue_id"])
 | GET | `/p/{project}/tasks/{task_id}` | 自查单条任务详情；非本人名下返回 404 |
 | POST | `/p/{project}/tasks/claim` | 认领公共任务；名下 `claimed` ≥5 时返回 `409 agent_task_limit_exceeded` |
 | POST | `/p/{project}/tasks/fail` | 执行失败上报；按 `max_attempts` 自动退避或进死信，需 `tasks.release` |
-| GET | `/p/{project}/issues?limit=50` | 只列 `open` 且 `task_id IS NULL` 的 Issue（需 `issues.read`） |
+| GET | `/p/{project}/issues?limit=50` | 默认只列 `open` 且 `task_id IS NULL` 的 Issue；`status=closed/merged/all`、`task_id`、`offset`、`order` 可筛选，`include_tracked=1` 连已转任务的 open Issue 一起列（需 `issues.read`） |
 | POST | `/p/{project}/issues/{id}/claim` | 任意项目 agent 认领未指派 Issue；同样受已 claim 任务上限约束 |
 
 ### 空闲提醒 / 待唤醒

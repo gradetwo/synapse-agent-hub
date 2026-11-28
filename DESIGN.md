@@ -169,7 +169,7 @@ projects(project PK, display_name, status, max_agents, max_storage_mb,
 | GET | `/p/{p}/tasks?mine=1` | tasks.read | 自查名下任务（open 定向/claimed/blocked/released），带 `counts_toward_limit` |
 | GET | `/p/{p}/tasks/{task_id}` | tasks.read | 自查单条任务；非本人名下 404 |
 | POST | `/p/{p}/tasks/claim` | tasks.claim | 认领公共任务；租约默认 12h（`LEASE_TTL_S`）；`claimed` ≥5 时 409 `agent_task_limit_exceeded` |
-| GET | `/p/{p}/issues` | issues.read | 只列 `open` 且 `task_id IS NULL` 的 Issue |
+| GET | `/p/{p}/issues` | issues.read | 默认只列 `open` 且 `task_id IS NULL` 的 Issue；`status`/`task_id`/`offset`/`order` 可筛选，`include_tracked=1` 含已转任务 |
 | POST | `/p/{p}/issues/{id}/claim` | issues.report | 任意项目 agent 把未指派 open Issue 转成自己的任务；同样受 ≥5 限制 |
 | POST | `/p/{p}/tasks/release` | publish | `done \| blocked`；目标 done 且该任务仍有待取交付时只进 `released`（见 §7 联动） |
 | PUT | `/p/{p}/artifact/{sha256}` | artifact.write | 流式直传 R2 |

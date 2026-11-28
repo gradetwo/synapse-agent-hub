@@ -172,7 +172,7 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     status: "ga",
     audience: "both",
     title: "Issue 与任务联动",
-    summary: "任务 release/done 自动关闭关联 Issue；重开任务时恢复；关闭/重开追加 issue.closed/issue.reopened 事件。",
+    summary: "建单带 issue_id 会先把 Issue 标为 task_id（待认领列表不再重复出现）；任务 release/done 自动关闭关联 Issue，重开任务时恢复，并追加 issue.closed/issue.reopened 事件。",
     event: "issue.closed",
   },
   {

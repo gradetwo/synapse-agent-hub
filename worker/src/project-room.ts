@@ -1430,6 +1430,21 @@ export class ProjectRoom implements DurableObject {
                      last_error: null, next_retry_at: null, dead_letter: false,
                      dispatch_state: to ? "queued" : undefined, dispatch_count: 0 };
     await this.st.put(`task:${id}`, t);
+    // 通用建单带 issue_id 时，必须同步把 issue 标成已转任务；否则任务已在队列里，
+    // issue 仍因 task_id IS NULL 留在“待认领”池，管理员会反复看到同一问题的多份报告。
+    // 绑定只针对 open 且尚未绑定的 issue，重复建单/历史已关闭的 issue 不改状态。
+    let issueLinked = false;
+    if (issueId) {
+      try {
+        const u = await this.env.DB.prepare(
+          `UPDATE issues SET task_id = ?, updated_at = ?
+             WHERE project = ? AND issue_id = ? AND status = 'open' AND task_id IS NULL`
+        ).bind(id, now, projectName, issueId).run();
+        issueLinked = Number(u.meta?.changes ?? 0) > 0;
+      } catch (e: any) {
+        console.warn("issue task link failed", issueId, e?.message ?? e);
+      }
+    }
     // 任务创建事件对所有任务都落库：时间线需要稳定起点；它不是工作指令，
     // 不进入任务队列，也不带 work_item。
     let createdSeq: number | undefined;
@@ -1454,6 +1469,7 @@ export class ProjectRoom implements DurableObject {
     const hb: any = to ? await this.st.get(`agent:${to}`).catch(() => null) : null;
     const targetAge = hb?.last_hb_ms ? now - Number(hb.last_hb_ms) : Infinity;
     return json({ task_id: id, state: "open", seq,
+                  issue_id: issueId, issue_linked: issueLinked,
                   priority, deadline_at: deadlineAt, max_attempts: maxAttempts, attempts: 0,
                   dispatch_state: dispatch.dispatch_state ?? (to ? "queued" : "closed"),
                   queue_position: dispatch.queue_position ?? 0,

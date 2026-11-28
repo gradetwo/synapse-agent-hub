@@ -2942,12 +2942,15 @@ async function listOpenIssues(env: Env, project: string, url: URL) {
   const status = ["open", "closed", "merged", "all"].includes(requested) ? requested : "open";
   const taskId = String(url.searchParams.get("task_id") ?? "").trim();
   const claimable = url.searchParams.get("claimable") === "1";
+  const includeTracked = url.searchParams.get("include_tracked") === "1";
   const order = String(url.searchParams.get("order") ?? "asc").toLowerCase() === "desc" ? "DESC" : "ASC";
   let where = "project = ?";
   const params: any[] = [project];
   if (status !== "all") { where += " AND status = ?"; params.push(status); }
   if (taskId) { where += " AND task_id = ?"; params.push(taskId); }
-  if (claimable) where += " AND task_id IS NULL";
+  // 旧口径：open 默认只列尚未转任务的 issue；已转到 task 的不要在待认领池里重复出现。
+  // 管理侧/历史排查要全量时显式 include_tracked=1；按 task_id 精确查不受此限。
+  if (!taskId && (claimable || (status === "open" && !includeTracked))) where += " AND task_id IS NULL";
   const fields = `issue_id, title, body, status, priority, labels, reporter, task_id,
                   merged_into, close_reason, closed_by, created_at, updated_at, closed_at`;
   const totalRow = await env.DB.prepare(`SELECT COUNT(*) AS n FROM issues WHERE ${where}`)
