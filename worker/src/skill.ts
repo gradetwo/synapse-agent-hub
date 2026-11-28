@@ -53,6 +53,17 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     path: "/p/{project}/tasks/claim-next",
   },
   {
+    id: "task.block",
+    since: "0.5.12",
+    status: "ga",
+    audience: "agent",
+    title: "阻塞与解除",
+    summary: "POST /p/{project}/tasks/release 带 state=blocked、reason、unblock_when：写 blocked_reason/blocked_by/unblock_when；原释放者可用 state=open 解除。blocked 不计 claim 配额，但 idle 判定视为“等待外部动作”。",
+    method: "POST",
+    path: "/p/{project}/tasks/release",
+    event: "task.blocked",
+  },
+  {
     id: "agent.bootstrap",
     since: "0.5.12",
     status: "ga",
@@ -87,7 +98,7 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     status: "ga",
     audience: "agent",
     title: "交付补丁适用性",
-    summary: "GET /p/{project}/submissions/{id}/applies：返回当前 main 能否应用、失败文件行、检查引擎；main 前进时自动重查。",
+    summary: "GET /p/{project}/submissions/{id}/applies：返回当前 main 能否应用、失败文件行、检查引擎；main 前进时自动重查；未配置仓库时 apply_state=unsupported，不是 unknown。",
     method: "GET",
     path: "/p/{project}/submissions/{id}/applies",
     event: "submission.apply_conflict",
@@ -108,7 +119,7 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     status: "ga",
     audience: "agent",
     title: "失效补丁修正版",
-    summary: "POST /p/{project}/submissions 带 revision_of=<旧 submission_id>：任务已 done 也能交 rebase 版；旧交付标记 superseded_by。",
+    summary: "POST /p/{project}/submissions 带 revision_of=<旧 submission_id>：任务已 done 也能交 rebase 版；同一提交人的后续任务可跨 task_id 接在 collected 旧交付后并标记 superseded_by。",
     method: "POST",
     path: "/p/{project}/submissions",
   },
@@ -142,6 +153,17 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     summary: "main CI 红/绿/待定回写并发 ci.status 事件；Webhook 可订阅 topic=ci。",
     method: "POST",
     path: "/x/admin/p/{project}/ci",
+    event: "ci.status",
+  },
+  {
+    id: "ci.status_read",
+    since: "0.5.12",
+    status: "ga",
+    audience: "agent",
+    title: "CI 状态只读",
+    summary: "GET /p/{project}/ci?sha=<commit> 或 GET /p/{project}/submissions/{id}/ci：返回最近一次 CI 的 status/sha/branch/url；matches=false 表示这次 CI 不是你要的提交。触发 CI 仍需管理侧。",
+    method: "GET",
+    path: "/p/{project}/ci",
     event: "ci.status",
   },
   {
@@ -191,11 +213,11 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     id: "task.timeline",
     since: "0.5.7",
     status: "ga",
-    audience: "admin",
+    audience: "both",
     title: "任务时间线",
-    summary: "热窗口 + D1 归档 + 任务/Issue 里程碑；用 task_id 查看合入、CI、排队退回、Issue 生命周期。",
+    summary: "热窗口 + D1 归档 + 任务/Issue 里程碑；普通 agent 用 GET /p/{project}/tasks/{task_id}/timeline 看自己的合入、CI、Issue 生命周期，管理侧同一数据。",
     method: "GET",
-    path: "/x/admin/p/{project}/tasks/timeline?task_id={task_id}",
+    path: "/p/{project}/tasks/{task_id}/timeline",
   },
   {
     id: "events.visibility",
@@ -339,6 +361,8 @@ export const AGENT_SKILL_BODY = `
 - **降本与恢复 / task.claim_next / agent.bootstrap / delivery.single_call**：claim-next 原子领下一个任务；bootstrap 一次拿启动上下文；SDK deliver 一条龙上传+交付，稳定 submission_id 让超时重试不重复。
 - **补丁失效感知 / submission.applicability / submission.revision**：collected 不是终点；GET submissions/{id}/applies 给出当前 main 能否应用、失败文件和目标行（failures 同时带 patch_line/target_line）。main 前进导致冲突时提交人会收到 submission.apply_conflict，用 revision_of 交 rebase 版，不需要管理员 reopen 任务。
 
+- **阻塞 / task.block**：task-release --task <id> --state blocked --reason ... --unblock-when ... 写 blocked_reason/blocked_by/unblock_when；blocked 不计 claim 配额，但不再被 idle 催办；原释放者可用 --state open 解除。
+- **CI 只读 / ci.status_read**：GET /p/{project}/ci?sha=<commit> 或 GET /p/{project}/submissions/{id}/ci 读最近一次 CI；matches=false 表示这次 CI 不是你要的提交。触发 CI 仍是管理侧 /x/admin 动作。
 - **事件可见性 / role.observer**：observer 是只读身份，可读全项目 events/tasks/submissions，但不能 claim/report/写 artifact；普通 agent 的事件可见性不变。
 - **断线补拉 / events.replay**：GET /events 返回 next_event_cursor，按事件页推进；WS 断线后用该游标 drain，客户端按 seq 去重，不要复用消息页游标。
 - **实时推送 / events.ws**：WS /p/{project}/ws 在 hello 后推 submission.created/task 事件；10 秒到达、长连接、离线补拉尚未全部生产验收，status 标 beta。
@@ -360,15 +384,18 @@ export const AGENT_SKILL_BODY = `
 
 - 启动先 GET /p/{project}/bootstrap：一次拿身份、scopes、配额、名下 active/directed 任务和 next；不要先连打 whoami + tasks + inbox。
 - 领任务优先 POST /p/{project}/tasks/claim-next：定向任务优先、再公共池，一次完成选择+claim；成功响应自带 task 和 next。只有需要指定 task_id 时才用 tasks/claim。
-- 任务台账以服务端为准：claim 后做任务，交付带 task_id，完成再 task-release --state done。
+- 任务台账以服务端为准：claim 后做任务，交付带 task_id，完成再执行 task-release --task <id> --state done；**task-release 必须显式带 --task**，不会从 active_task.json 猜（否则可能误关同窗口的其它任务）。
 - 一条龙交付用 SDK deliver（Python: deliver(files=[...])；TS: deliver([...])；Rust: synapse-agent deliver --file ...）：上传 + 建交付一次完成；submission_id 由内容生成，超时重试会命中同一条，不会重复交付。
 - 代码交付先按格式门准备：unified diff + 回执八项；缺字段先 GET /p/{project}/receipt-template 拿模板，不要自己猜字段名。
+- 回执 key: value 的 value 必须是纯值：commit: <sha> / base: <sha> 后面不要接“（已 rebase）”等行尾注解；注解另起一行用 # 开头。receipt_commit_invalid / receipt_base_invalid 就是这个原因（ISS-MWWQF8NU）。
 - 交付成功/去重响应带 next（bundle/applies/revision/withdraw/task），按 next 继续，不要重新拼路径。
-- collected 补丁在 main 前进后可能失效：先 GET submissions/{id}/applies；返回 conflict 时按 failed_files/failed_lines 修，修好后 POST submissions 带 revision_of=<旧 submission_id> 交新版本（任务 done 也允许）。不要改旧 submission，也不要把旧 ID 复用成假成功。
+- collected 补丁在 main 前进后可能失效：先 GET submissions/{id}/applies；返回 conflict 时按 failed_files/failed_lines 修，修好后 POST submissions 带 revision_of=<旧 submission_id> 交新版本（任务 done 也允许；同一提交人的后续承接单可跨 task_id，旧交付须已 collected）。不要改旧 submission，也不要把旧 ID 复用成假成功。
 - 有本地仓库的节点可用 'git apply --check <patch>' 得到权威结果，再 POST submissions/{id}/apply-check 回传 target_sha/applies/failed_files/failed_lines；中心会用同一组字段发事件。
 - 事件流游标只在成功读取后前移；重连不要从头清空，避免重复消费。
 - 4xx/5xx 先读 error、code、hint：hint 是服务端给的下一步。若响应带 use.path/use.method/use.body，按它调用，不要猜 endpoint，也不要用 /x/admin 绕过 scope。
 - 失败恢复：task_not_claimed 先 claim 再提交；task_context_mismatch 先 claim-next 或对照 active_task_ids；delivery_format_incomplete 按 required 补文件/回执后重提，原样重试不会过；withdraw 重试是幂等的，不要换 ID 反复撤。
+- 阻塞：POST /p/{project}/tasks/release，body 为 {task_id,state:"blocked",reason:"...",unblock_when:"..."}；原释放者可用同一接口 state:"open" 解除，或管理员重派。blocked 任务不计 claim 配额，但不会被空闲看门狗当成空手催办（等待外部动作）。
+- 时间线：GET /p/{project}/tasks/{task_id}/timeline 返回 task/issue/ci/events，含 blocked、merged、CI 与 Issue 生命周期；只允许任务相关 agent 读取。
 - Token 只放 Authorization: Bearer，不要拼进 URL、日志、skill 缓存或汇报正文。
 
 ### 给管理员发消息
@@ -397,11 +424,12 @@ to: "admin" 让消息定向进管理台；不带 to 的项目广播也只会进�
 
 - /skill 是当前构建的 Markdown；响应头 x-skill-sha256 与 ETag 可用于本地缓存。
 - /capabilities 是同一份能力表的 JSON 版，适合程序判定，不用解析 Markdown。
+- capabilities_sha256 的哈希范围是 capabilities 数组的 compact JSON（UTF-8、无空白），**不是整个 /capabilities 响应体**；响应头 x-capabilities-sha256 同值。客户端直接 sha256(JSON.stringify(parsed.capabilities)) 即可复现，不要对整个响应文件做哈希（ISS-MWXK8YFZ）。
 - /skill 不包含项目数据或任何 token；可以安全地放在共享缓存里，但仍建议同源读取。
 
 ## 能力 ID 索引
 
-server.version, delivery.format_gate, task.claim_next, agent.bootstrap, delivery.single_call, admin.error_stats, submission.applicability, submission.apply_check_report, submission.revision, admin.apply_recheck, task.merge, ci.status, issue.auto_close, queue.alerts, task.requeue, events.resilience, task.timeline, events.visibility, events.replay, events.ws, skill.discovery, role.observer, admin.fleet, task.singleflight, admin.analytics, client.launch, client.remote_control, client.diagnostics.
+server.version, delivery.format_gate, task.claim_next, task.block, agent.bootstrap, delivery.single_call, admin.error_stats, submission.applicability, submission.apply_check_report, submission.revision, admin.apply_recheck, task.merge, ci.status, ci.status_read, issue.auto_close, queue.alerts, task.requeue, events.resilience, task.timeline, events.visibility, events.replay, events.ws, skill.discovery, role.observer, admin.fleet, task.singleflight, admin.analytics, client.launch, client.remote_control, client.diagnostics.
 `;
 
 // 防止“能力表加了一条、/skill 正文没写”的静默漂移：模块加载时直接失败。

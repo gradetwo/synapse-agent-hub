@@ -793,11 +793,15 @@ class Client:
     def ack(self, seq: int, status: str, detail: dict | None = None) -> dict:
         return self._post(f"/p/{self.project}/ack", {"seq": seq, "status": status, "detail": detail or {}})
 
-    def report(self, report_id: str, task: dict, resources: dict | None = None) -> dict:
-        return self._post(f"/p/{self.project}/report",
-                          {"report_id": report_id, "task": task,
-                           "resources": resources or self._collect_load(),
-                           "env": self._collect_env()})
+    def report(self, report_id: str = "", task: dict | None = None,
+               resources: dict | None = None, text: str = "", summary: str = "") -> dict:
+        """上报正文/资源；text 不能为空时才落库，缺 report_id 时服务端按内容生成。"""
+        body: dict = {"report_id": report_id, "task": task or {},
+                      "resources": resources or self._collect_load(),
+                      "env": self._collect_env()}
+        if text: body["text"] = str(text)
+        if summary: body["summary"] = str(summary)
+        return self._post(f"/p/{self.project}/report", body)
 
     # ── 交付 ─────────────────────────────────────────────────
     def _submission_id(self, kind: str, title: str, refs: list[dict],

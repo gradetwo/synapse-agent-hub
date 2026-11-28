@@ -565,6 +565,7 @@ export class ProjectRoom implements DurableObject {
       case "tasks/admin-requeue": return this.adminRequeue(body);
       case "tasks/timeline": return this.taskTimeline(body);
       case "observability": return this.observability(body);
+      case "ci/status": return this.ciStatus();
       case "tasks/submission-settled": return this.submissionSettled(body);
       case "tasks/list":   return this.listTasks();
       case "tasks/active-load": return this.activeLoad(body);
@@ -1006,6 +1007,9 @@ export class ProjectRoom implements DurableObject {
     publicMsg.payload = payload;
     const msg: Msg = { ...(publicMsg as Msg), seq, ts: new Date().toISOString() };
     await this.st.put(msgKey(seq), msg);
+    // CI 状态单独留一份最新快照：agent 不应为了读一次 main 的 CI 去翻整条事件流。
+    if (msg.topic === "ci" && msg.kind === "status")
+      await this.st.put("ci:latest", { ...(msg.payload as any), seq, at: msg.ts });
     if (m.dedupe_key) await this.st.put(`dedupe:${who}:${m.dedupe_key}`, seq);
     if (seq > LATEST_KEEP) await this.st.delete(msgKey(seq - LATEST_KEEP));
     // F2：同步落 D1，热窗口之外仍可回读 / 回执；失败不阻断实时链路
@@ -1490,13 +1494,34 @@ export class ProjectRoom implements DurableObject {
   private async report(b: any) {
     // payload 只保留 report 本身；不要把 Worker 注入的 project/agent_id/sender/
     // role/max_per_min 一起写进消息，否则会随 inbox/WS 暴露内部字段。
+    // ISS-MWX5IB9C：report 正文原先被白名单静默丢弃。这里显式收 text/summary/body，
+    // 并把实际落库字段回显给客户端；未带 report_id 时用内容哈希生成，避免同一 agent
+    // 的第二条 report 被 dedupe 吃掉（旧行为是两条都变成 kind=report 且 report_id=undefined）。
+    const text = String(b.text ?? b.summary ?? b.body ?? "").trim().slice(0, 16_000);
+    const summary = String(b.summary ?? "").trim().slice(0, 2_000);
+    const explicitId = String(b.report_id ?? "").trim().slice(0, 160);
+    let reportId = explicitId;
+    if (!reportId) {
+      const basis = JSON.stringify({ agent: b.agent_id ?? "", task: b.task ?? null,
+                                     text, summary, resources: b.resources ?? {}, env: b.env ?? {} });
+      reportId = text || summary
+        ? `auto-${hexBytes(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(basis))).slice(0, 24)}`
+        : `auto-empty-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+    const fields: string[] = [];
+    if (text) fields.push("text");
+    if (summary) fields.push("summary");
+    if (b.task && typeof b.task === "object") fields.push("task");
+    if (b.resources && typeof b.resources === "object") fields.push("resources");
+    if (b.env && typeof b.env === "object") fields.push("env");
+    const payload: any = { report_id: reportId, text, summary, fields,
+                           task: b.task, resources: b.resources ?? {}, env: b.env ?? {} };
     const seq = await this.append({ project: b.project, sender: b.agent_id, topic: "report",
-                                    kind: b.report_id ?? "report",
+                                    kind: "report",
                                     to: "admin",
-                                    payload: { report_id: b.report_id, task: b.task,
-                                               resources: b.resources ?? {}, env: b.env ?? {} },
+                                    payload,
                                     ...(b.max_per_min ? { max_per_min: b.max_per_min } : {}),
-                                    dedupe_key: `report:${b.report_id}:${b.agent_id}` });
+                                    dedupe_key: `report:${reportId}:${b.agent_id}` });
     // 兼容现有客户端：它们先 report 再 release(blocked)，报告里的 reason 原先只落在
     // report 事件里。把最近一次 blocked report 回填到任务对象，任务详情和时间线之外
     // 也能看到原因；新客户端可直接在 release body 里带 reason。
@@ -1523,7 +1548,8 @@ export class ProjectRoom implements DurableObject {
         }
       }
     }
-    return json({ ok: true, seq });
+    return json({ ok: true, seq, report_id: reportId, fields,
+                  stored: { text: !!text, summary: !!summary } });
   }
 
   // ── 任务租约：CPU 单线程，CAS 免费 ─────────────────────────
@@ -1737,8 +1763,10 @@ export class ProjectRoom implements DurableObject {
     if (!taskId) return;
     const issueId = t?.issue_id;
     const now = Date.now();
-    // S3：先按任务记录里的 issue_id 关；再按 issues.task_id 兜底补关。
-    // release 后交付/旧数据缺 issue_id 时，不能漏关同一任务派出的 issue。
+    // 先按任务记录里的 issue_id 关；再按 issues.task_id 兜底补关旧数据。
+    // 兜底必须限定“任务创建前就存在的 issue”：审计任务执行期间新建的发现
+    // 也会带上同一个 task_id，不能因为任务 done 被连带关闭（ISS-MWX37OYG）。
+    const taskCreatedAt = Number(t?.created_at ?? 0);
     let changed = 0;
     if (issueId) {
       const r: any = await this.env.DB.prepare(
@@ -1749,13 +1777,15 @@ export class ProjectRoom implements DurableObject {
         .catch((e: any) => { console.warn("issue auto-close failed", issueId, e); return { meta: { changes: 0 } }; });
       changed += Number(r?.meta?.changes ?? 0);
     }
-    const fallback: any = await this.env.DB.prepare(
-      `UPDATE issues SET status = 'closed', closed_at = ?, closed_by = 'task',
-         close_reason = ?, updated_at = ?
-       WHERE project = ? AND task_id = ? AND status = 'open'`
-    ).bind(now, `task_done:${taskId}`, now, project, taskId).run()
-      .catch((e: any) => { console.warn("issue fallback auto-close failed", taskId, e); return { meta: { changes: 0 } }; });
-    changed += Number(fallback?.meta?.changes ?? 0);
+    if (taskCreatedAt > 0) {
+      const fallback: any = await this.env.DB.prepare(
+        `UPDATE issues SET status = 'closed', closed_at = ?, closed_by = 'task',
+           close_reason = ?, updated_at = ?
+         WHERE project = ? AND task_id = ? AND status = 'open' AND created_at <= ?`
+      ).bind(now, `task_done:${taskId}`, now, project, taskId, taskCreatedAt).run()
+        .catch((e: any) => { console.warn("issue fallback auto-close failed", taskId, e); return { meta: { changes: 0 } }; });
+      changed += Number(fallback?.meta?.changes ?? 0);
+    }
     if (!changed) return;
     const rows = await this.env.DB.prepare(
       `SELECT issue_id FROM issues WHERE project = ? AND (task_id = ? OR issue_id = ?)
@@ -1805,11 +1835,14 @@ export class ProjectRoom implements DurableObject {
     const want = b.state ?? "done";
     if (!["done", "open", "blocked"].includes(want))
       return json({ error: "bad_release_state", allowed: ["done", "open", "blocked"] }, 422);
-    // 已 release 的任务 owner 为空：只允许原释放者、且目标状态与当前一致时做幂等/补元数据，
+    // 已 release 的任务 owner 为空：只允许原释放者做幂等/补元数据；
+    // blocked -> open 也允许原释放者自行解除，否则只能等管理员重派（ISS-MWWQO4HI）。
     // 不能借此改动别人刚释放的任务。
+    const sameReleased = t.owner === null && t.released_by === b.agent_id;
+    const canReopenBlocked = sameReleased && t.state === "blocked" && want === "open";
     if (t.owner !== b.agent_id
-        && !(t.owner === null && t.released_by === b.agent_id
-             && t.state === "blocked" && want === "blocked"))
+        && !(sameReleased && t.state === "blocked" && want === "blocked")
+        && !canReopenBlocked)
       return json({ error: "not_owner" }, 403);
     const blockReason = String(b.reason ?? b.blocked_reason ?? "").trim().slice(0, 500);
     const unblockWhen = String(b.unblock_when ?? b.unblockWhen ?? "").trim().slice(0, 500);
@@ -2978,6 +3011,11 @@ export class ProjectRoom implements DurableObject {
   }
 
   /** 管理台效率观测：队列健康度、等待/周期分位、失败与死信、节点 lane。 */
+  private async ciStatus() {
+    const latest: any = await this.st.get("ci:latest");
+    return json({ ci: latest ?? null, latest: latest ?? null });
+  }
+
   private async observability(b: any) {
     const now = Date.now();
     const rawWindow = Number(b?.window_ms ?? 24 * 60 * 60_000);
@@ -3213,11 +3251,17 @@ export class ProjectRoom implements DurableObject {
     }
     events.sort((a: any, b: any) => String(a.ts).localeCompare(String(b.ts)) || Number(a.seq) - Number(b.seq));
     const limited = events.slice(-200);
+    const latestCi: any = await this.st.get("ci:latest").catch(() => null);
+    const mergedSha = String(t.merged_sha ?? "").toLowerCase();
+    const ci = latestCi && (!mergedSha || String(latestCi.sha ?? "").toLowerCase().startsWith(mergedSha)
+                            || mergedSha.startsWith(String(latestCi.sha ?? "").toLowerCase()))
+      ? latestCi : null;
     return json({
       task_id: id, task: { ...t, dispatch_state: this.dispatchStateOf(t),
                            effective_priority: this.effectivePriority(t),
                            retry_in_ms: t.next_retry_at ? Math.max(0, Number(t.next_retry_at) - Date.now()) : null },
       issue: (linkedIssueRows.results ?? [])[0] ?? null,
+      ci,
       events: limited, count: limited.length, truncated: events.length > 200,
     });
   }

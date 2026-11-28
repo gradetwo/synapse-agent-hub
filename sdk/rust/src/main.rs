@@ -237,15 +237,86 @@ impl Cfg {
         }
     }
 
-    fn from_args() -> Cfg {
-        let mut map: HashMap<String, String> = HashMap::new();
-        let mut args = std::env::args().skip(1);
-        let cmd = args.next().unwrap_or_else(|| "run".into());
-        while let Some(k) = args.next() {
-            if let Some(v) = args.next() {
-                map.insert(k.trim_start_matches("--").to_string(), v);
+/// 解析 argv（不含 argv[0]），返回 (subcommand, options)。
+/// 支持全局 `--config-dir <path>` / `--config-dir=<path>` 出现在子命令前后；
+/// 子命令后的其它 `--key value` 仍按原规则成对解析，无值开关记为 "1"。
+fn parse_cli_argv(argv: Vec<String>) -> (String, HashMap<String, String>) {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut cmd = String::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--config-dir" {
+            if i + 1 < argv.len() && !argv[i + 1].starts_with("--") {
+                map.insert("config-dir".into(), argv[i + 1].clone());
+                i += 2;
+                continue;
             }
+            i += 1;
+            continue;
         }
+        if let Some(v) = a.strip_prefix("--config-dir=") {
+            map.insert("config-dir".into(), v.to_string());
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") {
+            let key = a.trim_start_matches("--").to_string();
+            if i + 1 < argv.len() && !argv[i + 1].starts_with("--") {
+                map.insert(key, argv[i + 1].clone());
+                i += 2;
+            } else {
+                map.insert(key, "1".into());
+                i += 1;
+            }
+            continue;
+        }
+        cmd = a.clone();
+        i += 1;
+        break;
+    }
+    if cmd.is_empty() { cmd = "run".into(); }
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--config-dir" {
+            if i + 1 < argv.len() && !argv[i + 1].starts_with("--") {
+                map.insert("config-dir".into(), argv[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--config-dir=") {
+            map.insert("config-dir".into(), v.to_string());
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") {
+            let key = a.trim_start_matches("--").to_string();
+            if i + 1 < argv.len() && !argv[i + 1].starts_with("--") {
+                map.insert(key, argv[i + 1].clone());
+                i += 2;
+            } else {
+                map.insert(key, "1".into());
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    (cmd, map)
+}
+
+    fn from_args() -> Cfg {
+        Self::from_argv(std::env::args().skip(1).collect())
+    }
+
+    /// 参数解析：子命令前的全局参数（尤其 `--config-dir`）必须先剥离，
+    /// 否则 `synapse-agent --config-dir /tmp/agent status` 会把 `--config-dir`
+    /// 当成子命令，静默回落到默认目录（ISS-MWUFEFC1-B522C6）。
+    fn from_argv(argv: Vec<String>) -> Cfg {
+        let (cmd, mut map) = Self::parse_cli_argv(argv);
         let dir = dirs_config(map.get("config-dir").map(|s| s.as_str()));
         // 命令行优先，其次读 <状态目录>/config.json（install 写入），最后才是默认
         let saved: Value = fs::read_to_string(dir.join("config.json"))
@@ -2087,10 +2158,14 @@ fn main() {
             return;
         }
         "task-release" => {
+            // 关闭 Issue #ISS-MWW8JRR6：不再从 active_task.json 猜任务。
+            // 无 --task 时宁可报错，也不能把另一个未完成任务误标 done/open/blocked。
             let id = args_map.get("task").or_else(|| args_map.get("task-id"))
-                .map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-                .or_else(|| active_task_id(&cfg)).unwrap_or_default();
-            if id.trim().is_empty() { eprintln!("task-release 需要 --task <id>，或先 claim 写入 active_task.json"); std::process::exit(2); }
+                .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_default();
+            if id.trim().is_empty() {
+                eprintln!("task-release 需要显式 --task <id>；不会从 active_task.json 推断（避免误关别的任务）。先用 tasks?mine=1 核对 task_id。");
+                std::process::exit(2);
+            }
             let state = args_map.get("state").cloned().unwrap_or_else(|| "done".into());
             if !["done", "open", "blocked"].contains(&state.as_str()) {
                 eprintln!("task-release --state 只能是 done|open|blocked"); std::process::exit(2);
@@ -4764,6 +4839,28 @@ mod discovery_tests {
         assert_eq!(capability_ids(&v), vec!["a".to_string(), "b".to_string()]);
         let v = json!({"capabilities": ["c", "d"]});
         assert_eq!(capability_ids(&v), vec!["c".to_string(), "d".to_string()]);
+    }
+
+    #[test]
+    fn config_dir_before_subcommand_is_global() {
+        let (cmd, map) = Cfg::parse_cli_argv(vec![
+            "--config-dir".into(), "/tmp/synapse-idtest".into(), "status".into(),
+        ]);
+        assert_eq!(cmd, "status");
+        assert_eq!(map.get("config-dir").map(String::as_str), Some("/tmp/synapse-idtest"));
+    }
+
+    #[test]
+    fn config_dir_after_subcommand_still_works() {
+        let (cmd, map) = Cfg::parse_cli_argv(vec![
+            "task-release".into(), "--task".into(), "T-1".into(),
+            "--state".into(), "done".into(),
+            "--config-dir=/tmp/synapse-idtest".into(),
+        ]);
+        assert_eq!(cmd, "task-release");
+        assert_eq!(map.get("task").map(String::as_str), Some("T-1"));
+        assert_eq!(map.get("state").map(String::as_str), Some("done"));
+        assert_eq!(map.get("config-dir").map(String::as_str), Some("/tmp/synapse-idtest"));
     }
 
     #[test]

@@ -476,9 +476,10 @@ export class Client {
     return this.post(`/p/${this.opts.project}/ack`, { seq, status, detail });
   }
 
-  report(reportId: string, task: object, resources?: object) {
+  report(reportId: string, task: object, resources?: object, text = "", summary = "") {
     return this.post(`/p/${this.opts.project}/report`, {
       report_id: reportId, task, resources: resources ?? {}, env: this.collectEnv(),
+      ...(text ? { text } : {}), ...(summary ? { summary } : {}),
     });
   }
 

@@ -349,15 +349,18 @@ export default {
     // 返工节点要按真实补丁开工，不能要求 admin token（ISS-MWSZPB49-B96120）；
     // 写路径仍按 submissions.create 查，其它 submissions GET 不在这里放行。
     const subRead = req.method === "GET" &&
-      (action === "submissions" || /^submissions\/[^/]+\/(bundle|applies)$/.test(action));
+      (action === "submissions" || /^submissions\/[^/]+\/(bundle|applies|ci)$/.test(action));
     const taskPoolRead = req.method === "GET" && action === "tasks";
     // 单条任务自查：GET /p/{project}/tasks/{task_id}。排除内部动作，避免把
     // tasks/active-load 等管理端点误当成任务详情而绕过 admin 鉴权。
     const taskInternal = /^(claim|claim-next|release|create|list|get|active-load|admin-close|admin-reclaim|admin-reassign|fail|submission-settled)$/;
     const taskDetailRead = req.method === "GET" && /^tasks\/[A-Za-z0-9._:-]{1,64}$/.test(action) &&
       !taskInternal.test(action.slice(6));
+    const taskTimelineRead = req.method === "GET" &&
+      /^tasks\/[A-Za-z0-9._:-]{1,64}\/timeline$/.test(action);
     const issuePoolRead = req.method === "GET" && action === "issues";
-    const requiredScope = taskPoolRead || taskDetailRead ? "tasks.read"
+    const ciRead = req.method === "GET" && action === "ci";
+    const requiredScope = taskPoolRead || taskDetailRead || taskTimelineRead || ciRead ? "tasks.read"
       : issuePoolRead ? "issues.read"
       : subRead ? "submissions.read" : need(action);
     if (!inScope(auth.scopes!, requiredScope))
@@ -384,12 +387,25 @@ export default {
       return getTaskForAgent(env, project, action.slice(6), auth.agentId!, auth.role === "admin");
     // 公共池只读发现：普通 agent 先看再 claim；接口只返回未指派 open 任务。
     if (taskPoolRead) return listPublicTasks(env, project, url);
+    if (taskTimelineRead) {
+      const id = action.slice("tasks/".length, -"/timeline".length);
+      return getTaskTimelineForAgent(env, project, id, auth.agentId ?? "", auth.role === "admin");
+    }
     // open 且未指派 Issue 只读发现；不发正文之外的审计字段。
     if (issuePoolRead) return listOpenIssues(env, project, url);
+    // main CI 最新状态：只读，给 agent 在交付/关单前自查；触发 CI 仍是管理侧动作。
+    if (ciRead) return projectCiStatus(env, project, url);
 
     // 交付创建在 Worker 侧完成（需查 R2 + 写 D1），不转发给 DO
     if (action === "submissions" && req.method === "POST")
       return createSubmission(req, env, project, auth.agentId!, auth.role === "admin");
+
+    // 单条交付的 CI 只读：给 agent 在关单前查“这个交付的提交有没有 CI 结论”。
+    const subCi = req.method === "GET" && /^submissions\/[^/]+\/ci$/.test(action);
+    if (subCi) {
+      const id = decodeURIComponent(action.slice("submissions/".length, -"/ci".length));
+      return submissionCiStatus(env, project, id, auth.agentId ?? "", auth.role === "admin");
+    }
 
     // 交付只读在 Worker 侧查 D1 / 拼 bundle，不转发给 DO（DO 没有 submissions 动作，
     // 此前 GET /p/<proj>/submissions 只会得到 404 unknown_action）。
@@ -425,6 +441,14 @@ export default {
     const issueClaim = action.match(/^issues\/([A-Za-z0-9._:-]{1,128})\/claim$/);
     if (issueClaim && req.method === "POST")
       return takeIssue(req, env, project, auth.agentId!, issueClaim[1], false);
+
+    // 单条 Issue 读取：列表只回摘要，状态/关闭原因要能逐条核对（ISS-MWWTIXI6）。
+    const issueDetailRead = req.method === "GET"
+      && /^issues\/[A-Za-z0-9._:-]{1,128}$/.test(action);
+    if (issueDetailRead) {
+      const r = await getIssueForAgent(env, project, action.slice("issues/".length));
+      return r;
+    }
 
     let pubMaxPerMin = 0;
     if (["publish", "report"].includes(action) && req.method === "POST") {
@@ -2306,8 +2330,16 @@ async function admin(req: Request, env: Env, url: URL) {
       const norm = normalizeRefs(b.refs);
       if (norm.error) return err(422, norm.error);
       for (const r of norm.refs) {
-        const obj = await env.BLOBS.head(`p/${project}/artifacts/${r.sha256}`);
-        if (!obj) return err(422, `blob_missing:${r.sha256}`);
+        let obj: any = null;
+        for (let attempt = 0; attempt < 3 && !obj; attempt++) {
+          obj = await env.BLOBS.head(`p/${project}/artifacts/${r.sha256}`);
+          if (!obj) await new Promise((resolve) => setTimeout(resolve, 80));
+        }
+        if (!obj) return err(422, "blob_missing", {
+          ref: r.sha256,
+          hint: "R2 里没有这个 artifact。先 PUT /p/{project}/artifact/{sha} 并确认返回 200；刚 upload 就 submit 的传播延迟可原样重试一次。",
+          use: { upload: { method: "PUT", path: `/p/${project}/artifact/<sha256>` } },
+        });
       }
       const kind = String(b.kind ?? "patch");
       // 越单只能由管理侧显式发起；普通 agent 不能自报 allow_overtake 绕过绑定。
@@ -2327,6 +2359,7 @@ async function admin(req: Request, env: Env, url: URL) {
       const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha));
       if (contentMissing.length) return deliveryFormatError(project, kind, contentMissing);
       const taskId = bind.taskId;
+      const crossTaskRevision = rev.crossTask === true;
       const sid = String(b.submission_id).trim();
       const now = Date.now();
       const res = await env.DB.prepare(
@@ -2373,12 +2406,14 @@ async function admin(req: Request, env: Env, url: URL) {
                                           review_state: "pending",
                                           refs: norm.refs,
                                           supersedes_id: rev.row?.submission_id ?? null,
+                                          revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
                                           overtake: bind.overtake, overtake_reason: bind.overtake ? overtakeReason : null },
                                dedupe_key: `sub:${sid}` }),
       }));
       return Response.json({ submission_id: sid, state: "delivered", review_state: "pending", task_id: taskId,
                              task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, auto_bound: bind.autoBound,
                              revision_of: rev.row?.submission_id ?? null,
+                             revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
                              base_sha: b.base_sha, apply_state: "unknown",
                              overtake: bind.overtake, seq: await seq.json(),
                              next: submissionNext(project, sid, taskId, "delivered") });
@@ -2721,7 +2756,10 @@ function taskBelongsToAgent(t: any, agentId: string): boolean {
   if (!t || !agentId) return false;
   if (t.owner === agentId) return true;
   const to = Array.isArray(t.to) ? t.to.includes(agentId) : t.to === agentId;
-  return !!to || (t.released_by === agentId && (t.state === "blocked" || t.state === "released"));
+  // 任务 done 后 owner 被清空，但 released_by 仍是交付人；历史任务必须可读，
+  // 否则 collected 交付的 task detail 一律 404（ISS-MWX2YROB）。
+  if (t.released_by === agentId) return true;
+  return !!to;
 }
 
 /** 普通 agent 可见的任务字段；不返回内部审计字段。 */
@@ -2753,6 +2791,11 @@ function agentTaskView(t: any, agentId: string) {
     lease_until: t.lease_until ?? 0,
     pending_submissions: Number(t.pending_submissions ?? 0),
     pending_review: Number(t.pending_review ?? 0),
+    // 已收藏/已合入的终态证据：task 行不再消失后，agent 可自证合到哪个 commit。
+    merged_sha: t.merged_sha ?? null,
+    merged_at: t.merged_at ?? null,
+    merged_by: t.merged_by ?? null,
+    merged_branch: t.merged_branch ?? null,
     blocked_at: t.blocked_at ?? 0,
     blocked_reason: t.state === "blocked" ? (t.blocked_reason ?? "") : "",
     blocked_by: t.state === "blocked" ? (t.blocked_by ?? t.released_by ?? null) : null,
@@ -2783,6 +2826,39 @@ async function getTaskForAgent(env: Env, project: string, taskId: string, agentI
     return err(404, "task_not_found");
   }
   return json(agentTaskView(task, agentId));
+}
+
+/** 普通 agent 的任务时间线：只允许访问自己的任务，并把内部任务字段裁掉。 */
+async function getTaskTimelineForAgent(
+  env: Env, project: string, taskId: string, agentId: string, isAdmin: boolean
+) {
+  const tasks = await projectTasks(env, project);
+  const task = tasks.find((t: any) => String(t.task_id ?? t.id ?? "") === taskId);
+  if (!task || (!isAdmin && !taskBelongsToAgent(task, agentId)))
+    return err(404, "task_not_found", { hint: "先 GET /p/{project}/tasks?mine=1 核对 task_id。" });
+  const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
+  const r = await stub.fetch(new Request("https://do/tasks/timeline", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ project, task_id: taskId, agent_id: agentId }),
+  }));
+  const d: any = await r.json().catch(() => ({}));
+  if (!r.ok) return json(d, r.status);
+  const issue = d?.issue ? {
+    issue_id: d.issue.issue_id, title: d.issue.title, status: d.issue.status,
+    task_id: d.issue.task_id, reporter: d.issue.reporter, priority: d.issue.priority,
+    merged_into: d.issue.merged_into ?? null, close_reason: d.issue.close_reason ?? null,
+    closed_by: d.issue.closed_by ?? null, created_at: d.issue.created_at,
+    closed_at: d.issue.closed_at ?? null, updated_at: d.issue.updated_at,
+  } : null;
+  return json({
+    task_id: taskId,
+    task: agentTaskView(task, agentId),
+    issue,
+    ci: d?.ci ?? null,
+    events: Array.isArray(d?.events) ? d.events : [],
+    count: Number(d?.count ?? 0),
+    truncated: !!d?.truncated,
+  });
 }
 
 /** 启动引导：一次拿全身份、配额、名下任务和下一步；失败也返回可执行的降级路径。 */
@@ -2855,17 +2931,99 @@ function receiptTemplate(project: string, url: URL) {
   });
 }
 
-/** 普通 agent 的 Issue 池：只列 open 且尚未生成任务的 Issue。 */
+/** 普通 agent 的 Issue 台账：支持 status/state、task_id、limit/offset、order（ISS-MWWTIXI6）。 */
 async function listOpenIssues(env: Env, project: string, url: URL) {
-  const raw = Number(url.searchParams.get("limit") ?? 50);
-  const limit = Number.isFinite(raw) ? Math.max(1, Math.min(100, raw)) : 50;
+  const rawLimit = Number(url.searchParams.get("limit") ?? 50);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, rawLimit)) : 50;
+  const rawOffset = Number(url.searchParams.get("offset") ?? 0);
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+  const requested = String(url.searchParams.get("status") ?? url.searchParams.get("state") ?? "open")
+    .trim().toLowerCase();
+  const status = ["open", "closed", "merged", "all"].includes(requested) ? requested : "open";
+  const taskId = String(url.searchParams.get("task_id") ?? "").trim();
+  const claimable = url.searchParams.get("claimable") === "1";
+  const order = String(url.searchParams.get("order") ?? "asc").toLowerCase() === "desc" ? "DESC" : "ASC";
+  let where = "project = ?";
+  const params: any[] = [project];
+  if (status !== "all") { where += " AND status = ?"; params.push(status); }
+  if (taskId) { where += " AND task_id = ?"; params.push(taskId); }
+  if (claimable) where += " AND task_id IS NULL";
+  const fields = `issue_id, title, body, status, priority, labels, reporter, task_id,
+                  merged_into, close_reason, closed_by, created_at, updated_at, closed_at`;
+  const totalRow = await env.DB.prepare(`SELECT COUNT(*) AS n FROM issues WHERE ${where}`)
+    .bind(...params).first<any>();
   const rows = await env.DB.prepare(
-    `SELECT issue_id, title, body, status, priority, labels, reporter, created_at, updated_at
-       FROM issues
-      WHERE project = ? AND status = 'open' AND task_id IS NULL
-      ORDER BY created_at ASC LIMIT ?`
-  ).bind(project, limit).all<any>();
-  return json({ issues: rows.results ?? [], count: (rows.results ?? []).length, limit });
+    `SELECT ${fields} FROM issues WHERE ${where}
+      ORDER BY created_at ${order} LIMIT ? OFFSET ?`
+  ).bind(...params, limit, offset).all<any>();
+  const issues = rows.results ?? [];
+  const total = Number(totalRow?.n ?? issues.length);
+  return json({ issues, count: issues.length, total, limit, offset,
+                status, has_more: offset + issues.length < total });
+}
+
+/** main CI 最新状态只读查询；不暴露 CI token，也不替 agent 触发 CI。 */
+async function projectCiStatus(env: Env, project: string, url: URL) {
+  const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
+  const r = await stub.fetch(new Request("https://do/ci/status", {
+    headers: { "content-type": "application/json" },
+  }));
+  const d: any = await r.json().catch(() => ({ ci: null }));
+  const requested = String(url.searchParams.get("sha") ?? "").trim().toLowerCase();
+  if (requested && !/^[a-f0-9]{7,64}$/.test(requested))
+    return err(422, "bad_commit_sha", { hint: "sha 用 7-64 位十六进制；不传则返回 main 最近一次 CI。" });
+  const ci = d?.ci ?? null;
+  const matches = !requested || !ci ? null
+    : String(ci.sha ?? "").toLowerCase().startsWith(requested)
+      || requested.startsWith(String(ci.sha ?? "").toLowerCase());
+  return json({ ci, requested_sha: requested || null, matches,
+                note: "ci 是项目最近一条 ci.status；matches=false 说明这次 CI 不是你要的 sha。",
+                server_version: { sdk: SDK_VERSION, build: BUILD_TAG } });
+}
+
+/** 单条交付的 CI 结论：把项目最近一条 CI 与本交付的 base/merged sha 对齐，避免误读。 */
+async function submissionCiStatus(
+  env: Env, project: string, submissionId: string, agentId: string, isAdmin: boolean
+) {
+  const row = await env.DB.prepare("SELECT * FROM submissions WHERE project = ? AND submission_id = ?")
+    .bind(project, submissionId).first<any>();
+  if (!row) return err(404, "submission_not_found", {
+    hint: "先 GET /p/{project}/submissions?mine=1 找自己的 submission_id。",
+  });
+  if (!isAdmin && String(row.agent_id ?? "") !== agentId)
+    return err(403, "submission_not_owner", { hint: "只能查自己交付的 CI 结论；管理员可查全部。" });
+  const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
+  const latest = await stub.fetch(new Request("https://do/ci/status", {
+    headers: { "content-type": "application/json" },
+  })).then((r) => r.json<any>().catch(() => ({ ci: null }))).catch(() => ({ ci: null }));
+  const tasks = await taskListFromDo(stub);
+  const task = tasks.find((t: any) => String(t.task_id ?? t.id ?? "") === String(row.task_id ?? ""));
+  const expected = String(task?.merged_sha ?? row.base_sha ?? "").trim().toLowerCase();
+  const ci = latest?.ci ?? null;
+  const matches = ci && expected
+    ? (String(ci.sha ?? "").toLowerCase().startsWith(expected)
+       || expected.startsWith(String(ci.sha ?? "").toLowerCase())) : null;
+  return json({
+    submission_id: submissionId, task_id: row.task_id ?? null,
+    base_sha: row.base_sha ?? null, expected_sha: expected || null,
+    ci, matches,
+    note: matches === false
+      ? "项目最近一条 CI 不是这个交付的提交；不能把它当作本交付的结论。"
+      : "CI 是只读结论；触发/重跑仍走管理侧 POST /x/admin/p/{project}/ci。",
+  });
+}
+
+/** 单条 Issue：任何项目 agent 可读，用于核对关闭原因与关联 task。 */
+async function getIssueForAgent(env: Env, project: string, issueId: string) {
+  const row = await env.DB.prepare(
+    `SELECT issue_id, title, body, status, priority, labels, reporter, task_id,
+            merged_into, close_reason, closed_by, created_at, updated_at, closed_at
+       FROM issues WHERE project = ? AND issue_id = ?`
+  ).bind(project, issueId).first<any>();
+  if (!row) return err(404, "issue_not_found", {
+    hint: "先 GET /p/{project}/issues?status=open 找当前存在的 issue_id；不要用旧 ID 猜。",
+  });
+  return json({ issue: row });
 }
 
 /** 撤回后的任务结算；重复调用必须幂等，不能因为第一次 DO 调用失败就把任务卡死。 */
@@ -3121,16 +3279,21 @@ function normalizeRefs(raw: unknown): { refs: NormalizedRef[]; error?: string } 
   if (raw.length > 200) return { refs: [], error: "too_many_refs" };
   const refs: NormalizedRef[] = [];
   for (const r of raw) {
-    const rr: any = typeof r === "string" ? { sha256: r } : r;
-    if (!rr || typeof rr !== "object" || !/^[a-f0-9]{64}$/.test(String(rr?.sha256 ?? "")))
-      return { refs: [], error: "bad_ref_sha: refs 需要 {sha256:<64位hex>}，也可直接传 sha 字符串" };
+    // 0.5.11 的 upload 返回 {sha256,name,ref:{...}}，部分调用方把整个返回当 ref 传；
+    // 也兼容 {sha256} / {sha} / 裸 sha；统一转小写后再校验（ISS-MWX8TRPT）。
+    const rr: any = typeof r === "string"
+      ? { sha256: r }
+      : (r && typeof r === "object" && (r as any).ref && typeof (r as any).ref === "object" ? (r as any).ref : r);
+    const sha = String(rr?.sha256 ?? rr?.sha ?? "").trim().toLowerCase();
+    if (!rr || typeof rr !== "object" || !/^[a-f0-9]{64}$/.test(sha))
+      return { refs: [], error: `bad_ref_sha: refs 需要 {sha256:<64位hex>}，也可直接传 sha 字符串；收到 ${JSON.stringify(r).slice(0, 160)}` };
     let name = rr.name === undefined || rr.name === null ? undefined : String(rr.name).trim();
     if (name) {
       name = name.replace(/\\/g, "/");
       if (name.startsWith("/") || name.split("/").includes(".."))
         return { refs: [], error: `bad_ref_name:${name}` };
     }
-    const item: NormalizedRef = { sha256: String(rr.sha256) };
+    const item: NormalizedRef = { sha256: sha };
     if (name) item.name = name;
     if (rr.bytes !== undefined && Number.isFinite(Number(rr.bytes))) item.bytes = Number(rr.bytes);
     refs.push(item);
@@ -3160,7 +3323,7 @@ type TaskBinding = {
 async function resolveRevisionSubmission(
   env: Env, project: string, agentId: string, rawId: unknown,
   kind: string, taskId: string | null, isAdmin = false
-): Promise<{ row: any | null; error?: Response; taskId: string | null }> {
+): Promise<{ row: any | null; error?: Response; taskId: string | null; crossTask?: boolean }> {
   const id = rawId === undefined || rawId === null ? "" : String(rawId).trim();
   if (!id) return { row: null, taskId };
   if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(id))
@@ -3194,11 +3357,17 @@ async function resolveRevisionSubmission(
       hint: "修正版只能沿用旧交付的 kind（patch 修 patch）；换 kind 请新建交付。",
     }) };
   const oldTask = row.task_id ? String(row.task_id) : null;
-  if (taskId && oldTask && taskId !== oldTask)
-    return { row, taskId, error: err(422, "revision_task_mismatch", {
-      revision_of: id, revision_task_id: oldTask, task_id: taskId,
-      hint: "修正版必须挂回旧交付同一个 task_id；不要挂到别的任务上。",
-    }) };
+  if (taskId && oldTask && taskId !== oldTask) {
+    // 跨任务修正：同一提交人的后续任务（如承接单）可以 supersede 旧任务下的
+    // collected 交付，避免同一路径出现两份互不相让的文件。旧交付仍待裁决/已投递时
+    // 不允许跨任务改写，防止把别人的验收对象悄悄换掉。
+    if (!isAdmin && String(row.state) !== "collected")
+      return { row, taskId, error: err(409, "revision_cross_task_requires_collected", {
+        revision_of: id, revision_task_id: oldTask, task_id: taskId, state: row.state,
+        hint: "跨任务修正只能接在已 collected 的旧交付后面；旧交付还在 pending/delivered 时先等裁决，或先在原任务内修正。",
+      }) };
+    return { row, taskId, crossTask: true };
+  }
   return { row, taskId: oldTask ?? taskId };
 }
 
@@ -3495,7 +3664,7 @@ async function baseCommitExists(env: Env, project: string, sha: string): Promise
 // 目标：collected 之后 main 前进，中心不能只留 base_sha 就假装还能打。
 // 这里做两层：server 静态 hunk 检查（无 git 二进制的 Worker 也能跑）+ 节点用
 // git apply --check 上报的权威结果；两者共用同一组字段，列表/事件直接消费。
-type ApplyState = "unknown" | "ok" | "conflict" | "error";
+type ApplyState = "unknown" | "unsupported" | "ok" | "conflict" | "error";
 
 type ApplyFailure = {
   file: string;
@@ -3855,7 +4024,8 @@ async function checkSubmissionApplyRow(
     failed_files: [], failed_lines: [], failures: [], summary: "尚未检查适用性",
   };
   const { repo } = await githubConfig(env, project);
-  if (!repo) return { ...base, error: "repo_not_configured", summary: "未配置基线仓库，无法自动检查" };
+  if (!repo) return { ...base, state: "unsupported", error: "repo_not_configured",
+                      summary: "本项目未配置基线仓库；这不是待检查状态，请节点用 git apply --check 后回传 apply-check，或让管理员配置 GITHUB_REPO" };
   const ref = patchRefFromRow(row);
   if (!ref) return { ...base, state: "error", error: "patch_ref_missing", summary: "交付里找不到 .patch/.diff 文件" };
   let obj: R2ObjectBody | null = null;
@@ -3990,11 +4160,15 @@ async function submissionApplies(
     } catch { /* 坏 JSON 继续重算 */ }
   }
   if (!target) {
+    const state = String(row.apply_state ?? "unknown") === "unknown" ? "unsupported" : String(row.apply_state);
     return json({
       submission_id: id, base_sha: row.base_sha ?? null, target_sha: null,
-      apply_state: row.apply_state ?? "unknown", applies: null,
+      apply_state: state, applies: null,
       failed_files: [], failed_lines: [], failures: [],
-      summary: "没有目标 SHA，也没有可用的 GITHUB_REPO；用 ?target_sha=<sha> 指定基线。",
+      error: "repo_not_configured",
+      summary: "本项目没有可用的基线仓库（GITHUB_REPO/项目 github_repo 未配置），无法自动判定适用性；请节点本地 git apply --check 后 POST apply-check，或让管理员在项目设置里填仓库。",
+      requires_node_apply_check: true,
+      use: { apply_check: { method: "POST", path: `/p/${project}/submissions/${encodeURIComponent(id)}/apply-check` } },
       checked_at: row.apply_checked_at ?? null, engine: row.apply_engine ?? null,
     });
   }
@@ -4140,8 +4314,8 @@ function deliveryFormatError(project: string, kind: string, missing: string[]) {
     patch_read_failed: "补丁 blob 可读取",
     receipt_blob_missing: "回执 blob 在 R2 中可读",
     receipt_read_failed: "回执 blob 可读取",
-    receipt_commit_invalid: "receipt.commit 需为 7–64 位十六进制",
-    receipt_base_invalid: "receipt.base 需为 7–64 位十六进制",
+    receipt_commit_invalid: "receipt.commit 只能是 7–64 位十六进制，行尾不要写注解；注解另起一行用 # 开头",
+    receipt_base_invalid: "receipt.base 只能是 7–64 位十六进制，行尾不要写注解；注解另起一行用 # 开头",
     receipt_base_mismatch: "receipt.base 必须与提交的 base_sha 一致",
     base_sha_not_remote: "base_sha 必须存在于配置的远端仓库（可通过 GITHUB_REPO 配置）",
   };
@@ -4293,8 +4467,15 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
   const norm = normalizeRefs(b.refs);
   if (norm.error) return err(422, norm.error);
   for (const r of norm.refs) {
-    const head = await env.BLOBS.head(`p/${project}/artifacts/${r.sha256}`);
-    if (!head) return err(422, `blob_missing:${r.sha256}`);
+    let head: any = null;
+    for (let attempt = 0; attempt < 3 && !head; attempt++) {
+      head = await env.BLOBS.head(`p/${project}/artifacts/${r.sha256}`);
+      if (!head) await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+    if (!head) return err(422, "blob_missing", {
+      ref: r.sha256,
+      hint: "R2 里没有这个 artifact。先 PUT /p/{project}/artifact/{sha} 并确认返回 200；刚 upload 就 submit 的传播延迟可原样重试一次。",
+    });
   }
   const kind = String(b.kind ?? "patch");
   const rev = await resolveRevisionSubmission(
@@ -4308,6 +4489,7 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
   const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha));
   if (contentMissing.length) return deliveryFormatError(project, kind, contentMissing);
   const taskId = bind.taskId;
+  const crossTaskRevision = rev.crossTask === true;
   const now = Date.now();
   const res = await env.DB.prepare(
     `INSERT OR IGNORE INTO submissions
@@ -4336,6 +4518,8 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
     return json({ submission_id: sid, state: old?.state ?? "delivered", review_state: old?.review_state ?? "pending",
                   deduped: true, seq: null, task_id: old?.task_id ?? taskId,
                   task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, auto_bound: bind.autoBound,
+                  revision_of: rev.row?.submission_id ?? null,
+                  revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
                   next: submissionNext(project, sid, old?.task_id ?? taskId, old?.state ?? "delivered") });
   }
 
@@ -4353,13 +4537,16 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
                                       task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null,
                                       kind, base_sha: b.base_sha, title: b.title ?? "",
                                       supersedes_id: rev.row?.submission_id ?? null,
+                                      revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
                                       agent_id: agentId, refs: norm.refs },
                            dedupe_key: `sub:${sid}` }),
   }));
   const seq = await seqRes.json<any>().catch(() => ({}));
   return json({ submission_id: sid, state: "delivered", review_state: "pending", task_id: taskId,
                 task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, auto_bound: bind.autoBound,
-                revision_of: rev.row?.submission_id ?? null, base_sha: b.base_sha,
+                revision_of: rev.row?.submission_id ?? null,
+                revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
+                base_sha: b.base_sha,
                 apply_state: "unknown", seq: seq.seq ?? null,
                 next: submissionNext(project, sid, taskId, "delivered") });
 }
@@ -4756,21 +4943,28 @@ async function versionPayload() {
     skill_sha256: meta.sha256,
     capabilities_url: "/capabilities",
     capabilities_sha256: caps.sha256,
+    capabilities_sha256_scope: "sha256(JSON.stringify(capabilities array), UTF-8, compact)",
     capabilities: caps.capabilities.map((c) => c.id),
   };
 }
 async function capabilitiesResponse() {
   const meta = await skillMeta();
   const caps = await capabilityManifest();
-  return json({
+  return new Response(jsonBody({
     manifest_version: 1,
     sdk: SDK_VERSION,
     build: BUILD_TAG,
     skill_url: "/skill",
     skill_sha256: meta.sha256,
     capabilities_sha256: caps.sha256,
+    capabilities_sha256_scope: "sha256(JSON.stringify(capabilities array), UTF-8, compact)",
     capabilities: caps.capabilities,
-  });
+  }), { headers: {
+    "content-type": "application/json",
+    "x-hub": "1",
+    "x-synapse-version": `${SDK_VERSION}+${BUILD_TAG}`,
+    "x-capabilities-sha256": caps.sha256,
+  } });
 }
 async function skillResponse(req: Request) {
   if (req.method !== "GET" && req.method !== "HEAD") return err(405, "method_not_allowed");
