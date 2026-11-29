@@ -1149,6 +1149,20 @@ fn active_task_clear(cfg: &Cfg, only: Option<&str>) {
     let _ = fs::remove_file(active_task_path(&cfg.dir));
 }
 
+/// 交付/释放后服务端在同一次响应里带回下一件；同步本地 active_task，避免还要 claim-next。
+fn apply_next_response(cfg: &Cfg, v: &Value, current: &str) -> bool {
+    if let Some(id) = v["next_task"]["task_id"].as_str().filter(|s| !s.trim().is_empty()) {
+        active_task_set_id(cfg, id, v["next_task"]["seq"].as_u64().unwrap_or(0),
+                           v["next_task"]["title"].as_str().unwrap_or(""));
+        return true;
+    }
+    if v["want_next"].as_bool() == Some(true) {
+        active_task_clear(cfg, Some(current));
+        return true;
+    }
+    false
+}
+
 fn active_task_id(cfg: &Cfg) -> Option<String> {
     active_task_load(&cfg.dir).and_then(|v| v["task_id"].as_str().map(|s| s.to_string()))
 }
@@ -1937,7 +1951,7 @@ fn main() {
     let argv: Vec<String> = std::env::args().collect();
     if argv.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
         println!("synapse-agent {}\n\n基础用法:\n  synapse-agent init --endpoint <url> --project <p> --token <t> [--agent <id>] [--force 1]\n  synapse-agent run  [--exec \"cmd\"] [--event-cmd \"cmd\"] [--window 1 | --tmux <target|1|0>] [--proxy <url>|off]\n        --window 1：Windows 收件后先切到 window_conversation 会话再注入 window_app 窗口，UIA/剪贴板验证成功才 ACK。\n        --conversation <标题>：临时指定目标会话标题（特殊标记）；默认用 config.json 的 window_conversation。\n        --tmux <target|1|0>：Linux/macOS 收件后注入 tmux pane（如 %3 或 agent:0.0），看到 [Synapse #seq] 才 ACK；\n                          --tmux 1 使用 tmux-config 保存的目标，--tmux 0 关闭本次投递。\n        代理：默认先探测直连，直连不可用才使用 HTTPS_PROXY/ALL_PROXY 环境代理；--proxy <url> 强制代理，--proxy off 强制直连；NO_PROXY 命中直连。\n  synapse-agent status | whoami | restore [--backup <file>]\n  synapse-agent wait | peek | profile | subs [--mine] | sub-withdraw --submission <id> | get\n  synapse-agent agents | send | broadcast                  # 需 admin token\n  synapse-agent issue --title <t> [--body <s>|--body-file <path>] [--priority low|normal|high|urgent] [--labels <s>] [--self]\n        --self：上报的同时转成 reporter 自己的任务；也可稍后用 issue-take --issue <id> 转换。\n  synapse-agent issue-take --issue <id>                      # reporter 把本人 open Issue 转成自己的任务\n  synapse-agent issues [--status open|closed|merged] [--limit N]  # 需 admin token
-  synapse-agent upgrade [--apply 1] [--platform <tag>]   # 按当前平台选包；默认只检查；升级后首次 run 自动刷新 /ver → /capabilities → /skill\n  init 覆盖已有 config.json 时先写 config.json.bak-<时间>（600）；文档模板值直接拒绝；换 token 需 --force 1。\n\n单机多身份（同一用户同时跑两个 synapse-agent 身份）:\n  所有子命令都可用 --config-dir <路径> 指定状态目录（config.json / cursor.json / run.lock /\n  run.state.json / 本机总线套接字都在该目录下）；也可用环境变量 SYNAPSE_AGENT_DIR 指定。\n  优先级：--config-dir > SYNAPSE_AGENT_DIR > 缺省 ~/.synapse-agent。\n  例：synapse-agent init --config-dir ~/.synapse-agent-2 --endpoint <url> --project <p> --token <t> --agent <id2>\n      synapse-agent run  --config-dir ~/.synapse-agent-2\n  不传覆盖时行为与旧版完全一致；不同目录的实例互不影响，同目录仍只允许一个 run 常驻。\n\n交付（upload/submit 已补齐，deliver 为回合制 agent 一次调用完成）:\n  synapse-agent upload --file <path>                       # 直传 R2，输出 ref\n  synapse-agent submit --kind patch --title <t> --ref <sha>[:<name>] [--ref ...] \\\n                        [--base-sha <sha>] [--checks <json字符串>] [--notes <s>]\n  synapse-agent deliver --file <path> --kind patch --title <t> [--base-sha <sha>]\n\nLinux/macOS tmux 投递（TUI）:\n  synapse-agent tmux-config --target <session:window.pane>  ★设置默认 pane 并开启（如 %3 或 agent:0.0）\n        tmux-config [--show|--clear] 查看/清除；tmux-config --enable 0 只关开关。\n        tmux-config --verify 0 关闭标记验证：alternate-screen TUI（CodeBuddy/Claude）不回显注入文字，\n                           用 0 改为注入即 ACK，避免标记读不到导致 WAL 每 5 秒重投、同一条消息反复粘贴。\n        也可用环境变量 SYNAPSE_TMUX_TARGET / SYNAPSE_TMUX_FORWARD=1 / SYNAPSE_TMUX_VERIFY=0 临时覆盖。\n  synapse-agent tmux-list                                     # 列出所有 pane，找 TUI 目标\n  synapse-agent tmux-send --target <...> (--text <文字>|--file <文件>|--stdin) [--enter 1] [--verify 1]\n        向 pane 注入文字并回车；--verify 1 用正文里的 [Synapse #seq] 标记验证。\n  synapse-agent run --tmux <target|1|0>                       # 收件后注入配置的 TUI pane，成功才 ACK\n\n本地窗口桥（Windows）:\n  synapse-agent win-config --app <应用名> --conversation <特殊标题标记>\n        ★设置默认目标与会话，写入 config.json（如 win-config --app 豆包 --conversation “◆dou-win-133”）\n        win-config [--show|--clear] 查看/清除默认目标与会话。设置后 win-send/win-read/bridge/run --window 1 自动使用。\n        也可用环境变量 SYNAPSE_WINDOW_APP / SYNAPSE_WINDOW_CONVERSATION 临时覆盖。\n  synapse-agent win-list [--app <应用名>] [--match <标题子串>]\n  synapse-agent uia-dump [--app <应用名>]    # 输出 UIA 控件树，用于排查 composer/输入框定位\n        发现窗口。--app 豆包 会按进程名自动找到豆包窗口（推荐，无需手输标题）。\n  synapse-agent win-send (--app <应用名> | --title <子串>) (--text <文字> | --file <UTF-8文件> | --stdin) [--enter 1] [--verify 1] [--method click|paste|copy|both]\n        向目标窗口发送文字。--app 时自动发现进程与窗口；默认 click=点击输入框再粘贴（对 Electron 豆包最稳，支持中文）。\n        ★发代码 / patch 请用 --file <文件> 或 --stdin（type p.patch | ... --stdin）：整段读 UTF-8，绕开命令行 32767 字符上限与转义。\n        --text / --file / --stdin 三选一（同时给时按此优先级取非空）。\n  synapse-agent win-read (--app <应用名> | --title <子串>) [--diff] [--no-restore]\n        读取目标窗口文本；--diff 输出相对上次的新增行（用于提取“新消息”）。\n  synapse-agent win-bridge --title <子串> --mode in|out [--name <管道名>]\n        把窗口对接到本机消息总线：in=窗口新消息读入总线；out=总线消息写入窗口。\n\n本机消息总线:\n  synapse-agent bus-serve [--name <管道名>]\n        常驻监听命名管道，逐条打印收到的 JSON Lines 消息（供配置程序/agent 读取）。\n  synapse-agent bus-send (--text <文字> | --file <UTF-8文件> | --stdin) [--dir in|out] [--topic <t>] [--sender <s>] [--name <管道名>]\n        向本机消息总线投递一条消息。发长文本同样推荐 --file / --stdin。\n  synapse-agent bridge --title <子串> [--name <管道名>] [--poll 3] [--hub 1|0]\n        一站式桥接：窗口↔总线↔Hub（需已 init）。--hub 1 时窗口新消息会 publish 到 Hub。", env!("CARGO_PKG_VERSION"));
+  synapse-agent upgrade [--apply 1] [--platform <tag>]   # 按当前平台选包；默认只检查；升级后首次 run 自动刷新 /ver → /capabilities → /skill\n  init 覆盖已有 config.json 时先写 config.json.bak-<时间>（600）；文档模板值直接拒绝；换 token 需 --force 1。\n\n单机多身份（同一用户同时跑两个 synapse-agent 身份）:\n  所有子命令都可用 --config-dir <路径> 指定状态目录（config.json / cursor.json / run.lock /\n  run.state.json / 本机总线套接字都在该目录下）；也可用环境变量 SYNAPSE_AGENT_DIR 指定。\n  优先级：--config-dir > SYNAPSE_AGENT_DIR > 缺省 ~/.synapse-agent。\n  例：synapse-agent init --config-dir ~/.synapse-agent-2 --endpoint <url> --project <p> --token <t> --agent <id2>\n      synapse-agent run  --config-dir ~/.synapse-agent-2\n  不传覆盖时行为与旧版完全一致；不同目录的实例互不影响，同目录仍只允许一个 run 常驻。\n\n交付（upload/submit 已补齐，deliver 为回合制 agent 一次调用完成）:\n  synapse-agent upload --file <path>                       # 直传 R2，输出 ref\n  synapse-agent submit --kind patch --title <t> --ref <sha>[:<name>] [--ref ...] \\\n                        [--base-sha <sha>] [--checks <json字符串>] [--notes <s>] [--task <id>] [--next 1]\n  synapse-agent deliver --file <path> --kind patch --title <t> [--base-sha <sha>] [--task <id>] [--next 0|1]\n        deliver 默认 --next 1：交付成功自动 release 当前任务并领下一件；--next 0 走旧式两步。\n  synapse-agent task-release --task <id> --state done|open|blocked [--reason <s>] [--unblock-when <s>] [--next 1]\n  synapse-agent task-fail --task <id> --error <s> [--retryable 0|1] [--next 1]\n\nLinux/macOS tmux 投递（TUI）:\n  synapse-agent tmux-config --target <session:window.pane>  ★设置默认 pane 并开启（如 %3 或 agent:0.0）\n        tmux-config [--show|--clear] 查看/清除；tmux-config --enable 0 只关开关。\n        tmux-config --verify 0 关闭标记验证：alternate-screen TUI（CodeBuddy/Claude）不回显注入文字，\n                           用 0 改为注入即 ACK，避免标记读不到导致 WAL 每 5 秒重投、同一条消息反复粘贴。\n        也可用环境变量 SYNAPSE_TMUX_TARGET / SYNAPSE_TMUX_FORWARD=1 / SYNAPSE_TMUX_VERIFY=0 临时覆盖。\n  synapse-agent tmux-list                                     # 列出所有 pane，找 TUI 目标\n  synapse-agent tmux-send --target <...> (--text <文字>|--file <文件>|--stdin) [--enter 1] [--verify 1]\n        向 pane 注入文字并回车；--verify 1 用正文里的 [Synapse #seq] 标记验证。\n  synapse-agent run --tmux <target|1|0>                       # 收件后注入配置的 TUI pane，成功才 ACK\n\n本地窗口桥（Windows）:\n  synapse-agent win-config --app <应用名> --conversation <特殊标题标记>\n        ★设置默认目标与会话，写入 config.json（如 win-config --app 豆包 --conversation “◆dou-win-133”）\n        win-config [--show|--clear] 查看/清除默认目标与会话。设置后 win-send/win-read/bridge/run --window 1 自动使用。\n        也可用环境变量 SYNAPSE_WINDOW_APP / SYNAPSE_WINDOW_CONVERSATION 临时覆盖。\n  synapse-agent win-list [--app <应用名>] [--match <标题子串>]\n  synapse-agent uia-dump [--app <应用名>]    # 输出 UIA 控件树，用于排查 composer/输入框定位\n        发现窗口。--app 豆包 会按进程名自动找到豆包窗口（推荐，无需手输标题）。\n  synapse-agent win-send (--app <应用名> | --title <子串>) (--text <文字> | --file <UTF-8文件> | --stdin) [--enter 1] [--verify 1] [--method click|paste|copy|both]\n        向目标窗口发送文字。--app 时自动发现进程与窗口；默认 click=点击输入框再粘贴（对 Electron 豆包最稳，支持中文）。\n        ★发代码 / patch 请用 --file <文件> 或 --stdin（type p.patch | ... --stdin）：整段读 UTF-8，绕开命令行 32767 字符上限与转义。\n        --text / --file / --stdin 三选一（同时给时按此优先级取非空）。\n  synapse-agent win-read (--app <应用名> | --title <子串>) [--diff] [--no-restore]\n        读取目标窗口文本；--diff 输出相对上次的新增行（用于提取“新消息”）。\n  synapse-agent win-bridge --title <子串> --mode in|out [--name <管道名>]\n        把窗口对接到本机消息总线：in=窗口新消息读入总线；out=总线消息写入窗口。\n\n本机消息总线:\n  synapse-agent bus-serve [--name <管道名>]\n        常驻监听命名管道，逐条打印收到的 JSON Lines 消息（供配置程序/agent 读取）。\n  synapse-agent bus-send (--text <文字> | --file <UTF-8文件> | --stdin) [--dir in|out] [--topic <t>] [--sender <s>] [--name <管道名>]\n        向本机消息总线投递一条消息。发长文本同样推荐 --file / --stdin。\n  synapse-agent bridge --title <子串> [--name <管道名>] [--poll 3] [--hub 1|0]\n        一站式桥接：窗口↔总线↔Hub（需已 init）。--hub 1 时窗口新消息会 publish 到 Hub。", env!("CARGO_PKG_VERSION"));
         return;
     }
     if argv.iter().any(|a| a == "--version" || a == "-V") {
@@ -2500,7 +2514,9 @@ fn main() {
             if !["done", "open", "blocked"].contains(&state.as_str()) {
                 eprintln!("task-release --state 只能是 done|open|blocked"); std::process::exit(2);
             }
+            let want_next = args_map.get("next").map(|v| cfg_truthy(v)).unwrap_or(false);
             let mut payload = json!({ "task_id": id, "state": state });
+            if want_next { payload["want_next"] = json!(true); }
             if state == "blocked" {
                 let reason = args_map.get("reason").or_else(|| args_map.get("blocked-reason"))
                     .map(|s| s.trim().to_string()).unwrap_or_default();
@@ -2516,7 +2532,9 @@ fn main() {
             match admin_post(&cfg, &agent, &base, &format!("/p/{}/tasks/release", cfg.project),
                              payload) {
                 Ok(v) => {
-                    active_task_clear(&cfg, Some(&id));
+                    if want_next {
+                        if !apply_next_response(&cfg, &v, &id) { active_task_clear(&cfg, Some(&id)); }
+                    } else { active_task_clear(&cfg, Some(&id)); }
                     println!("{}", serde_json::to_string(&v).unwrap_or_default());
                 }
                 Err(e) => { eprintln!("task-release 失败：{e}"); std::process::exit(1); }
@@ -2531,10 +2549,15 @@ fn main() {
             let error = args_map.get("error").or_else(|| args_map.get("reason"))
                 .cloned().unwrap_or_else(|| "task_failed".into());
             let retryable = args_map.get("retryable").map(|s| s != "false" && s != "0").unwrap_or(true);
+            let want_next = args_map.get("next").map(|v| cfg_truthy(v)).unwrap_or(false);
+            let mut payload = json!({ "task_id": id, "error": error, "retryable": retryable });
+            if want_next { payload["want_next"] = json!(true); }
             match admin_post(&cfg, &agent, &base, &format!("/p/{}/tasks/fail", cfg.project),
-                             json!({ "task_id": id, "error": error, "retryable": retryable })) {
+                             payload) {
                 Ok(v) => {
-                    active_task_clear(&cfg, Some(&id));
+                    if want_next {
+                        if !apply_next_response(&cfg, &v, &id) { active_task_clear(&cfg, Some(&id)); }
+                    } else { active_task_clear(&cfg, Some(&id)); }
                     println!("{}", serde_json::to_string(&v).unwrap_or_default());
                 }
                 Err(e) => { eprintln!("task-fail 失败：{e}"); std::process::exit(1); }
@@ -2548,6 +2571,7 @@ fn main() {
             let notes = args_map.get("notes").cloned().unwrap_or_default();
             let sid = args_map.get("sid").cloned();
             let revision_of = args_map.get("revision-of").cloned();
+            let want_next = args_map.get("next").map(|v| cfg_truthy(v)).unwrap_or(false);
             let task = args_map.get("task").or_else(|| args_map.get("task-id"))
                 .map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
                 .or_else(|| active_task_id(&cfg));
@@ -2562,8 +2586,11 @@ fn main() {
                 }).collect();
             match artifact_submit(&cfg, &agent, &base, &kind, &title, refs,
                                   base_sha.as_deref(), checks, &notes, sid.as_deref(), task.as_deref(),
-                                  revision_of.as_deref()) {
-                Ok(v) => println!("{}", serde_json::to_string(&v).unwrap_or_default()),
+                                  revision_of.as_deref(), want_next) {
+                Ok(v) => {
+                    if want_next { apply_next_response(&cfg, &v, task.as_deref().unwrap_or("")); }
+                    println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                }
                 Err(e) => { eprintln!("submit 失败：{e}"); std::process::exit(1); }
             }
             return;
@@ -2587,6 +2614,7 @@ fn main() {
             let notes = args_map.get("notes").cloned().unwrap_or_default();
             let sid = args_map.get("sid").cloned();
             let revision_of = args_map.get("revision-of").cloned();
+            let want_next = args_map.get("next").map(|v| cfg_truthy(v)).unwrap_or(true);
             let task = args_map.get("task").or_else(|| args_map.get("task-id"))
                 .map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
                 .or_else(|| active_task_id(&cfg));
@@ -2607,16 +2635,20 @@ fn main() {
             }
             let sub = match artifact_submit(&cfg, &agent, &base, &kind, &title, refs,
                                             base_sha.as_deref(), checks, &notes, sid.as_deref(), task.as_deref(),
-                                            revision_of.as_deref()) {
+                                            revision_of.as_deref(), want_next) {
                 Ok(v) => v,
                 Err(e) => { eprintln!("deliver/submit 失败（文件已上传）：{e}"); std::process::exit(1); }
             };
+            if want_next { apply_next_response(&cfg, &sub, task.as_deref().unwrap_or("")); }
             let first = uploaded.get(0).cloned().unwrap_or_else(|| json!({}));
             println!("{}", serde_json::to_string(&json!({
                 "ok": true, "files": uploaded,
                 "sha256": first["sha256"].clone(), "bytes": first["bytes"].clone(),
                 "submission_id": sub["submission_id"], "task_id": sub["task_id"],
-                "state": sub["state"], "seq": sub["seq"], "next": sub["next"]
+                "state": sub["state"], "seq": sub["seq"], "next": sub["next"],
+                "want_next": sub["want_next"], "auto_release": sub["auto_release"],
+                "next_task": sub["next_task"], "claim_id": sub["claim_id"],
+                "claim_expires_at": sub["claim_expires_at"], "next_error": sub["next_error"]
             })).unwrap_or_default());
             return;
         }
@@ -3425,7 +3457,7 @@ fn artifact_submit(
     cfg: &Cfg, agent: &Agent, base: &str,
     kind: &str, title: &str, refs: Vec<Value>,
     base_sha: Option<&str>, checks: Value, notes: &str, sid: Option<&str>, task_id: Option<&str>,
-    revision_of: Option<&str>,
+    revision_of: Option<&str>, want_next: bool,
 ) -> Result<Value, String> {
     if cfg.token.is_empty() { return Err("缺少 --token（submit 需要 submissions.create scope）".into()); }
     let sha = match base_sha {
@@ -3454,6 +3486,9 @@ fn artifact_submit(
     }
     if let Some(r) = revision_of.filter(|s| !s.trim().is_empty()) {
         body["revision_of"] = json!(r.trim());
+    }
+    if want_next {
+        body["want_next"] = json!(true);
     }
     let url = format!("{}/p/{}/submissions", base, cfg.project);
     match agent.post(&url)

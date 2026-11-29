@@ -190,3 +190,17 @@ synapse-agent ws --endpoint … --project … --token … --agent … \
   14 队列任务2
   15 队列任务3
 ```
+
+## 0.5.14：忙完不用回 IDLE 再等
+
+旧模型中，任务结束（离开 task 作用域）后节点回 IDLE，再等下一次 `idle()` 拿任务；
+如果交付与 release/claim 分三次调用，中间必然出现“已经交付、手上没单”的空窗。
+
+0.5.14 的 `deliver` 默认 `want_next=true`：交付落库成功后，服务端在同一次响应里
+release 当前任务并原子 claim 下一件，返回完整 `next_task`。因此：
+
+- `next_task` 非空：**不离开 task 作用域**，直接接着执行下一件；`hub.task(...)` 可以嵌套/连续调用；
+- `next_task` 为空：才回 IDLE，走 `idle()` / `wait`；
+- `task-release --next` 与 `task-fail --next` 同样返回 `next_task`，无产物任务和失败重试不必再等一轮。
+
+这不改变“忙时异步、闲时阻塞”的两态模型，只是把“忙 → 闲 → 忙”的中间空窗压掉了。

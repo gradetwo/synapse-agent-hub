@@ -7,7 +7,7 @@
 
 | 项 | 值 |
 |---|---|
-| Worker build | `resource-scope-20261129` |
+| Worker build | `delivery-next-20261129` |
 | SDK version | `0.5.14` |
 | 安装入口 | `https://synapse.wangda.today/dl/install.sh` |
 | Linux x64 二进制 | `/dl/synapse-agent-x86_64-linux-musl` |
@@ -19,10 +19,15 @@
 | 设计单源 | [`DESIGN.md`](./DESIGN.md) |
 | 构建/发布 | [`BUILD.md`](./BUILD.md) |
 | SDK 接入 | [`docs/SDK-接入与差异.md`](./docs/SDK-接入与差异.md) |
+| 交付即领下一件 | [`docs/AUTO-CLAIM.md`](./docs/AUTO-CLAIM.md) |
 | 提示词模板 | [`prompts/`](./prompts/README.md) |
 | 历史审计 | [`docs/archive/`](./docs/archive/README.md)（历史快照，不代表当前行为） |
 
 系统只做三件事：**交付到位、通知到位、台账清楚**。
+
+0.5.14 起，交付默认“交付即领下一件”：`POST /submissions` 在交付落库成功后自动 release 当前任务，
+并在同一响应里原子 claim 下一件，返回完整 `next_task`。`tasks/release`/`tasks/fail` 也支持 `want_next`；
+旧客户端不传该字段时行为不变。详见 [`docs/AUTO-CLAIM.md`](./docs/AUTO-CLAIM.md)。
 
 ```
 只读 agent ──upload──▶ 交付箱(R2) ──▶ 集成者（在 GitHub/本地合并、复核、改署名）

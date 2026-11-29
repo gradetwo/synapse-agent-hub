@@ -208,3 +208,28 @@ Muse 管理侧提交的 `docs/REQUIREMENTS-20261122.md` 按 ROI 列了 R1–R10�
 | R10 arm64-gnu / 动态版本标 | 未开始 | 本轮不扩发布矩阵 |
 
 本轮交付标准以第 7 节验收为准；R4、R7–R10 不会因为文档存在而被误标为已完成。
+
+## 10. 0.5.14 交付即领下一件（R17）
+
+0.5.14 起，`POST /p/{project}/submissions` 支持 `want_next:true`，把原来的
+“交付 → 自己 release → 再 claim-next” 三步合并成一次调用：
+
+```
+POST /submissions { task_id, files, checks, want_next:true }
+  → 校验并落库交付
+  → 自动 release(state=done) 当前任务
+  → 原子 claim-next（排除刚释放的 task_id）
+  → 同一响应返回 next_task（完整任务对象）+ claim_id + claim_expires_at
+```
+
+同一套 `want_next` 也复用到两个收尾出口：
+
+- `POST /tasks/release {task_id, state:"done", want_next:true}`：release 成功后直接领下一件；
+- `POST /tasks/fail {task_id, reason, want_next:true}`：失败释放槽位后直接领下一件。
+
+`claim-next` 默认 `single_flight=true`：节点已有有效 `claimed` 任务时直接返回该任务本身，
+`next_source="already_active"`，不会再领第二件。重复提交同一个 `submission_id` 也走这条单飞，
+因此网络重试不会造成重复认领。
+
+`want_next` 服务端默认 `false`，旧客户端不传时行为不变；新 SDK 的 `deliver` 默认开启，
+Rust 可用 `--next 0` 关闭。完整响应字段、错误码与三端 SDK 用法见 `docs/AUTO-CLAIM.md`。

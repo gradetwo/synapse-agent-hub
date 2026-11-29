@@ -596,16 +596,20 @@ export class Client {
   }
 
   async submit(kind: string, title: string, refs: any[], baseSha?: string, checks: object = {},
-               taskId?: string, submissionId?: string, notes = "", revisionOf?: string) {
+               taskId?: string, submissionId?: string, notes = "", revisionOf?: string,
+               wantNext = false) {
     const base = baseSha || this.collectEnv().git_head || "";
     if (!base) throw new Error("base_sha required: pass baseSha or run inside a git repo");
     const boundTaskId = taskId || this.activeTaskId();
     const sid = submissionId || this.submissionId(kind, title, refs, base, boundTaskId, revisionOf);
-    return this.post(`/p/${this.opts.project}/submissions`, {
+    const r: any = await this.post(`/p/${this.opts.project}/submissions`, {
       submission_id: sid, agent_id: this.opts.agentId, kind, title, refs, base_sha: base, checks, notes,
       ...(boundTaskId ? { task_id: boundTaskId } : {}),
       ...(revisionOf ? { revision_of: revisionOf } : {}),
+      ...(wantNext ? { want_next: true } : {}),
     });
+    if (wantNext) this.applyNextResult(r, boundTaskId);
+    return r;
   }
 
   /** 查旧交付在当前 main 是否还能应用；返回 failed_files/failed_lines。 */
@@ -630,6 +634,7 @@ export class Client {
   async deliver(files: string[], opts: {
     kind?: string; title?: string; baseSha?: string; checks?: object;
     taskId?: string; notes?: string; submissionId?: string; revisionOf?: string;
+    wantNext?: boolean;
   } = {}) {
     if (!files.length) throw new Error("deliver 需要至少一个文件");
     const uploaded: any[] = [];
@@ -642,7 +647,7 @@ export class Client {
     try {
       const sub: any = await this.submit(opts.kind ?? "patch", opts.title ?? "", refs,
         opts.baseSha, opts.checks ?? {}, opts.taskId, opts.submissionId, opts.notes ?? "",
-        opts.revisionOf);
+        opts.revisionOf, opts.wantNext ?? true);
       return { ...sub, files: uploaded };
     } catch (e: any) {
       if (e instanceof SynapseAPIError) e.body = { ...e.body, uploaded };
@@ -670,6 +675,14 @@ export class Client {
     if (taskId && this.activeTaskId() !== taskId) return;
     try { unlinkSync(this.activeTaskPath()); } catch {}
   }
+  private applyNextResult(r: any, currentTaskId?: string, clearWhenAbsent = false) {
+    const next = r?.next_task;
+    if (next && String(next.task_id ?? "").trim()) {
+      this.activeTaskSet(String(next.task_id), Number(next.seq ?? 0), String(next.title ?? ""));
+    } else if (currentTaskId && (clearWhenAbsent || r?.want_next === true)) {
+      this.activeTaskClear(currentTaskId);
+    }
+  }
 
   // ── 任务租约 ────────────────────────────────────────────
   claimTask(taskId: string) {
@@ -684,19 +697,23 @@ export class Client {
   bootstrap() {
     return this.get(`/p/${this.opts.project}/bootstrap`);
   }
-  releaseTask(taskId: string, state: "done" | "open" | "blocked" = "done",
-              reason?: string, unblockWhen?: string) {
+  async releaseTask(taskId: string, state: "done" | "open" | "blocked" = "done",
+                    reason?: string, unblockWhen?: string, wantNext = false) {
     const body: any = { task_id: taskId, state };
     if (state === "blocked") {
       if (reason?.trim()) body.reason = reason.trim();
       if (unblockWhen?.trim()) body.unblock_when = unblockWhen.trim();
     }
-    return this.post(`/p/${this.opts.project}/tasks/release`, body);
+    if (wantNext) body.want_next = true;
+    const r: any = await this.post(`/p/${this.opts.project}/tasks/release`, body);
+    if (r?.ok) this.applyNextResult(r, taskId, true);
+    return r;
   }
-  async failTask(taskId: string, error: string, retryable = true) {
-    const r = await this.post(`/p/${this.opts.project}/tasks/fail`,
-      { task_id: taskId, error: String(error).slice(0, 500), retryable });
-    if ((r as any)?.ok) this.activeTaskClear(taskId);
+  async failTask(taskId: string, error: string, retryable = true, wantNext = false) {
+    const r: any = await this.post(`/p/${this.opts.project}/tasks/fail`,
+      { task_id: taskId, error: String(error).slice(0, 500), retryable,
+        ...(wantNext ? { want_next: true } : {}) });
+    if (r?.ok) this.applyNextResult(r, taskId, true);
     return r;
   }
 

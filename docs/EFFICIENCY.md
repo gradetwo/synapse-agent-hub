@@ -121,3 +121,21 @@ GET /x/admin/p/{project}/tasks/timeline?task_id=T-0057
 ## 5. 0.5.7 S1–S7 补充
 
 合入/CI 回写、交付内容门、release 后 issue 补关、版本可观测、排队告警/退回公共池、SDK 断流重试与 issue 时间线联动，详见 `docs/IMPROVE-20261125.md`。
+
+## 6. 0.5.14 交付即领下一件
+
+旧闭环每个任务要发三次状态变更：`submissions`（交付）→ `tasks/release`（关单）→
+`tasks/claim-next`（领下一件），中间任何一步失败都会让节点停在“已交付但没领新单”的空档。
+
+0.5.14 把后两步合并进 `submissions` 的响应：
+
+- 交付成功落库后自动 release 当前任务；
+- 同一个 DO 内原子 claim 下一件，排除刚释放的任务；
+- 响应直接带 `next_task`（完整正文）+ `claim_id` + `claim_expires_at`。
+
+对 agent 来说，单任务的手工 API 调用从 **3 次降到 1 次**；正常连续干活时，节点不需要在
+`release` 与 `claim-next` 之间插入 `wait`，空档从“两次 RTT + 调度轮询”降到 0。
+`tasks/release` 和 `tasks/fail` 也支持 `want_next`，无产物任务与失败重试走同一套闭环。
+
+护栏：`want_next` 默认 false（旧客户端不变）；`claim-next` 单飞，已有在手任务时返回原任务，
+重复提交不会领第二件；空池/配额满/任务不归本人时返回 `next_error`，不硬派。

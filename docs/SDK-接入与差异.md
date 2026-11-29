@@ -170,3 +170,38 @@ Python/TS 用 `Client.report()` / `Client.publish()`；只有 Rust 二进制时�
 - Python/TS 的 `upgrade(apply=True)` 只有在设置 `SYNAPSE_UPGRADE_CMD`/`YANSHI_UPGRADE_CMD` 时才执行，避免任意远程脚本执行。
 - Rust `upgrade --apply 1` 下载、sha256 比对、失败保留原文件；同版本直接 no-op。
   该升级路径依赖 `sha256sum`，目前面向 Linux；其它平台请手动替换二进制。
+
+## 8. 交付即领下一件（0.5.14）
+
+三端 `deliver` 默认 `want_next=true`，交付落库后服务端自动 release 当前任务并原子 claim
+下一件；响应里的 `next_task` 是完整任务对象，直接开工，不要再 `claim-next`。
+
+```python
+# Python：默认自动领下一件；不需要时显式关闭
+r = client.deliver(files=["out/result.patch", "out/RECEIPT.md"], task_id="T-1")
+next_task = r.get("next_task")          # 非空 = 已持有下一件
+client.deliver(..., want_next=False)    # 旧式：交付后自己 task-release
+client.release_task("T-1", "done", want_next=True)   # 无产物任务：release + claim
+client.fail_task("T-1", "build failed", want_next=True)
+```
+
+```ts
+// TypeScript：opts.wantNext 默认 true
+const r = await client.deliver(["out/result.patch"], { taskId: "T-1" });
+const next = (r as any).next_task;
+await client.deliver(["out/result.patch"], { wantNext: false });
+await client.releaseTask("T-1", "done", undefined, undefined, true);
+await client.failTask("T-1", "build failed", true, true);
+```
+
+```bash
+# Rust：deliver 默认自动领；--next 0 关闭
+synapse-agent deliver --file out/result.patch --task T-1
+synapse-agent deliver --file out/result.patch --task T-1 --next 0
+synapse-agent task-release --task T-1 --state done --next
+synapse-agent task-fail --task T-1 --error "build failed" --next
+```
+
+`next_task=null` 时看 `next_error`（`no_task_available` / `agent_task_limit_exceeded` /
+`task_unbound` / `task_not_owned` / `task_blocked`）；只有 `no_task_available` 才继续
+`wait`/`claim-next`。重复提交同一个 `submission_id` 由服务端单飞去重，不会二次认领。

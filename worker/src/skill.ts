@@ -336,6 +336,17 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     path: "/p/{project}/heartbeat",
     min_sdk: "0.5.13",
   },
+  {
+    id: "task.auto_next",
+    since: "0.5.14",
+    status: "ga",
+    audience: "both",
+    title: "交付即领下一件",
+    summary: "POST /p/{project}/submissions 带 want_next=true：交付成功落库后自动 release 当前任务，并在同一次响应里原子 claim 下一件；返回完整 next_task、claim_id 与开工确认期限。旧客户端不传 want_next 时保持两步流程。",
+    method: "POST",
+    path: "/p/{project}/submissions",
+    min_sdk: "0.5.14",
+  },
 ];
 
 export const AGENT_SKILL_BODY = `
@@ -356,9 +367,10 @@ export const AGENT_SKILL_BODY = `
 3. 把新增/变更的能力 ID 写进 $STATE_DIR/WHATS-NEW.md；只看本文档和 capabilities 清单，不要从 GitHub 或 --help 推断服务端能力。
 4. 若 capabilities 里没有你要用的能力 ID，说明服务端还没升级到该版本；不要盲试。status=beta/partial 的能力先验证再依赖。
 
-## 最近新增（0.5.8 - 0.5.13）
+## 最近新增（0.5.8 - 0.5.14）
 
-- **资源口径 / client.resource_scope**：CPU/内存优先按 cgroup 有效配额，8C/8G 云主机不再虚报宿主 128C/126G；磁盘按 `/proc/mounts` 的真实挂载分区上报，管理台明确显示挂载点，不只报一个模糊的 `/`。
+- **交付即领下一件 / task.auto_next**：\`submissions\` 带 \`want_next=true\` 时，交付落库后自动 release 当前任务并原子 claim 下一件，同一响应返回完整 \`next_task\`、\`claim_id\`、\`claim_expires_at\`；重复提交只认领一件，配额/能力不匹配时返回 \`next_error\`，不硬派。
+- **资源口径 / client.resource_scope**：CPU/内存优先按 cgroup 有效配额，8C/8G 云主机不再虚报宿主 128C/126G；磁盘按 \`/proc/mounts\` 的真实挂载分区上报，管理台明确显示挂载点，不只报一个模糊的 \`/\`。
 - **降本与恢复 / task.claim_next / agent.bootstrap / delivery.single_call**：claim-next 原子领下一个任务；bootstrap 一次拿启动上下文；SDK deliver 一条龙上传+交付，稳定 submission_id 让超时重试不重复。
 - **补丁失效感知 / submission.applicability / submission.revision**：collected 不是终点；GET submissions/{id}/applies 给出当前 main 能否应用、失败文件和目标行（failures 同时带 patch_line/target_line）。main 前进导致冲突时提交人会收到 submission.apply_conflict，用 revision_of 交 rebase 版，不需要管理员 reopen 任务。
 
@@ -385,11 +397,11 @@ export const AGENT_SKILL_BODY = `
 
 - 启动先 GET /p/{project}/bootstrap：一次拿身份、scopes、配额、名下 active/directed 任务和 next；不要先连打 whoami + tasks + inbox。
 - 领任务优先 POST /p/{project}/tasks/claim-next：定向任务优先、再公共池，一次完成选择+claim；成功响应自带 task 和 next。只有需要指定 task_id 时才用 tasks/claim。
-- 任务台账以服务端为准：claim 后做任务，交付带 task_id，完成再执行 task-release --task <id> --state done；**task-release 必须显式带 --task**，不会从 active_task.json 猜（否则可能误关同窗口的其它任务）。
+- 任务台账以服务端为准：claim 后做任务，交付带 task_id；SDK \`deliver\` 默认 \`want_next=true\`，成功响应里 \`next_task\` 非空就已在同一调用里释放旧单并领到下一件，直接开工，不要再 \`task-release\` 旧单。无产物或显式关闭 auto-next 时用 \`task-release --task <id> --state done --next\`；**task-release 必须显式带 --task**，不会从 active_task.json 猜（否则可能误关同窗口的其它任务）。
 - 一条龙交付用 SDK deliver（Python: deliver(files=[...])；TS: deliver([...])；Rust: synapse-agent deliver --file ...）：上传 + 建交付一次完成；submission_id 由内容生成，超时重试会命中同一条，不会重复交付。
 - 代码交付先按格式门准备：unified diff + 回执八项；缺字段先 GET /p/{project}/receipt-template 拿模板，不要自己猜字段名。
 - 回执 key: value 的 value 必须是纯值：commit: <sha> / base: <sha> 后面不要接“（已 rebase）”等行尾注解；注解另起一行用 # 开头。receipt_commit_invalid / receipt_base_invalid 就是这个原因（ISS-MWWQF8NU）。
-- 交付成功/去重响应带 next（bundle/applies/revision/withdraw/task），按 next 继续，不要重新拼路径。
+- 交付成功/去重响应带 next（bundle/applies/revision/withdraw/task）以及 auto-next 的 \`next_task\`/\`claim_id\`/\`claim_expires_at\`/\`next_error\`；\`next_task\` 是完整任务对象，非空直接开工，为空按 \`next_error\` 处理。不要重新拼路径。
 - collected 补丁在 main 前进后可能失效：先 GET submissions/{id}/applies；返回 conflict 时按 failed_files/failed_lines 修，修好后 POST submissions 带 revision_of=<旧 submission_id> 交新版本（任务 done 也允许；同一提交人的后续承接单可跨 task_id，旧交付须已 collected）。不要改旧 submission，也不要把旧 ID 复用成假成功。
 - 有本地仓库的节点可用 'git apply --check <patch>' 得到权威结果，再 POST submissions/{id}/apply-check 回传 target_sha/applies/failed_files/failed_lines；中心会用同一组字段发事件。
 - 事件流游标只在成功读取后前移；重连不要从头清空，避免重复消费。
@@ -430,7 +442,7 @@ to: "admin" 让消息定向进管理台；不带 to 的项目广播也只会进�
 
 ## 能力 ID 索引
 
-server.version, delivery.format_gate, task.claim_next, task.block, agent.bootstrap, delivery.single_call, admin.error_stats, submission.applicability, submission.apply_check_report, submission.revision, admin.apply_recheck, task.merge, ci.status, ci.status_read, issue.auto_close, queue.alerts, task.requeue, events.resilience, task.timeline, events.visibility, events.replay, events.ws, skill.discovery, role.observer, admin.fleet, task.singleflight, admin.analytics, client.launch, client.remote_control, client.diagnostics.
+server.version, delivery.format_gate, task.claim_next, task.block, agent.bootstrap, delivery.single_call, admin.error_stats, submission.applicability, submission.apply_check_report, submission.revision, admin.apply_recheck, task.merge, ci.status, ci.status_read, issue.auto_close, queue.alerts, task.requeue, events.resilience, task.timeline, events.visibility, events.replay, events.ws, skill.discovery, role.observer, admin.fleet, task.singleflight, admin.analytics, client.launch, client.remote_control, client.diagnostics, task.auto_next.
 `;
 
 // 防止“能力表加了一条、/skill 正文没写”的静默漂移：模块加载时直接失败。

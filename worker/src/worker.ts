@@ -16,7 +16,7 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "resource-scope-20261129";
+const BUILD_TAG = "delivery-next-20261129";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
 const SDK_VERSION = "0.5.14";
 
@@ -2386,9 +2386,16 @@ async function admin(req: Request, env: Env, url: URL) {
           hint: "这个 submission_id 已撤回归档，重试不能复活它；换新 ID 重新交付，或先 GET submissions 查看状态。",
           use: { method: "POST", path: `/x/admin/p/${project}/submissions`, body_template: { submission_id: "sub-<new-id>" } },
         });
+        const auto = await autoNextAfterSubmission(stub, project, agentId, sid,
+                                                   String(old?.task_id ?? taskId ?? ""),
+                                                   b.want_next === true);
         return json({ submission_id: sid, state: old?.state ?? "delivered", review_state: old?.review_state ?? "pending",
                       deduped: true, seq: null, task_id: old?.task_id ?? taskId,
                       task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, auto_bound: bind.autoBound,
+                      want_next: b.want_next === true, auto_release: auto.auto_release ?? null,
+                      next_task: auto.next_task ?? null, claim_id: auto.claim_id ?? null,
+                      claim_expires_at: auto.claim_expires_at ?? null,
+                      next_error: auto.next_error ?? null, next_source: auto.next_source ?? null,
                       next: submissionNext(project, sid, old?.task_id ?? taskId, old?.state ?? "delivered") });
       }
       if (rev.row?.submission_id) {
@@ -2410,12 +2417,19 @@ async function admin(req: Request, env: Env, url: URL) {
                                           overtake: bind.overtake, overtake_reason: bind.overtake ? overtakeReason : null },
                                dedupe_key: `sub:${sid}` }),
       }));
+      const seqBody = await seq.json();
+      const auto = await autoNextAfterSubmission(stub, project, agentId, sid, taskId,
+                                                 b.want_next === true);
       return Response.json({ submission_id: sid, state: "delivered", review_state: "pending", task_id: taskId,
                              task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, auto_bound: bind.autoBound,
                              revision_of: rev.row?.submission_id ?? null,
                              revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
                              base_sha: b.base_sha, apply_state: "unknown",
-                             overtake: bind.overtake, seq: await seq.json(),
+                             overtake: bind.overtake, seq: seqBody,
+                             want_next: b.want_next === true, auto_release: auto.auto_release ?? null,
+                             next_task: auto.next_task ?? null, claim_id: auto.claim_id ?? null,
+                             claim_expires_at: auto.claim_expires_at ?? null,
+                             next_error: auto.next_error ?? null, next_source: auto.next_source ?? null,
                              next: submissionNext(project, sid, taskId, "delivered") });
     }
 
@@ -3194,6 +3208,24 @@ async function listSubmissions(env: Env, project: string, url: URL, full = false
     by_state: byState, by_review: byReview,
     limit: 100, returned: rows.results.length, truncated: total > rows.results.length,
   });
+}
+
+/** 交付后的“交完即领下一件”：提交落库成功后，DO 原子完成 release+claim-next。
+ *  want_next 是显式 opt-in，旧 SDK 不传时保持原来的 submit→release 两步流程。 */
+async function autoNextAfterSubmission(stub: any, project: string, agentId: string,
+                                       submissionId: string, taskId: string, wantNext: boolean): Promise<any> {
+  if (wantNext !== true) return { attempted: false, next_task: null, next_error: "not_requested" };
+  try {
+    const r = await stub.fetch(new Request("https://do/tasks/auto-next", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project, agent_id: agentId, submission_id: submissionId,
+                             task_id: taskId || "", want_next: true }),
+    }));
+    return await r.json();
+  } catch (e: any) {
+    return { attempted: true, next_task: null, next_error: "auto_next_unavailable",
+             next_hint: String(e?.message ?? e).slice(0, 240) };
+  }
 }
 
 /** 交付成功/去重后的下一步；agent 不需要再拼 GET/withdraw 路径。 */

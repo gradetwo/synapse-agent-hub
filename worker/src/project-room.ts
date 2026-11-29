@@ -566,6 +566,7 @@ export class ProjectRoom implements DurableObject {
       case "report":       return this.report(body);
       case "tasks/claim":  return this.claim(body);
       case "tasks/claim-next": return this.claimNext(body);
+      case "tasks/auto-next": return this.autoNext(body);
       case "tasks/release":return this.release(body);
       case "tasks/fail":   return this.failTask(body);
       case "tasks/admin-retry": return this.adminRetry(body);
@@ -1606,6 +1607,8 @@ export class ProjectRoom implements DurableObject {
                     use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409);
     if (t.state === "claimed" && t.owner === b.agent_id && Number(t.lease_until ?? 0) > now)
       return json({ ok: true, task_id: String(t.task_id ?? t.id ?? b.task_id), lease_until: t.lease_until,
+                    claim_id: t.claim_id ?? null, claimed_at: t.claimed_at ?? null,
+                    claim_expires_at: t.lease_until, lease_expires_at: t.lease_until,
                     already: true, task: t, next: this.taskNext(String(b.project ?? t.project ?? this.projectName()),
                                                                  String(t.task_id ?? t.id ?? b.task_id)) });
     // 自领公共任务前检查名下已 claim 未完成任务；定向任务不受此限（管理员派单只提醒不拦截）。
@@ -1663,9 +1666,12 @@ export class ProjectRoom implements DurableObject {
         use: { claim_next: { method: "POST", path: `/p/${project}/tasks/claim-next`, required_scope: "tasks.claim" },
                mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409);
     const lease = now + this.taskLeaseMs();
+    const claimActive = t.state === "claimed" && t.owner === b.agent_id && Number(t.lease_until ?? 0) > now;
+    const claimId = claimActive && t.claim_id ? String(t.claim_id) : `claim-${crypto.randomUUID()}`;
+    const claimedAt = claimActive ? Number(t.claimed_at ?? now) : now;
     const claimedTask = { ...t, state: "claimed", owner: b.agent_id, released_by: null,
+                   claim_id: claimId, claimed_at: claimedAt,
                    ...(t.to ? { dispatch_state: "active" } : {}),
-                   ...(t.state === "claimed" ? {} : { claimed_at: now }),
                    lease_until: lease, updated_at: now };
     await this.st.put(`task:${b.task_id}`, claimedTask);
     await this.append({ project: b.project, sender: b.agent_id, topic: "task", kind: "claimed",
@@ -1674,7 +1680,9 @@ export class ProjectRoom implements DurableObject {
                                    priority: clampPriority(t.priority),
                                    deadline_at: t.deadline_at ?? null },
                         dedupe_key: `claim:${b.task_id}:${b.agent_id}:${now}` });
-    return json({ ok: true, task_id: b.task_id, lease_until: lease, task: claimedTask,
+    return json({ ok: true, task_id: b.task_id, lease_until: lease,
+                  claim_id: claimId, claimed_at: claimedAt, claim_expires_at: lease,
+                  lease_expires_at: lease, task: claimedTask,
                   next: this.taskNext(String(b.project ?? t.project ?? this.projectName()),
                                        String(b.task_id)) });
   }
@@ -1685,9 +1693,10 @@ export class ProjectRoom implements DurableObject {
       task: { method: "GET", path: `/p/${project}/tasks/${encodeURIComponent(taskId)}` },
       submit: { method: "POST", path: `/p/${project}/submissions`, required_scope: "submissions.create",
                 body_template: { task_id: taskId, base_sha: "<7-64 hex>", kind: "patch",
-                                 title: "<title>", refs: [], checks: { tests: { passed: 0, failed: 0 } } } },
+                                 title: "<title>", refs: [], checks: { tests: { passed: 0, failed: 0 } },
+                                 want_next: true } },
       release_done: { method: "POST", path: `/p/${project}/tasks/release`, required_scope: "tasks.release",
-                      body: { task_id: taskId, state: "done" } },
+                      body: { task_id: taskId, state: "done", want_next: true } },
       release_open: { method: "POST", path: `/p/${project}/tasks/release`, required_scope: "tasks.release",
                       body: { task_id: taskId, state: "open" } },
       claim_next: { method: "POST", path: `/p/${project}/tasks/claim-next`, required_scope: "tasks.claim" },
@@ -1703,8 +1712,26 @@ export class ProjectRoom implements DurableObject {
     const now = Date.now();
     const tasks = await this.listRawTasks();
     const taskIdOf = (t: any) => String(t?.task_id ?? t?.id ?? "");
+    const excluded = new Set<string>(
+      (Array.isArray(b?.exclude_task_ids) ? b.exclude_task_ids : [])
+        .map((x: any) => String(x ?? "").trim()).filter(Boolean));
+    // 单飞：节点已有有效 claimed 任务时，claim-next 返回它本身，而不是再领一件。
+    // 自动领下一件（delivery/release）也走这里，因此网络重试不会变成“一次交付领两件”。
+    if (b?.single_flight !== false) {
+      const active = tasks
+        .filter((t: any) => t && taskIdOf(t) && !excluded.has(taskIdOf(t))
+          && t.state === "claimed" && t.owner === agentId
+          && Number(t.lease_until ?? 0) > now)
+        .sort((a: any, b2: any) => this.compareQueue(a, b2, now))[0];
+      if (active) {
+        const r = await this.claim({ ...b, project, agent_id: agentId, task_id: taskIdOf(active) });
+        const d: any = await r.json().catch(() => ({ error: "claim_bad_payload" }));
+        return json({ ...d, single_flight: true, next_source: "already_active" }, r.status);
+      }
+    }
     const candidate = tasks.filter((t: any) => {
       if (!t || !taskIdOf(t) || t.dead_letter === true) return false;
+      if (excluded.has(taskIdOf(t))) return false;
       if (!this.retryReady(t, now)) return false;
       const state = String(t.state ?? "");
       if (t.to === agentId) {
@@ -1854,6 +1881,68 @@ export class ProjectRoom implements DurableObject {
     }
   }
 
+  /** claim-next 的统一结果：成功给完整 task + claim 租约；失败只给可读原因，不抛 404。 */
+  private async claimNextOutcome(project: string, agentId: string, excluded: string[] = [],
+                                 singleFlight = true): Promise<any> {
+    const r = await this.claimNext({ project, agent_id: agentId,
+                                     exclude_task_ids: excluded, single_flight: singleFlight });
+    const d: any = await r.json().catch(() => ({ error: "claim_bad_payload" }));
+    if (r.ok && d?.task) {
+      return { next_task: d.task, claim_id: d.claim_id ?? null,
+               claim_expires_at: d.claim_expires_at ?? d.lease_until ?? null,
+               next_source: d.next_source ?? (d.already ? "already_active" : "claimed"),
+               next_status: r.status };
+    }
+    return { next_task: null, next_error: String(d?.error ?? "no_task_available"),
+             next_hint: d?.hint ?? null, next_status: r.status,
+             ...(d?.active_tasks != null ? { active_tasks: d.active_tasks } : {}) };
+  }
+
+  /** 交付/释放后的一次性收尾：先把当前任务放掉，再原子领取下一件。
+   *  只在调用方明确 want_next=true 时执行；旧客户端不传该字段，行为完全不变。 */
+  private async autoNext(b: any): Promise<any> {
+    if (b?.want_next !== true) {
+      return { attempted: false, next_task: null, next_error: "not_requested" };
+    }
+    const project = String(b?.project ?? this.projectName());
+    const agentId = String(b?.agent_id ?? "").trim();
+    const taskId = String(b?.task_id ?? "").trim();
+    if (!agentId || !taskId) {
+      return { attempted: true, auto_release: { state: "not_bound" },
+               next_task: null, next_error: "task_unbound" };
+    }
+    const t: any = await this.st.get(`task:${taskId}`);
+    if (!t) return { attempted: true, auto_release: { state: "not_found" },
+                     next_task: null, next_error: "task_not_found" };
+    if (t.state === "blocked") {
+      return { attempted: true, auto_release: { state: "blocked", already: true },
+               next_task: null, next_error: "task_blocked" };
+    }
+    if (t.state !== "claimed") {
+      // 重复提交/重复 release 命中的是已经收尾的任务：不能再领一件，
+      // 否则网络重试会在第一次已 release 之后又领走第二件。
+      return { attempted: true, auto_release: { state: t.state, already: true },
+               next_task: null, next_error: "already_settled" };
+    }
+    if (t.owner !== agentId) {
+      return { attempted: true, auto_release: { state: "not_owned" },
+               next_task: null, next_error: "task_not_owned" };
+    }
+    let release: any = { state: t.state, already: false };
+    if (t.state === "claimed") {
+      const rr = await this.release({ ...b, project, agent_id: agentId, task_id: taskId,
+                                     state: "done", want_next: false });
+      const rd: any = await rr.json().catch(() => ({ error: "release_bad_payload" }));
+      if (!rr.ok) {
+        return { attempted: true, auto_release: rd, next_task: null,
+                 next_error: String(rd?.error ?? "release_failed") };
+      }
+      release = rd;
+    }
+    const next = await this.claimNextOutcome(project, agentId, [taskId], true);
+    return { attempted: true, auto_release: release, ...next };
+  }
+
   private async release(b: any) {
     const t: any = await this.st.get(`task:${b.task_id}`);
     if (!t) return json({ error: "not_found" }, 404);
@@ -1900,7 +1989,11 @@ export class ProjectRoom implements DurableObject {
       return json({ ok: true, state: t.state, pending_submissions: t.pending_submissions ?? 0,
                     already: true, blocked_reason: t.blocked_reason ?? null,
                     blocked_by: t.blocked_by ?? t.released_by ?? null,
-                    unblock_when: t.unblock_when ?? null });
+                    unblock_when: t.unblock_when ?? null,
+                    next_task: null,
+                    next_error: b.want_next === true
+                      ? (t.state === "blocked" ? "task_blocked" : "already_settled")
+                      : "not_requested" });
     }
     let state = want;
     // 所有出口都重算待取数；state=open/blocked 也要保留真实 pending，
@@ -1944,7 +2037,10 @@ export class ProjectRoom implements DurableObject {
     return json({ ok: true, state, pending_submissions: pending, promoted,
                   blocked_reason: next.blocked_reason || null,
                   blocked_by: next.blocked_by ?? null,
-                  unblock_when: next.unblock_when ?? null });
+                  unblock_when: next.unblock_when ?? null,
+                  ...(b.want_next === true && state !== "blocked"
+                    ? await this.claimNextOutcome(project, b.agent_id, [b.task_id], true)
+                    : { next_task: null, next_error: b.want_next === true ? "task_blocked" : "not_requested" }) });
   }
 
   /**
@@ -2096,7 +2192,10 @@ export class ProjectRoom implements DurableObject {
     const promoted = await this.promoteQueue(project, t.to);
     return json({ ok: true, task_id: id, state: next.state, attempts, max_attempts: maxAttempts,
                   retry_at: nextRetryAt, retry_in_ms: nextRetryAt ? Math.max(0, nextRetryAt - now) : null,
-                  dead_letter: dead, promoted, message: copy });
+                  dead_letter: dead, promoted, message: copy,
+                  ...(b.want_next === true
+                    ? await this.claimNextOutcome(project, b.agent_id, [id], true)
+                    : { next_task: null, next_error: "not_requested" }) });
   }
 
   /** 管理端手动重试死信/阻塞任务：清空本轮失败计数，重新入优先级队列。 */

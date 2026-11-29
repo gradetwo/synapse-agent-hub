@@ -86,7 +86,13 @@ YANSHI_WAIT=30 HOME=$STATE "$BIN" wait &
    则是终态或待管理端取件，都是不可 claim 的旧单：report 说明，不要接着干。
    已领的 task_id 与 lease_until 写进 $STATE 下的状态文件（如 claimed-tasks.txt），跨轮可查。
 3. 交付必须带 --task <task_id>（见【交付】），否则管理端对不上单。
-4. 关单在交付与汇报之后：HOME=$STATE "$BIN" task-release --task <task_id> --state done
+   交付默认 want_next=true：deliver 成功响应里的 next_task 非空时，服务端已在同一调用里释放旧单并原子领到下一件，
+   直接按 next_task 开工，不要再 claim-next，也不要再 task-release 旧单；next_task=null 时看 next_error，
+   只有 no_task_available / agent_task_limit_exceeded 才 wait 或单独 claim-next。
+   交付失败/格式门或 R5 检查不过不触发；修正后用同一 submission_id 重试，不会二次认领。
+4. 无产物或纯文档任务：report 后用 HOME=$STATE "$BIN" task-release --task <task_id> --state done --next
+   同一次响应也带 next_task。
+   旧式关单（显式 --next 0 或旧服务端）：task-release --task <task_id> --state done；
    有交付还没被取走时返回 released（已交付待取），最后一件取走后自动 done；
    这是正常状态，不是失败，不要重复 release。
    干不了先 report 写明原因，再 --state blocked；中途放弃用 --state open 并 report 说明。
@@ -136,7 +142,7 @@ wait 超时/没有消息只代表这一刻没有派单，不是收尾，也不�
 1. 拉代码：在项目 git 工作区执行 `git fetch origin`；工作区干净时 `git pull --ff-only`。有未提交改动时不要硬拉、不要 `reset --hard`/丢弃改动：先落盘或提交，或只读检查 `origin/main`（`git log --oneline HEAD..origin/main`、`git diff HEAD..origin/main`）再排查；非 git 项目跳过拉取，直接排查当前交付目录。
 2. 主动排查：围绕当前项目跑构建、测试、静态检查；看失败用例、最近提交、TODO/FIXME、panic/ERROR 日志、文档与实现不一致、明显能力缺口。只找问题，不顺手改任务范围外的代码。
 3. 发布 issue：每个问题一条，正文必须有文件:行号、复现步骤、影响范围；先对照 `$STATE/my-issues.txt` 和已知 issue，避免重复。一次最多挑 1–2 条自己解决：`synapse-agent issue ... --self`，或先普通上报再用 `issue-take`；把 issue_id 记进 `$STATE/my-issues.txt`，task_id 记进 claimed-tasks 状态文件。
-4. 认领执行：对自己认领的 task_id 先 `task-claim`，按正常闭环做完、交付、`task-release`；手上还有未完成任务时不再额外认领。
+4. 认领执行：对自己认领的 task_id 先 `task-claim`，按正常闭环做完、交付；交付默认自动领下一件（next_task 非空就直接开工），无产物时 task-release --next；手上还有未完成任务时不再额外认领。
 5. 旧 issue 续认领：任务完成回到 wait；如果管理员没有派新单，读 `$STATE/my-issues.txt`，对仍 open、task_id 为空、reporter 是自己的旧 issue 逐条执行 `synapse-agent issue-take --issue <id>`：成功就 claim 执行；409 issue_already_dispatched / issue_not_open 说明已被管理员处理或关闭，划掉跳过。一次只做 1 条。
 6. 继续找新问题：旧 issue 也没有可认领的，就回到第 1 步继续 `git pull` + 排查 + 发布新 issue，形成“排查 → 发 issue → 自领 1–2 条 → 做完 → 再排查”的循环，不要回到被动空等。
 节流与边界：两轮空闲自驱至少间隔 60 秒；同一问题不要重复发；项目 issue 配额默认 20 条/分钟，不要刷 issue 洪水。不要为了显得忙去改无关代码、猜问题、发无证据的 issue；不要抢别人的任务或替管理员派单。

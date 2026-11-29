@@ -169,14 +169,15 @@ projects(project PK, display_name, status, max_agents, max_storage_mb,
 | GET | `/p/{p}/tasks?mine=1` | tasks.read | 自查名下任务（open 定向/claimed/blocked/released），带 `counts_toward_limit` |
 | GET | `/p/{p}/tasks/{task_id}` | tasks.read | 自查单条任务；非本人名下 404 |
 | POST | `/p/{p}/tasks/claim` | tasks.claim | 认领公共任务；租约默认 12h（`LEASE_TTL_S`）；`claimed` ≥5 时 409 `agent_task_limit_exceeded` |
+| POST | `/p/{p}/tasks/claim-next` | tasks.claim | 领下一件；支持 `single_flight`（默认 true）与 `exclude_task_ids`；返回完整 `task` + `claim_id` + `claim_expires_at` |
 | GET | `/p/{p}/issues` | issues.read | 默认只列 `open` 且 `task_id IS NULL` 的 Issue；`status`/`task_id`/`offset`/`order` 可筛选，`include_tracked=1` 含已转任务 |
 | POST | `/p/{p}/issues/{id}/claim` | issues.report | 任意项目 agent 把未指派 open Issue 转成自己的任务；同样受 ≥5 限制 |
-| POST | `/p/{p}/tasks/release` | publish | `done \| blocked`；目标 done 且该任务仍有待取交付时只进 `released`（见 §7 联动） |
+| POST | `/p/{p}/tasks/release` | publish | `done \| blocked`；支持 `want_next`，release 成功后同响应返回 `next_task`；目标 done 且该任务仍有待取交付时只进 `released`（见 §7 联动） |
 | PUT | `/p/{p}/artifact/{sha256}` | artifact.write | 流式直传 R2 |
 | GET | `/p/{p}/artifact/{sha256}` | poll | 下载 |
 | GET | `/p/{p}/submissions` | submissions.read（存量 token 可用 submissions.create 兼容） | 返工节点只读交付列表；管理面 GET 同路径仍可看全字段 |
 | GET | `/p/{p}/submissions/{id}/bundle` | submissions.read（同上） | 下载补丁 bundle；数据面不返回管理审计字段 |
-| POST | `/p/{p}/submissions` | submissions.create | 建交付（校验 blob 存在 + base_sha） |
+| POST | `/p/{p}/submissions` | submissions.create | 建交付（校验 blob 存在 + base_sha）；`want_next=true` 时落库成功后自动 release+claim-next，同响应返回 `next_task` |
 | GET | `/p/{p}/ws-ticket` | 任意有效 token（无需额外 scope） | 一次性 WebSocket 票据（90s） |
 | GET | `/p/{p}/wsstat` | 任意有效 token（无需额外 scope） | 当前在线连接数 |
 | POST | `/p/enroll` | 公开（限流） | 自助注册，待管理员审批 |
@@ -295,6 +296,15 @@ delivered ──▶ collected ──▶ archived
 - `tasks/release` 目标为 `done` 时，DO 按 `(project, task_id, state='delivered')` 查待取数：大于 0 则任务只进 `released`（已交付待取，`pending_submissions` 记待取数），不许直接 `done`；显式传 `blocked` 等其它状态不走联动。release 响应带 `state` 与 `pending_submissions`。
 - 管理侧 `collect` / `archive` 一件带 `task_id` 的交付后，Worker 回调 DO `tasks/submission-settled` 重算待取数；`released` 且归零时 DO 把任务收成 `done` 并追加一条 `kind=done`（`closed_by: "collection"`）。回调失败不回滚取走状态，但 collect 响应的 `task_link` 会把失败响亮标出。
 - 没有 `task_id` 的旧交付与无交付的任务行为与此前完全一致（release 直接 `done`）。
+
+### 交付即领下一件（0.5.14 / R17）
+
+- `submissions` POST 的 `want_next=true` 只控制“交付成功后是否自动收尾”，不改变交付校验；校验失败仍只返回错误，不触发。
+- DO 内部 `tasks/auto-next` 先校验 `task_id`/owner/blocked，再 `release(state=done, want_next=false)`，随后 `claimNext(exclude_task_ids=[当前])`。
+- release 成功与 claim 成功在同一 DO 调用内完成，响应带 `next_task`、`claim_id`、`claim_expires_at`、`next_error`。
+- `tasks/claim-next` 默认单飞：已有有效 `claimed` 任务时返回该任务（`already=true`），防止重复提交/重试领第二件。
+- `tasks/release` 与 `tasks/fail` 的 `want_next` 走同一 `autoNext` 逻辑；`blocked` 不自动领下一件，返回 `next_error="task_blocked"`。
+- 服务端默认 `want_next=false`，旧客户端不传时保持原两步流程；`docs/AUTO-CLAIM.md` 是完整契约。
 
 ### 提交清单
 

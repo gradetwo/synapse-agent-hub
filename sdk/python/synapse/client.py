@@ -853,9 +853,12 @@ class Client:
                 files: Iterable[str | Path] | None = None, kind: str = "patch",
                 title: str = "", base_sha: str | None = None,
                 checks: dict | None = None, notes: str = "", task_id: str | None = None,
-                submission_id: str | None = None, revision_of: str | None = None) -> Any:
+                submission_id: str | None = None, revision_of: str | None = None,
+                want_next: bool = True) -> Any:
         """一条龙交付：deliver(files=[patch, RECEIPT.md]) 上传 + 建交付。
 
+        默认 want_next=True：服务端在交付落库后自动 release 当前任务，并在同一响应里
+        原子 claim 下一件（next_task/claim_id/claim_expires_at）；不需要再单独 claim-next。
         兼容旧用法 deliver(msgs)：不传 files 时仍是消息落盘。
         """
         if files is None:
@@ -869,7 +872,7 @@ class Client:
         try:
             sub = self.submit(kind, title, refs, base_sha=base_sha, checks=checks,
                               notes=notes, task_id=task_id, submission_id=submission_id,
-                              revision_of=revision_of)
+                              revision_of=revision_of, want_next=want_next)
         except SynapseAPIError as e:
             # 文件已上传但交付被拒：错误体带上已传文件，agent 不用重新上传。
             e.payload["uploaded"] = uploaded
@@ -924,7 +927,8 @@ class Client:
 
     def submit(self, kind: str, title: str, refs: list[dict], base_sha: str | None = None,
                checks: dict | None = None, notes: str = "", task_id: str | None = None,
-               submission_id: str | None = None, revision_of: str | None = None) -> dict:
+               submission_id: str | None = None, revision_of: str | None = None,
+               want_next: bool = False) -> dict:
         base = base_sha or self._git_head()
         if not base:
             raise SynapseAPIError(422, {"error": "base_sha_required",
@@ -939,7 +943,12 @@ class Client:
             body["task_id"] = task_id
         if revision_of:
             body["revision_of"] = revision_of
-        return self._post(f"/p/{self.project}/submissions", body)
+        if want_next:
+            body["want_next"] = True
+        result = self._post(f"/p/{self.project}/submissions", body)
+        if want_next:
+            self._apply_next_result(result, task_id)
+        return result
 
     def applies(self, submission_id: str, target_sha: str | None = None) -> dict:
         """查旧交付在当前 main 是否还能应用；返回 failed_files/failed_lines。"""
@@ -986,6 +995,17 @@ class Client:
         except FileNotFoundError:
             pass
 
+    def _apply_next_result(self, result: dict, current_task_id: str | None = None,
+                           clear_when_absent: bool = False) -> None:
+        """把 auto-next 的结果同步到本地 active_task；没有下一件就清掉已完成任务。"""
+        next_task = result.get("next_task") if isinstance(result, dict) else None
+        if isinstance(next_task, dict) and str(next_task.get("task_id") or "").strip():
+            nid = str(next_task["task_id"]).strip()
+            self._active_task_set(nid, int(next_task.get("seq") or 0),
+                                  str(next_task.get("title") or ""))
+        elif current_task_id and (clear_when_absent or result.get("want_next") is True):
+            self._active_task_clear(current_task_id)
+
     def task(self, task_id: str) -> TaskLease:
         return TaskLease(self, task_id)
 
@@ -1001,13 +1021,29 @@ class Client:
         """一次拿身份/配额/名下任务/下一步；启动时替代 whoami + tasks + inbox 三次探测。"""
         return self._get(f"/p/{self.project}/bootstrap")
 
-    def fail_task(self, task_id: str, error: str, retryable: bool = True) -> dict:
-        """上报执行失败：服务端按 max_attempts 决定退避重试或进死信；成功后清本地 active task。"""
-        r = self._post(f"/p/{self.project}/tasks/fail",
-                       {"task_id": task_id, "error": str(error)[:500], "retryable": bool(retryable)})
+    def release_task(self, task_id: str, state: str = "done", reason: str = "",
+                     unblock_when: str = "", want_next: bool = False) -> dict:
+        """交还/完成；want_next=True 时服务端在同一次调用里 release + claim 下一件。"""
+        body: dict = {"task_id": task_id, "state": state}
+        if state == "blocked":
+            if reason: body["reason"] = reason
+            if unblock_when: body["unblock_when"] = unblock_when
+        if want_next: body["want_next"] = True
+        r = self._post(f"/p/{self.project}/tasks/release", body)
         if r.get("ok"):
-            self._active_task_clear(task_id)
-            self.work(Work(state="idle"))
+            self._apply_next_result(r, task_id, True)
+        return r
+
+    def fail_task(self, task_id: str, error: str, retryable: bool = True,
+                  want_next: bool = False) -> dict:
+        """上报执行失败：服务端按 max_attempts 决定退避重试或进死信；成功后清本地 active task。"""
+        body = {"task_id": task_id, "error": str(error)[:500], "retryable": bool(retryable)}
+        if want_next: body["want_next"] = True
+        r = self._post(f"/p/{self.project}/tasks/fail", body)
+        if r.get("ok"):
+            self._apply_next_result(r, task_id, True)
+            if not r.get("next_task"):
+                self.work(Work(state="idle"))
         return r
 
     # ── 内部：HTTP ───────────────────────────────────────────
