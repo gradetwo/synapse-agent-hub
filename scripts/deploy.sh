@@ -57,6 +57,7 @@ SKIP_ARTIFACTS=0
 FORCE_WORKER=0
 FORCE_BINARIES=0
 FORCE_INSTALL=0
+SUPPLEMENT=0
 MIGRATION=""
 REUSE_D1=0
 REUSE_R2=0
@@ -476,14 +477,42 @@ build_native_linux() {
   write_sha "$DIST/$name"
 }
 
+# 本机能不能编这个目标（Apple SDK 不能跨平台，所以 mac 目标只认 macOS 主机）。
+host_can_build() {
+  case "$(uname -s)" in
+    Darwin) return 0 ;;
+    Linux) case "$1" in macos-*) return 1 ;; *) return 0 ;; esac ;;
+    *) return 1 ;;
+  esac
+}
+
+# 配置了但 dist/ 里还没有产物的目标：新平台（例如首次发 macOS）靠它被发现。
+pending_artifacts() {
+  local t n out=""
+  for t in $TARGETS; do
+    host_can_build "$t" || continue
+    n="$(artifact_for "$t")"
+    [ -f "$DIST/$n" ] || out="${out}${out:+ }$t"
+  done
+  printf '%s' "$out"
+}
+
 build_binaries() {
   if [ "$SKIP_BUILD" = 1 ]; then
     info "跳过编译（--skip-build）"
     return 0
   fi
   if [ "$RUST_CHANGED" = 0 ] && [ "$FORCE_BINARIES" = 0 ] && [ "$ALL" = 0 ]; then
-    info "Rust 未变化，跳过编译"
-    return 0
+    local pending
+    pending="$(pending_artifacts)"
+    if [ -z "$pending" ]; then
+      info "Rust 未变化且 ${DIST} 产物齐全，跳过编译"
+      return 0
+    fi
+    # 只补缺的那几个：新平台首次发布不必把已有的 Linux/Windows 全重建一遍。
+    info "Rust 未变化，但缺这些平台的产物：${pending}；本次只补编译它们"
+    TARGETS="$pending"
+    SUPPLEMENT=1
   fi
 
   info "编译目标：${TARGETS}（win=${WIN_TOOLCHAIN}）"
@@ -550,7 +579,7 @@ upload_binaries() {
     info "跳过 R2 上传（--skip-upload）"
     return 0
   fi
-  if [ "$RUST_CHANGED" = 0 ] && [ "$FORCE_BINARIES" = 0 ] && [ "$ALL" = 0 ]; then
+  if [ "$RUST_CHANGED" = 0 ] && [ "$FORCE_BINARIES" = 0 ] && [ "$ALL" = 0 ] && [ "$SUPPLEMENT" = 0 ]; then
     info "Rust 未变化，跳过 binary 上传"
     return 0
   fi
@@ -708,10 +737,18 @@ release_flow() {
     warn "检测到代理环境变量；R2 上传出现 fetch failed 时，可先尝试去掉代理重跑"
   fi
 
+  # 新增平台（如首次发 macOS）不会改动任何源文件，只看 git diff 会误判“没变更”；
+  # 这里把“配置了但 dist 里缺产物”也算成待发布。
+  local pending_art
+  pending_art="$(pending_artifacts)"
+  if [ -n "$pending_art" ] && [ "$SKIP_BUILD" = 0 ] && [ "$SKIP_UPLOAD" = 0 ]; then
+    info "以下平台还没有本地产物，本次会补编译并发布：${pending_art}"
+  fi
   if [ "$WORKER_CHANGED" = 0 ] && [ "$RUST_CHANGED" = 0 ] \
      && [ "$INSTALL_CHANGED" = 0 ] && [ "$SCHEMA_CHANGED" = 0 ] \
      && [ "$ALL" = 0 ] && [ "$FORCE_WORKER" = 0 ] \
-     && [ "$FORCE_BINARIES" = 0 ] && [ "$FORCE_INSTALL" = 0 ]; then
+     && [ "$FORCE_BINARIES" = 0 ] && [ "$FORCE_INSTALL" = 0 ] \
+     && [ -z "$pending_art" ]; then
     ok "没有需要发布的变更"
     return 0
   fi
