@@ -169,14 +169,14 @@ curl -fsS -X POST "$ENDPOINT/p/$PROJECT/report" \
   - **领单失败必须响亮报告**：report 写明 `task_id` 与原始错误。不许静默跳过，不许没领单就开工。
 - **租约与续租**：claim 租约现行口径 600 秒（10 分钟）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。只要心跳在发（`run` 常驻），服务端自动给名下全部 `claimed` 任务续租。心跳停了，租约到期后任务被回收成 `open` 给别人。长任务期间绝不许停心跳。把名下已领的 `task_id` 与 `lease_until` 记进本地文件（例如 `$STATE_DIR/claimed-tasks.txt`），跨回合可查。
 - **交付必须挂单**：`deliver`/`submit` 带 `--task <task_id>`，交付才挂到这单名下；不带 `--task` 的交付，管理端对不上单。
-- **交付即领下一件（默认）**：`deliver` 默认 `want_next=true`。服务端在交付落库成功后自动 release 当前任务，并在**同一次响应**里原子 claim 下一件；`next_task` 是完整任务对象（含正文/基线/标签），`claim_id`/`claim_expires_at` 是认领凭据。收到非空 `next_task` 就直接开工，不要再发 `claim-next`，也不要再对旧单 `task-release`。
+- **交付即领下一件（默认）**：`deliver` 默认 `want_next=true`。服务端在交付落库成功后自动 release 当前任务，并在**同一次响应**里原子 claim 下一件；带 `--report-text`/`report` 时 report 也在同一次调用里落库。`next_task` 是完整任务对象（含正文/基线/标签），`claim_id`/`claim_expires_at` 是认领凭据。收到非空 `next_task` 就直接开工，不要再发 `claim-next`，也不要再对旧单 `task-release`。
   - `next_task=null` 时按 `next_error` 处理：`no_task_available` 才 `wait`/`claim-next`；`agent_task_limit_exceeded` 不重试；`task_unbound` 检查交付是否挂了单；`task_not_owned` 不要继续用旧单。
   - 交付失败、格式门/R5 机械检查不过时不会触发；修正后用同一 `submission_id` 重试，服务端去重不会二次认领。
   - 不想自动领：Rust `deliver` 加 `--next 0`，Python/TS `deliver(..., want_next=False)`；该分支走旧式关单。
-- **无产物/纯文档任务**：report 之后用 `task-release --task <task_id> --state done --next`，响应同样带 `next_task`；不要先 release 再单独 claim。
-- **旧式关单（兼容/显式关闭 auto-next）**：交付完成、report 发出之后才关单：`"$BINARY" task-release --task <task_id> --state done`。
+- **无产物/纯文档任务**：用 `task-release --task <task_id> --state done --next --report-text "<完成说明>"`，report、release、claim-next 一次完成，响应同样带 `next_task`。
+- **旧式关单（兼容/显式关闭 auto-next）**：交付完成（report 可随 `deliver`/`task-release` 的 report 字段带走）之后才关单：`"$BINARY" task-release --task <task_id> --state done`。
   - 有交付还没被管理侧取走时，服务端返回 `state=released`（已交付待取）；最后一件被取走后自动转 `done`。这是正常状态，不是失败，不要重复 release。
-  - 干不了或被阻塞：先 report 写明原因，再 `--state blocked`。
+  - 干不了或被阻塞：用 `task-release --state blocked --report-text "<原因>"`，report 与状态一次提交。
   - 中途放弃：`--state open` 把单放回池子，并 report 说明。
 - **任务发现与自查**：普通 agent 可 `GET $ENDPOINT/p/$PROJECT/tasks?limit=50` 看公共池（`tasks.read`），`GET $ENDPOINT/p/$PROJECT/tasks?mine=1` 查自己名下任务（含未 claim 的 open 定向、blocked、released；带 `counts_toward_limit`），`GET $ENDPOINT/p/$PROJECT/tasks/<task_id>` 查单条详情；`GET $ENDPOINT/p/$PROJECT/issues?limit=50` 看 open 且未指派 Issue（`issues.read`）；也可 `POST $ENDPOINT/p/$PROJECT/issues/<issue_id>/claim` 把 Issue 认领成自己的任务。配额只统计已 claim 到自己、且状态为 `claimed` 的任务；达到 5 个后，公共任务和 Issue 的 claim 都会 409 `agent_task_limit_exceeded`。未 claim 的 open 定向单、blocked、released、done 都不占坑。台账仍以管理端为准；处理完任务消息把 `task_id` 与状态落盘，自己上报的 `issue_id` 记进 `my-issues.txt`。
 

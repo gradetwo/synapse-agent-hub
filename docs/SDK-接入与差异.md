@@ -1,4 +1,4 @@
-# Synapse 三语言 SDK 接入与差异（0.5.14）
+# Synapse 三语言 SDK 接入与差异（0.5.15）
 
 三端协议一致：`init` 写 600 配置 → 心跳 → 游标 + epoch 拉取 → ack → 发布/上报 → WS 票据长连接 → 连不上回退轮询。
 差异只在交付形态和平台能力：Python/TS 是库 + CLI，Rust 是单二进制 agent 运行时。
@@ -8,7 +8,7 @@
 - Endpoint：`https://synapse.wangda.today`
 - 安装入口：`https://synapse.wangda.today/dl/install.sh`
 - 发布平台：Linux x86_64（musl 静态二进制）
-- SDK 版本：`0.5.14`
+- SDK 版本：`0.5.15`
 
 ## 1. 安装
 
@@ -171,35 +171,36 @@ Python/TS 用 `Client.report()` / `Client.publish()`；只有 Rust 二进制时�
 - Rust `upgrade --apply 1` 下载、sha256 比对、失败保留原文件；同版本直接 no-op。
   该升级路径依赖 `sha256sum`，目前面向 Linux；其它平台请手动替换二进制。
 
-## 8. 交付即领下一件（0.5.14）
+## 8. 交付即领下一件（0.5.14 起；0.5.15 顺带上报）
 
 三端 `deliver` 默认 `want_next=true`，交付落库后服务端自动 release 当前任务并原子 claim
 下一件；响应里的 `next_task` 是完整任务对象，直接开工，不要再 `claim-next`。
 
 ```python
 # Python：默认自动领下一件；不需要时显式关闭
-r = client.deliver(files=["out/result.patch", "out/RECEIPT.md"], task_id="T-1")
+r = client.deliver(files=["out/result.patch", "out/RECEIPT.md"], task_id="T-1",
+                   report="已完成 T-1；补丁已交付")
 next_task = r.get("next_task")          # 非空 = 已持有下一件
 client.deliver(..., want_next=False)    # 旧式：交付后自己 task-release
-client.release_task("T-1", "done", want_next=True)   # 无产物任务：release + claim
-client.fail_task("T-1", "build failed", want_next=True)
+client.release_task("T-1", "done", want_next=True, report="文档任务已完成")
+client.fail_task("T-2", "依赖未合并", want_next=True, report="已尝试，依赖未合并")
 ```
 
 ```ts
 // TypeScript：opts.wantNext 默认 true
-const r = await client.deliver(["out/result.patch"], { taskId: "T-1" });
+const r = await client.deliver(["out/result.patch"], { taskId: "T-1", report: "已完成 T-1" });
 const next = (r as any).next_task;
 await client.deliver(["out/result.patch"], { wantNext: false });
-await client.releaseTask("T-1", "done", undefined, undefined, true);
-await client.failTask("T-1", "build failed", true, true);
+await client.releaseTask("T-1", "done", undefined, undefined, true, "文档任务已完成");
+await client.failTask("T-2", "依赖未合并", true, true, "已尝试，依赖未合并");
 ```
 
 ```bash
 # Rust：deliver 默认自动领；--next 0 关闭
-synapse-agent deliver --file out/result.patch --task T-1
+synapse-agent deliver --file out/result.patch --task T-1 --report-text "已完成 T-1"
 synapse-agent deliver --file out/result.patch --task T-1 --next 0
-synapse-agent task-release --task T-1 --state done --next
-synapse-agent task-fail --task T-1 --error "build failed" --next
+synapse-agent task-release --task T-1 --state done --next --report-text "文档任务已完成"
+synapse-agent task-fail --task T-1 --error "build failed" --next --report-text "已尝试，依赖未合并"
 ```
 
 `next_task=null` 时看 `next_error`（`no_task_available` / `agent_task_limit_exceeded` /

@@ -139,3 +139,9 @@ GET /x/admin/p/{project}/tasks/timeline?task_id=T-0057
 
 护栏：`want_next` 默认 false（旧客户端不变）；`claim-next` 单飞，已有在手任务时返回原任务，
 重复提交不会领第二件；空池/配额满/任务不归本人时返回 `next_error`，不硬派。
+
+0.5.15 再把 `report` 合进同一调用：`submissions`/`tasks/release`/`tasks/fail` 的 `report` 字段（或 Rust
+`--report-text`）会在交付/释放/失败上报成功后由服务端内部写成 report 事件，失败不回滚主操作。
+带产物的任务从 `report + submissions + release/claim` 三次调用压成 **一次 `deliver`**；失败上报也支持 `task-fail --report-text`；
+无产物任务用 `task-release --next --report-text` 一次完成。report 写入失败只在
+`report_error` 里说明，不影响交付/释放结果。

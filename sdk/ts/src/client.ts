@@ -18,7 +18,7 @@ export interface ClientOptions {
   stateDir?: string; heartbeatS?: number;
 }
 
-const VERSION = "0.5.14";
+const VERSION = "0.5.15";
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
 
@@ -595,17 +595,28 @@ export class Client {
     return `sub-${clean}-${createHash("sha256").update(seed).digest("hex").slice(0, 16)}`;
   }
 
+  private reportPayload(report?: string | Record<string, any>): Record<string, any> | undefined {
+    if (!report) return undefined;
+    if (typeof report === "string") {
+      const text = report.trim();
+      return text ? { text } : undefined;
+    }
+    return ["text", "summary", "resources", "env"].some((k) => report[k]) ? report : undefined;
+  }
+
   async submit(kind: string, title: string, refs: any[], baseSha?: string, checks: object = {},
                taskId?: string, submissionId?: string, notes = "", revisionOf?: string,
-               wantNext = false) {
+               wantNext = false, report?: string | Record<string, any>) {
     const base = baseSha || this.collectEnv().git_head || "";
     if (!base) throw new Error("base_sha required: pass baseSha or run inside a git repo");
     const boundTaskId = taskId || this.activeTaskId();
     const sid = submissionId || this.submissionId(kind, title, refs, base, boundTaskId, revisionOf);
+    const reportBody = this.reportPayload(report);
     const r: any = await this.post(`/p/${this.opts.project}/submissions`, {
       submission_id: sid, agent_id: this.opts.agentId, kind, title, refs, base_sha: base, checks, notes,
       ...(boundTaskId ? { task_id: boundTaskId } : {}),
       ...(revisionOf ? { revision_of: revisionOf } : {}),
+      ...(reportBody ? { report: reportBody } : {}),
       ...(wantNext ? { want_next: true } : {}),
     });
     if (wantNext) this.applyNextResult(r, boundTaskId);
@@ -634,6 +645,7 @@ export class Client {
   async deliver(files: string[], opts: {
     kind?: string; title?: string; baseSha?: string; checks?: object;
     taskId?: string; notes?: string; submissionId?: string; revisionOf?: string;
+    report?: string | Record<string, any>;
     wantNext?: boolean;
   } = {}) {
     if (!files.length) throw new Error("deliver 需要至少一个文件");
@@ -647,7 +659,7 @@ export class Client {
     try {
       const sub: any = await this.submit(opts.kind ?? "patch", opts.title ?? "", refs,
         opts.baseSha, opts.checks ?? {}, opts.taskId, opts.submissionId, opts.notes ?? "",
-        opts.revisionOf, opts.wantNext ?? true);
+        opts.revisionOf, opts.wantNext ?? true, opts.report);
       return { ...sub, files: uploaded };
     } catch (e: any) {
       if (e instanceof SynapseAPIError) e.body = { ...e.body, uploaded };
@@ -698,21 +710,26 @@ export class Client {
     return this.get(`/p/${this.opts.project}/bootstrap`);
   }
   async releaseTask(taskId: string, state: "done" | "open" | "blocked" = "done",
-                    reason?: string, unblockWhen?: string, wantNext = false) {
+                    reason?: string, unblockWhen?: string, wantNext = false,
+                    report?: string | Record<string, any>) {
     const body: any = { task_id: taskId, state };
     if (state === "blocked") {
       if (reason?.trim()) body.reason = reason.trim();
       if (unblockWhen?.trim()) body.unblock_when = unblockWhen.trim();
     }
+    const reportBody = this.reportPayload(report);
+    if (reportBody) body.report = reportBody;
     if (wantNext) body.want_next = true;
     const r: any = await this.post(`/p/${this.opts.project}/tasks/release`, body);
     if (r?.ok) this.applyNextResult(r, taskId, true);
     return r;
   }
-  async failTask(taskId: string, error: string, retryable = true, wantNext = false) {
+  async failTask(taskId: string, error: string, retryable = true, wantNext = false,
+                  report?: string | Record<string, any>) {
+    const reportBody = this.reportPayload(report);
     const r: any = await this.post(`/p/${this.opts.project}/tasks/fail`,
       { task_id: taskId, error: String(error).slice(0, 500), retryable,
-        ...(wantNext ? { want_next: true } : {}) });
+        ...(wantNext ? { want_next: true } : {}), ...(reportBody ? { report: reportBody } : {}) });
     if (r?.ok) this.applyNextResult(r, taskId, true);
     return r;
   }

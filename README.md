@@ -7,8 +7,8 @@
 
 | 项 | 值 |
 |---|---|
-| Worker build | `delivery-next-20261129` |
-| SDK version | `0.5.14` |
+| Worker build | `delivery-report-20261129` |
+| SDK version | `0.5.15` |
 | 安装入口 | `https://synapse.wangda.today/dl/install.sh` |
 | Linux x64 二进制 | `/dl/synapse-agent-x86_64-linux-musl` |
 | Linux x64 glibc 二进制 | `/dl/synapse-agent-x86_64-linux-gnu` |
@@ -26,7 +26,8 @@
 系统只做三件事：**交付到位、通知到位、台账清楚**。
 
 0.5.14 起，交付默认“交付即领下一件”：`POST /submissions` 在交付落库成功后自动 release 当前任务，
-并在同一响应里原子 claim 下一件，返回完整 `next_task`。`tasks/release`/`tasks/fail` 也支持 `want_next`；
+并在同一响应里原子 claim 下一件，返回完整 `next_task`。0.5.15 起同一调用还可带 `report` 顺带上报，
+`tasks/release`/`tasks/fail` 也支持 `want_next` 与 `report`；
 旧客户端不传该字段时行为不变。详见 [`docs/AUTO-CLAIM.md`](./docs/AUTO-CLAIM.md)。
 
 ```
@@ -63,7 +64,7 @@ sdk/rust/BINARIES.md      多平台编译与 R2 发布说明
 docs/WINDOW-BRIDGE.md     Windows 窗口桥 + 本机消息总线接入文档
 docs/TMUX-BRIDGE.md       Linux/macOS tmux/TUI 投递文档
 dist/                     当前 Linux x64/ARM64、Windows x64 二进制 + SHA256SUMS
-spec/openapi.yaml         协议定义（0.5.14）
+spec/openapi.yaml         协议定义（0.5.15）
 spec/conformance/         语言无关一致性用例
 prompts/                  客户端/管理节点提示词模板
 docs/                     当前接入、异步循环、唤醒说明

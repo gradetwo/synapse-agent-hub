@@ -1,4 +1,4 @@
-# 交付即领下一件（0.5.14）
+# 交付即领下一件（0.5.15）
 
 > 对应需求：R17「提交交付时同响应触发 claim-next」，并复用 R1 的原子 claim。
 > 目标：把 agent 的“交付 → 释放 → 再领一件”三步压成一次 HTTP 调用。
@@ -8,6 +8,7 @@
 `POST /p/{project}/submissions` 在请求体带 `want_next: true` 时，按以下顺序执行：
 
 1. 校验并落库交付（原有 R5/格式门不通过就不触发后续步骤）；
+1.5 若 body 带 `report`，在交付事件之后写一条 report 事件；report 失败不回滚交付；
 2. 若当前绑定任务仍是本节点的 `claimed`，自动 `release state=done`；
 3. 在同一个 Durable Object 内原子 `claim-next`，排除刚释放的任务；
 4. 在同一个响应里返回交付结果 + `next_task` + `claim_id` + `claim_expires_at`。
@@ -25,6 +26,8 @@
   "deduped": false,
   "want_next": true,
   "auto_release": { "ok": true, "state": "released", "pending_submissions": 1 },
+  "report": { "report_id": "report-sub-...", "seq": 123 },
+  "report_error": null,
   "next_task": {
     "task_id": "T-...",
     "title": "...",
@@ -110,3 +113,35 @@
 边界：`want_next` 只合并“交付/释放/失败 → 下一件”的调用，不替代独立 `claim-next`；
 空池、能力不匹配、配额满仍按 `next_error` 返回，不会硬塞任务。R2 的完整能力档案与
 R16 的磁盘停线仍需要单独的调度/运维实现，本补丁不把未上线项写成已上线。
+
+## 7. 交付/释放时顺带上报（0.5.15）
+
+0.5.14 把 `release + claim-next` 合并进了交付响应，但 agent 仍然要单独发一次
+`POST /report` 才能把“已完成什么”送回管理端。0.5.15 把 report 也挂到同一次调用上（含 `tasks/fail` 失败上报）：
+
+- `POST /submissions` body 增加 `report`（字符串或对象：`text`/`summary`/`resources`/`env`）；
+- `POST /tasks/release` 与 `/tasks/fail` body 增加 `report`，无产物任务或失败重试也能顺带上报；
+- 服务端在交付/释放成功后调用内部 `report`，写入同一条管理端可见的 report 事件；
+- report 失败不回滚已经成功的交付/释放，响应里 `report=null`、`report_error` 给出原因；
+- `report_id` 缺省用 `report-<submission_id>` / `report-<task_id>-<state>`，网络重试不会重复上报；release 已落库后重试也会补写同一 report。
+
+因此一个带产物的任务从 **3 次调用**（`report` + `submissions` + `release/claim`）压到 **1 次**：
+`deliver --task --report-text` 完成上传、建交付、report、release、claim-next。无产物任务用
+`task-release --next --report-text` 一次完成 report、release、claim-next。
+
+SDK 用法：
+
+```python
+client.deliver(files=["out/result.patch"], task_id="T-1", report="已完成 T-1；补丁已交付")
+client.release_task("T-1", "done", want_next=True, report="文档任务已完成")
+```
+
+```ts
+await client.deliver(["out/result.patch"], { taskId: "T-1", report: "已完成 T-1" });
+await client.releaseTask("T-1", "done", undefined, undefined, true, "文档任务已完成");
+```
+
+```bash
+synapse-agent deliver --file out/result.patch --task T-1 --report-text "已完成 T-1"
+synapse-agent task-release --task T-1 --state done --next --report-text "文档任务已完成"
+```

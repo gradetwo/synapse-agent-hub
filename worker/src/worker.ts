@@ -16,9 +16,9 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "delivery-next-20261129";
+const BUILD_TAG = "delivery-report-20261129";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
-const SDK_VERSION = "0.5.14";
+const SDK_VERSION = "0.5.15";
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -2386,12 +2386,17 @@ async function admin(req: Request, env: Env, url: URL) {
           hint: "这个 submission_id 已撤回归档，重试不能复活它；换新 ID 重新交付，或先 GET submissions 查看状态。",
           use: { method: "POST", path: `/x/admin/p/${project}/submissions`, body_template: { submission_id: "sub-<new-id>" } },
         });
+        const report = await inlineReportAfterSubmission(stub, project, agentId, sid,
+                                                         String(old?.task_id ?? taskId ?? ""),
+                                                         String(b.title ?? ""), b.report);
         const auto = await autoNextAfterSubmission(stub, project, agentId, sid,
                                                    String(old?.task_id ?? taskId ?? ""),
                                                    b.want_next === true);
         return json({ submission_id: sid, state: old?.state ?? "delivered", review_state: old?.review_state ?? "pending",
                       deduped: true, seq: null, task_id: old?.task_id ?? taskId,
                       task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, auto_bound: bind.autoBound,
+                      report: report?.report_id ? { report_id: report.report_id, seq: report.seq ?? null } : null,
+                      report_error: report?.error ?? null,
                       want_next: b.want_next === true, auto_release: auto.auto_release ?? null,
                       next_task: auto.next_task ?? null, claim_id: auto.claim_id ?? null,
                       claim_expires_at: auto.claim_expires_at ?? null,
@@ -2418,6 +2423,8 @@ async function admin(req: Request, env: Env, url: URL) {
                                dedupe_key: `sub:${sid}` }),
       }));
       const seqBody = await seq.json();
+      const report = await inlineReportAfterSubmission(stub, project, agentId, sid, taskId,
+                                                       String(b.title ?? ""), b.report);
       const auto = await autoNextAfterSubmission(stub, project, agentId, sid, taskId,
                                                  b.want_next === true);
       return Response.json({ submission_id: sid, state: "delivered", review_state: "pending", task_id: taskId,
@@ -2426,6 +2433,8 @@ async function admin(req: Request, env: Env, url: URL) {
                              revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
                              base_sha: b.base_sha, apply_state: "unknown",
                              overtake: bind.overtake, seq: seqBody,
+                             report: report?.report_id ? { report_id: report.report_id, seq: report.seq ?? null } : null,
+                             report_error: report?.error ?? null,
                              want_next: b.want_next === true, auto_release: auto.auto_release ?? null,
                              next_task: auto.next_task ?? null, claim_id: auto.claim_id ?? null,
                              claim_expires_at: auto.claim_expires_at ?? null,
@@ -3208,6 +3217,45 @@ async function listSubmissions(env: Env, project: string, url: URL, full = false
     by_state: byState, by_review: byReview,
     limit: 100, returned: rows.results.length, truncated: total > rows.results.length,
   });
+}
+
+/** 交付时把 report 一起送达：submissions 的 report 字段转成 DO 内部 report 事件。
+ *  只做 best-effort，report 失败不能把已经落库的交付拖失败。 */
+function normalizeInlineReport(raw: any, taskId: string, title: string, state = "done"): any | null {
+  if (!raw) return null;
+  const obj = typeof raw === "string" ? { text: raw } : (typeof raw === "object" ? raw : null);
+  if (!obj) return null;
+  const text = String(obj.text ?? obj.summary ?? obj.body ?? "").trim().slice(0, 16_000);
+  const summary = String(obj.summary ?? "").trim().slice(0, 2_000);
+  const resources = obj.resources && typeof obj.resources === "object" ? obj.resources : {};
+  const env = obj.env && typeof obj.env === "object" ? obj.env : {};
+  if (!text && !summary && !Object.keys(resources).length && !Object.keys(env).length) return null;
+  const task = obj.task && typeof obj.task === "object"
+    ? obj.task
+    : { task_id: taskId, title, state };
+  return {
+    report_id: String(obj.report_id ?? "").trim().slice(0, 160) || undefined,
+    text, summary, resources, env, task,
+  };
+}
+
+async function inlineReportAfterSubmission(stub: any, project: string, agentId: string,
+                                           submissionId: string, taskId: string,
+                                           title: string, raw: any): Promise<any> {
+  const report = normalizeInlineReport(raw, taskId, title);
+  if (!report) return null;
+  try {
+    const r = await stub.fetch(new Request("https://do/report", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project, agent_id: agentId,
+                             ...report,
+                             report_id: report.report_id || `report-${submissionId}`,
+                             task: report.task }),
+    }));
+    return await r.json();
+  } catch (e: any) {
+    return { error: "inline_report_failed", message: String(e?.message ?? e).slice(0, 240) };
+  }
 }
 
 /** 交付后的“交完即领下一件”：提交落库成功后，DO 原子完成 release+claim-next。

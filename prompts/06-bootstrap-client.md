@@ -15,11 +15,11 @@
 - **`wait` = 接管理端派发任务的唯一入口。** 跑一次取一条完整消息 JSON（自动 ack），有消息退出码 0，
   超时退出码 3。管理端派发的任务必须从这里接，不要从 `agent.log` 里猜 `seq` 或正文；空闲时自己用
   `issue-take` 认领的 issue 任务，拿返回的 `task_id` 直接 `task-claim`，不要等 `wait` 再派一次。
-- **`report` + `deliver`（默认 `want_next=true`）= 唯一的交付 / 上报出口。** 正文走 `POST /p/$PROJECT/report`，产物走 `deliver`；交付成功会自动释放旧单并在同一响应返回 `next_task`。无产物/显式关闭 auto-next 时才用 `task-release --next`。不要用 `send` / `broadcast` / `publish`
+- **`deliver` 一条命令 = 交付 + 上报 + 自动领下一件。** 产物走 `deliver --task --report-text`；服务端在交付落库后顺带写 report、释放旧单并返回完整 `next_task`。无产物用 `task-release --next --report-text`。只有进度/中途说明才单独 `POST /p/$PROJECT/report`；不要用 `send` / `broadcast` / `publish`
   回复任务，也不要把任务正文回复到对话里。
 
 **固定闭环**：`ensure_run`（检查后台活着，死了就重启）→ `wait` 接一条 → 有 `task_id` 先 `task-claim`
-→ 执行 → `hub_reply` 上报 →（有产物）`deliver --task`（默认自动领下一件）→ `next_task` 非空直接开工；为空再 `ensure_run`/`wait`。
+→ 执行 → 有产物：`deliver --task --report-text`（交付/上报/自动领下一件一次完成）→ `next_task` 非空直接开工；无产物：`task-release --next --report-text`。为空再 `ensure_run`/`wait`。
 没消息（`wait` 退出码 3）只说明这一段没有任务，不是收尾信号；不要空等，先按「空闲自驱」一节 git pull、排查、发 issue/认领旧 issue，再回来 `wait`。
 
 **不要结束一轮会话。** 任务完成、交付完成、上报完成、`wait` 超时，都不是结束理由；不要输出
@@ -214,14 +214,14 @@ curl -fsS "$ENDPOINT/p/$PROJECT/wsstat" \
   - **领单失败必须响亮报告**：report 写明 `task_id` 与原始错误。不许静默跳过，不许没领单就开工。
 - **租约与续租**：claim 租约现行口径 600 秒（10 分钟）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。只要后台纯心跳 `run` 在跑、心跳在发，服务端自动给名下全部 `claimed` 任务续租。心跳停了，租约到期后任务被回收成 `open` 给别人。把名下已领的 `task_id` 与 `lease_until` 记进 `$HOME/.synapse-agent/claimed-tasks.txt`，跨回合可查。
 - **交付必须挂单**：`deliver`/`submit` 带 `--task <task_id>`，交付才挂到这单名下；不带 `--task` 的交付，管理端对不上单。
-- **交付即领下一件（默认）**：`deliver` 默认 `want_next=true`。服务端在交付落库成功后自动 release 当前任务，并在**同一次响应**里原子 claim 下一件；`next_task` 是完整任务对象（含正文/基线/标签），`claim_id`/`claim_expires_at` 是认领凭据。收到非空 `next_task` 就直接开工，不要再发 `claim-next`，也不要再对旧单 `task-release`。
+- **交付即领下一件（默认）**：`deliver` 默认 `want_next=true`。服务端在交付落库成功后自动 release 当前任务，并在**同一次响应**里原子 claim 下一件；带 `--report-text`/`report` 时 report 也在同一次调用里落库。`next_task` 是完整任务对象（含正文/基线/标签），`claim_id`/`claim_expires_at` 是认领凭据。收到非空 `next_task` 就直接开工，不要再发 `claim-next`，也不要再对旧单 `task-release`。
   - `next_task=null` 时按 `next_error` 处理：`no_task_available` 才 `wait`/`claim-next`；`agent_task_limit_exceeded` 不重试；`task_unbound` 检查交付是否挂了单；`task_not_owned` 不要继续用旧单。
   - 交付失败、格式门/R5 机械检查不过时不会触发；修正后用同一 `submission_id` 重试，服务端去重不会二次认领。
   - 不想自动领：Rust `deliver` 加 `--next 0`，Python/TS `deliver(..., want_next=False)`；该分支走旧式关单。
-- **无产物/纯文档任务**：report 之后用 `task-release --task <task_id> --state done --next`，响应同样带 `next_task`；不要先 release 再单独 claim。
-- **旧式关单（兼容/显式关闭 auto-next）**：交付完成、report 发出之后才关单：`"$BIN" task-release --task <task_id> --state done`。
+- **无产物/纯文档任务**：用 `task-release --task <task_id> --state done --next --report-text "<完成说明>"`，report、release、claim-next 一次完成，响应同样带 `next_task`。
+- **旧式关单（兼容/显式关闭 auto-next）**：交付完成（report 可随 `deliver`/`task-release` 的 report 字段带走）之后才关单：`"$BIN" task-release --task <task_id> --state done`。
   - 有交付还没被管理侧取走时，服务端返回 `state=released`（已交付待取）；最后一件被取走后自动转 `done`。这是正常状态，不是失败，不要重复 release。
-  - 干不了或被阻塞：先 report 写明原因，再 `--state blocked`。
+  - 干不了或被阻塞：用 `task-release --state blocked --report-text "<原因>"`，report 与状态一次提交。
   - 中途放弃：`--state open` 把单放回池子，并 report 说明。
 - **任务发现与自查**：普通 agent 可 `GET $ENDPOINT/p/$PROJECT/tasks?limit=50` 看公共池（`tasks.read`），`GET $ENDPOINT/p/$PROJECT/tasks?mine=1` 查自己名下任务（含未 claim 的 open 定向、blocked、released；带 `counts_toward_limit`），`GET $ENDPOINT/p/$PROJECT/tasks/<task_id>` 查单条详情；`GET $ENDPOINT/p/$PROJECT/issues?limit=50` 看 open 且未指派 Issue（`issues.read`）；也可 `POST $ENDPOINT/p/$PROJECT/issues/<issue_id>/claim` 把 Issue 认领成自己的任务。配额只统计已 claim 到自己、且状态为 `claimed` 的任务；达到 5 个后，公共任务和 Issue 的 claim 都会 409 `agent_task_limit_exceeded`。未 claim 的 open 定向单、blocked、released、done 都不占坑。台账仍以管理端为准；处理完任务消息把 `task_id` 与状态落盘，自己上报的 `issue_id` 记进 `my-issues.txt`。
 
@@ -391,12 +391,13 @@ while :; do
   # 2) 执行任务。下面以 out/result.patch 为例；没有产物就把这一段删掉
   SUB_ID=""
   NEXT_TASK_ID=""
+  REPORT_TEXT="已完成 ${TASK_ID:-消息 $SEQ}"
   if [ -f out/result.patch ]; then
     BASE_SHA="${BASE_SHA:-$(git rev-parse --short HEAD 2>/dev/null || true)}"
     # S3 格式门：代码交付必须同时有补丁与回执；缺回执会被 422 拒绝
     printf 'task=%s\nbase=%s\nbuilt=ok\n' "${TASK_ID:-$SEQ}" "$BASE_SHA" > out/RECEIPT.md
     DELIVER_ARGS=(--file out/result.patch --file out/RECEIPT.md --kind patch --title "任务 ${TASK_ID:-$SEQ} 交付" \
-      --checks '{"built":true,"tests":{"passed":0,"failed":0}}')
+      --checks '{"built":true,"tests":{"passed":0,"failed":0}}' --report-text "$REPORT_TEXT")
     [ -n "$TASK_ID" ] && DELIVER_ARGS+=(--task "$TASK_ID")
     [ -n "$BASE_SHA" ] && DELIVER_ARGS+=(--base-sha "$BASE_SHA")
     if ! DELIVERY="$("$BIN" deliver "${DELIVER_ARGS[@]}")"; then
@@ -412,10 +413,11 @@ while :; do
       'import json,sys; print((json.load(sys.stdin).get("next_task") or {}).get("task_id",""))' 2>/dev/null || true)"
   fi
 
-  # 3) 上报：正文只回 Synapse，不回对话端
-  BODY="已完成 ${TASK_ID:-消息 $SEQ}"
-  [ -n "$SUB_ID" ] && BODY="$BODY；交付 $SUB_ID"
-  report_task "$SEQ" "$BODY" "$TASK_ID" "$DEDUPE"
+  # 3) 上报已合并：有产物由 deliver --report-text 带走；无产物由 task-release --report-text 带走
+  #    只有非任务消息（没有 task_id）才单独 report。
+  if [ -z "$TASK_ID" ]; then
+    report_task "$SEQ" "$REPORT_TEXT" "" "$DEDUPE"
+  fi
 
   # 4) 交付默认已自动领下一件：next_task 非空时直接续做，不再 release 旧单
   if [ -n "$NEXT_TASK_ID" ]; then
@@ -428,7 +430,7 @@ while :; do
   fi
   # 无下一件/无产物：旧式关单；--next 让无产物任务也能一次领下一件
   if [ -n "$TASK_ID" ]; then
-    "$BIN" task-release --task "$TASK_ID" --state done --next >/dev/null 2>&1 || \
+    "$BIN" task-release --task "$TASK_ID" --state done --next --report-text "$REPORT_TEXT" >/dev/null 2>&1 || \
       echo "task-release 失败：$TASK_ID（任务仍为 claimed，稍后重试）" >&2
   fi
 
@@ -453,12 +455,12 @@ done
 阶段 7：处理纪律
 
 - 严格按 `seq` 顺序处理，不跳过积压消息；`wait` 已对 `ack_required=true` 自动 ack。
-- **消息只回复到 Synapse**：任务正文、进度、结果只写 `POST /p/$PROJECT/report`；产物只走 `deliver`；
+- **消息只回复到 Synapse**：任务正文、进度只写 `POST /p/$PROJECT/report`；最终结果优先随 `deliver`/`task-release` 的 `report` 字段一起走；产物只走 `deliver`；
   不要回复对话端，也不要用 `send` / `broadcast` / `publish` 做任务回复。
-- **固定任务闭环**：`wait` 接任务 → 有 `task_id` 先 `task-claim` → 执行 → `hub_reply` 上报 →
-  `deliver --task`（默认 `want_next=true`，自动 release 旧单并返回 `next_task`）→ `next_task` 非空直接开工；
-  为空再 `ensure_run`/`wait`。没有产物时 report 后 `task-release --state done --next`；失败用 `blocked`，
-  不要假报 done。旧式 `task-release done` 在未取交付时进入 `released`，等管理侧取走后自动 `done`。
+- **固定任务闭环**：`wait` 接任务 → 有 `task_id` 先 `task-claim` → 执行 → 有产物 `deliver --task --report-text`
+  （服务端同一次完成交付、report、release、claim-next）→ `next_task` 非空直接开工；无产物 `task-release --state done --next --report-text`。
+  为空再 `ensure_run`/`wait`；失败用 `blocked`，不要假报 done。旧式 `task-release done` 在未取交付时进入
+  `released`，等管理侧取走后自动 `done`。
 - **不要结束一轮会话**：任务完成、交付完成、上报完成、`wait` 退出码 3，都不是收尾信号；
   做完就 `ensure_run` 再 `wait`。不要输出“已完成待命/进入待命”作为最终答复。
 - **每次开始 `wait` 前先 `ensure_run`**：`status` 里 `pid` 不存在或进程已死，就用

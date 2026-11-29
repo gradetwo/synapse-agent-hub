@@ -204,3 +204,9 @@ release 当前任务并原子 claim 下一件，返回完整 `next_task`。因�
 - `task-release --next` 与 `task-fail --next` 同样返回 `next_task`，无产物任务和失败重试不必再等一轮。
 
 这不改变“忙时异步、闲时阻塞”的两态模型，只是把“忙 → 闲 → 忙”的中间空窗压掉了。
+
+0.5.15 进一步把 report 挂进同一次交付/释放：`submissions`、`tasks/release`、`tasks/fail` 支持
+`report`（Rust `--report-text`），主管道成功后服务端写 report 事件。于是“交付 + 上报 +
+release + claim-next”是 **一次调用**，无产物任务也只需 `task-release --next --report-text`。
+report 失败不回滚主操作，响应用 `report_error` 表示；这样 agent 不会为了补一条 report 再
+多一次往返，也不会因为 report 失败把已完成的交付丢掉。

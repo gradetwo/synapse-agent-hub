@@ -51,14 +51,14 @@
   - **领单失败必须响亮报告**：report 写明 `task_id` 与原始错误。不许静默跳过，不许没领单就开工。
 - **租约与续租**：claim 租约现行口径 600 秒（10 分钟）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。只要心跳在发，服务端自动给名下全部 `claimed` 任务续租。心跳停了，租约到期后任务被回收成 `open` 给别人。把名下已领的 `task_id` 与 `lease_until` 记进本地状态文件，跨回合可查。（类别②另加一句：休眠醒来先对已领单重跑一次 `task-claim` 对账。）
 - **交付必须挂单**：`deliver`/`submit` 带 `--task <task_id>`，交付才挂到这单名下；不带 `--task` 的交付，管理端对不上单。
-- **交付即领下一件（默认）**：`deliver` 默认 `want_next=true`。服务端在交付落库成功后自动 release 当前任务，并在**同一次响应**里原子 claim 下一件；`next_task` 是完整任务对象（含正文/基线/标签），`claim_id`/`claim_expires_at` 是认领凭据。收到非空 `next_task` 就直接开工，不要再发 `claim-next`，也不要再对旧单 `task-release`。
+- **交付即领下一件（默认）**：`deliver` 默认 `want_next=true`。服务端在交付落库成功后自动 release 当前任务，并在**同一次响应**里原子 claim 下一件；带 `--report-text`/`report` 时 report 也在同一次调用里落库。`next_task` 是完整任务对象（含正文/基线/标签），`claim_id`/`claim_expires_at` 是认领凭据。收到非空 `next_task` 就直接开工，不要再发 `claim-next`，也不要再对旧单 `task-release`。
   - `next_task=null` 时按 `next_error` 处理：`no_task_available` 才 `wait`/`claim-next`；`agent_task_limit_exceeded` 不重试；`task_unbound` 检查交付是否挂了单；`task_not_owned` 不要继续用旧单。
   - 交付失败、格式门/R5 机械检查不过时不会触发；修正后用同一 `submission_id` 重试，服务端去重不会二次认领。
   - 不想自动领：Rust `deliver` 加 `--next 0`，Python/TS `deliver(..., want_next=False)`；该分支走旧式关单。
-- **无产物/纯文档任务**：report 之后用 `task-release --task <task_id> --state done --next`，响应同样带 `next_task`；不要先 release 再单独 claim。
-- **旧式关单（兼容/显式关闭 auto-next）**：交付完成、report 发出之后才关单：`"$BIN" task-release --task <task_id> --state done`。
+- **无产物/纯文档任务**：用 `task-release --task <task_id> --state done --next --report-text "<完成说明>"`，report、release、claim-next 一次完成，响应同样带 `next_task`。
+- **旧式关单（兼容/显式关闭 auto-next）**：交付完成（report 可随 `deliver`/`task-release` 的 report 字段带走）之后才关单：`"$BIN" task-release --task <task_id> --state done`。
   - 有交付还没被管理侧取走时，服务端返回 `state=released`（已交付待取）；最后一件被取走后自动转 `done`。这是正常状态，不是失败，不要重复 release。
-  - 干不了或被阻塞：先 report 写明原因，再 `--state blocked`。
+  - 干不了或被阻塞：用 `task-release --state blocked --report-text "<原因>"`，report 与状态一次提交。
   - 中途放弃：`--state open` 把单放回池子，并 report 说明。
 - **任务发现与自查**：普通 agent 可 `GET $ENDPOINT/p/$PROJECT/tasks?limit=50` 看公共池（`tasks.read`），`GET $ENDPOINT/p/$PROJECT/tasks?mine=1` 查自己名下任务（含未 claim 的 open 定向、blocked、released；带 `counts_toward_limit`），`GET $ENDPOINT/p/$PROJECT/tasks/<task_id>` 查单条详情；`GET $ENDPOINT/p/$PROJECT/issues?limit=50` 看 open 且未指派 Issue（`issues.read`）；也可 `POST $ENDPOINT/p/$PROJECT/issues/<issue_id>/claim` 把 Issue 认领成自己的任务。配额只统计已 claim 到自己、且状态为 `claimed` 的任务；达到 5 个后，公共任务和 Issue 的 claim 都会 409 `agent_task_limit_exceeded`。未 claim 的 open 定向单、blocked、released、done 都不占坑。台账仍以管理端为准；处理完任务消息把 `task_id` 与状态落盘，自己上报的 `issue_id` 记进 `my-issues.txt`。
 
@@ -152,7 +152,7 @@ synapse-agent issue --title "<一句话说清问题>" --body "<证据：文件:�
 1. **拉最新代码**：在**本项目**的 git 工作区（任务交付所在仓库）执行 `git fetch origin`；工作区干净时 `git pull --ff-only`。有未提交改动时不要硬拉、不要 `reset --hard`/丢弃改动：先落盘或提交，或只读检查 `origin/main`（`git log --oneline HEAD..origin/main`、`git diff HEAD..origin/main`）再排查；非 git 项目跳过拉取，直接排查当前交付目录。
 2. **主动排查**：围绕当前项目跑构建、测试、静态检查；看失败用例、最近提交、TODO/FIXME、panic/ERROR 日志、文档与实现不一致、明显能力缺口。只找问题，不顺手改本任务范围外的代码。
 3. **发布 issue**：每个问题一条，正文必须有文件:行号、复现步骤、影响范围；先对照 `my-issues.txt` 和已知 issue，避免重复。一次最多挑 **1–2 条**自己解决：上报时加 `--self`，或先普通上报再用 `issue-take`；把返回的 `issue_id` 记进 `my-issues.txt`，`task_id` 记进 `claimed-tasks.txt`。
-4. **认领执行**：对自己认领的 `task_id` 先 `task-claim`，按正常闭环做完、交付；交付默认自动领下一件（next_task 非空就直接开工），无产物时 task-release --next；手上还有未完成任务时不再额外认领。
+4. **认领执行**：对自己认领的 `task_id` 先 `task-claim`，按正常闭环做完、交付；交付默认自动领下一件（next_task 非空就直接开工）；无产物时 task-release --next --report-text；手上还有未完成任务时不再额外认领。
 5. **旧 issue 续认领**：任务完成回到 `wait`；如果管理员没有派新任务，读 `my-issues.txt`，对仍 `open`、`task_id` 为空、reporter 是自己的旧 issue 逐条执行 `issue-take --issue <id>`：成功就 claim 执行；`409 issue_already_dispatched` / `issue_not_open` 说明已被管理员处理或关闭，划掉跳过。一次只做 1 条。
 6. **继续找新问题**：旧 issue 也没有可认领的，就回到第 1 步继续 `git pull` + 排查 + 发布新 issue，形成“排查 → 发 issue → 自领 1–2 条 → 做完 → 再排查”的循环，不要回到被动空等。
 

@@ -1943,6 +1943,31 @@ export class ProjectRoom implements DurableObject {
     return { attempted: true, auto_release: release, ...next };
   }
 
+  /** release 也能顺带上报：把 b.report 转成一条 report 事件，失败不影响 release。 */
+  private async inlineReleaseReport(b: any, project: string, state: string, t: any): Promise<any> {
+    const raw: any = b?.report;
+    if (!raw) return null;
+    const obj = typeof raw === "string" ? { text: raw } : raw;
+    if (!obj || typeof obj !== "object") return null;
+    const text = String(obj.text ?? obj.summary ?? obj.body ?? "").trim().slice(0, 16_000);
+    const summary = String(obj.summary ?? "").trim().slice(0, 2_000);
+    if (!text && !summary) return null;
+    try {
+      const rr = await this.report({
+        project, agent_id: b.agent_id,
+        report_id: String(obj.report_id ?? "").trim().slice(0, 160) || `report-${b.task_id}-${state}`,
+        text, summary,
+        resources: obj.resources ?? {}, env: obj.env ?? {},
+        task: obj.task && typeof obj.task === "object"
+          ? obj.task : { task_id: b.task_id, title: t.title ?? "", state },
+      });
+      const rd: any = await rr.json().catch(() => ({}));
+      return rd?.report_id ? { report_id: rd.report_id, seq: rd.seq ?? null } : { error: "inline_report_failed" };
+    } catch (e: any) {
+      return { error: "inline_report_failed", message: String(e?.message ?? e).slice(0, 240) };
+    }
+  }
+
   private async release(b: any) {
     const t: any = await this.st.get(`task:${b.task_id}`);
     if (!t) return json({ error: "not_found" }, 404);
@@ -1961,6 +1986,9 @@ export class ProjectRoom implements DurableObject {
     const blockReason = String(b.reason ?? b.blocked_reason ?? "").trim().slice(0, 500);
     const unblockWhen = String(b.unblock_when ?? b.unblockWhen ?? "").trim().slice(0, 500);
     if (t.state === want && !t.owner && t.released_by === b.agent_id) {
+      // 首次 release 响应丢失后重试：状态已落库，但 report 可能还没写；这里补写同一条幂等 report。
+      const alreadyReport = await this.inlineReleaseReport(
+        b, String(b.project ?? t.project ?? this.projectName()), String(t.state), t);
       // 旧任务已经 blocked、但没有原因时，允许 owner 再发一次 release(blocked, reason)
       // 只补元数据；不重新计时，也不改变 pending/状态。
       const metadataChanged = want === "blocked"
@@ -1984,12 +2012,14 @@ export class ProjectRoom implements DurableObject {
         return json({ ok: true, state: t.state, pending_submissions: next.pending_submissions ?? 0,
                       already: true, metadata_updated: true,
                       blocked_reason: next.blocked_reason, blocked_by: next.blocked_by,
-                      unblock_when: next.unblock_when });
+                      unblock_when: next.unblock_when,
+                      report: alreadyReport, report_error: alreadyReport?.error ?? null });
       }
       return json({ ok: true, state: t.state, pending_submissions: t.pending_submissions ?? 0,
                     already: true, blocked_reason: t.blocked_reason ?? null,
                     blocked_by: t.blocked_by ?? t.released_by ?? null,
                     unblock_when: t.unblock_when ?? null,
+                    report: alreadyReport, report_error: alreadyReport?.error ?? null,
                     next_task: null,
                     next_error: b.want_next === true
                       ? (t.state === "blocked" ? "task_blocked" : "already_settled")
@@ -2034,7 +2064,9 @@ export class ProjectRoom implements DurableObject {
                                    ...(state === "open" ? { abandoned_by: b.agent_id } : {}) },
                         dedupe_key: `release:${b.task_id}:${Date.now()}` });
     const promoted = await this.promoteQueue(project, t.to);
+    const report = await this.inlineReleaseReport(b, project, state, t);
     return json({ ok: true, state, pending_submissions: pending, promoted,
+                  report, report_error: report?.error ?? null,
                   blocked_reason: next.blocked_reason || null,
                   blocked_by: next.blocked_by ?? null,
                   unblock_when: next.unblock_when ?? null,
@@ -2190,9 +2222,11 @@ export class ProjectRoom implements DurableObject {
     if (nextRetryAt) await this.setAlarmAt(nextRetryAt);
     // 失败释放了一个并发槽位：先让队列里的其它任务补位，失败任务等退避时间到再参与。
     const promoted = await this.promoteQueue(project, t.to);
+    const report = await this.inlineReleaseReport({ ...b, task_id: id }, project, "failed", t);
     return json({ ok: true, task_id: id, state: next.state, attempts, max_attempts: maxAttempts,
                   retry_at: nextRetryAt, retry_in_ms: nextRetryAt ? Math.max(0, nextRetryAt - now) : null,
                   dead_letter: dead, promoted, message: copy,
+                  report, report_error: report?.error ?? null,
                   ...(b.want_next === true
                     ? await this.claimNextOutcome(project, b.agent_id, [id], true)
                     : { next_task: null, next_error: "not_requested" }) });

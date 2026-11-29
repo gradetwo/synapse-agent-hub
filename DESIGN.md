@@ -1,7 +1,7 @@
 # Agent Hub 设计文档
 
 > 多 agent 协作中枢（Cloudflare Workers）。本文件是唯一设计单源；代码按此实现。
-> 版本 v0.5.14 · 2026-11-29
+> 版本 v0.5.15 · 2026-11-29
 
 ---
 
@@ -172,12 +172,13 @@ projects(project PK, display_name, status, max_agents, max_storage_mb,
 | POST | `/p/{p}/tasks/claim-next` | tasks.claim | 领下一件；支持 `single_flight`（默认 true）与 `exclude_task_ids`；返回完整 `task` + `claim_id` + `claim_expires_at` |
 | GET | `/p/{p}/issues` | issues.read | 默认只列 `open` 且 `task_id IS NULL` 的 Issue；`status`/`task_id`/`offset`/`order` 可筛选，`include_tracked=1` 含已转任务 |
 | POST | `/p/{p}/issues/{id}/claim` | issues.report | 任意项目 agent 把未指派 open Issue 转成自己的任务；同样受 ≥5 限制 |
-| POST | `/p/{p}/tasks/release` | publish | `done \| blocked`；支持 `want_next`，release 成功后同响应返回 `next_task`；目标 done 且该任务仍有待取交付时只进 `released`（见 §7 联动） |
+| POST | `/p/{p}/tasks/fail` | publish | 执行失败上报；支持 `retryable`/`want_next`/`report`，按 `max_attempts` 退避或进死信 |
+| POST | `/p/{p}/tasks/release` | publish | `done \| blocked`；支持 `want_next` 与 `report`，release 成功后同响应返回 `next_task` 并顺带上报；目标 done 且该任务仍有待取交付时只进 `released`（见 §7 联动） |
 | PUT | `/p/{p}/artifact/{sha256}` | artifact.write | 流式直传 R2 |
 | GET | `/p/{p}/artifact/{sha256}` | poll | 下载 |
 | GET | `/p/{p}/submissions` | submissions.read（存量 token 可用 submissions.create 兼容） | 返工节点只读交付列表；管理面 GET 同路径仍可看全字段 |
 | GET | `/p/{p}/submissions/{id}/bundle` | submissions.read（同上） | 下载补丁 bundle；数据面不返回管理审计字段 |
-| POST | `/p/{p}/submissions` | submissions.create | 建交付（校验 blob 存在 + base_sha）；`want_next=true` 时落库成功后自动 release+claim-next，同响应返回 `next_task` |
+| POST | `/p/{p}/submissions` | submissions.create | 建交付（校验 blob 存在 + base_sha）；`want_next=true` 时落库成功后自动 release+claim-next，同响应返回 `next_task`；`report` 顺带上报 |
 | GET | `/p/{p}/ws-ticket` | 任意有效 token（无需额外 scope） | 一次性 WebSocket 票据（90s） |
 | GET | `/p/{p}/wsstat` | 任意有效 token（无需额外 scope） | 当前在线连接数 |
 | POST | `/p/enroll` | 公开（限流） | 自助注册，待管理员审批 |
@@ -297,7 +298,7 @@ delivered ──▶ collected ──▶ archived
 - 管理侧 `collect` / `archive` 一件带 `task_id` 的交付后，Worker 回调 DO `tasks/submission-settled` 重算待取数；`released` 且归零时 DO 把任务收成 `done` 并追加一条 `kind=done`（`closed_by: "collection"`）。回调失败不回滚取走状态，但 collect 响应的 `task_link` 会把失败响亮标出。
 - 没有 `task_id` 的旧交付与无交付的任务行为与此前完全一致（release 直接 `done`）。
 
-### 交付即领下一件（0.5.14 / R17）
+### 交付即领下一件（0.5.15 / R17）
 
 - `submissions` POST 的 `want_next=true` 只控制“交付成功后是否自动收尾”，不改变交付校验；校验失败仍只返回错误，不触发。
 - DO 内部 `tasks/auto-next` 先校验 `task_id`/owner/blocked，再 `release(state=done, want_next=false)`，随后 `claimNext(exclude_task_ids=[当前])`。

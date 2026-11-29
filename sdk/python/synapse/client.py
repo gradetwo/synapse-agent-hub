@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 import requests
 
-__version__ = "0.5.14"
+__version__ = "0.5.15"
 
 class SynapseAPIError(RuntimeError):
     """服务端 4xx/5xx：保留 code/hint/use，agent 可以直接照着下一步调用。"""
@@ -854,12 +854,12 @@ class Client:
                 title: str = "", base_sha: str | None = None,
                 checks: dict | None = None, notes: str = "", task_id: str | None = None,
                 submission_id: str | None = None, revision_of: str | None = None,
-                want_next: bool = True) -> Any:
-        """一条龙交付：deliver(files=[patch, RECEIPT.md]) 上传 + 建交付。
+                want_next: bool = True, report: str | dict | None = None) -> Any:
+        """一条龙交付：deliver(files=[patch, RECEIPT.md]) 上传 + 建交付 + report。
 
         默认 want_next=True：服务端在交付落库后自动 release 当前任务，并在同一响应里
         原子 claim 下一件（next_task/claim_id/claim_expires_at）；不需要再单独 claim-next。
-        兼容旧用法 deliver(msgs)：不传 files 时仍是消息落盘。
+        report 与交付同一次提交，服务端失败也不回滚交付；兼容旧用法 deliver(msgs)。
         """
         if files is None:
             return self._deliver_messages(msgs or [])
@@ -872,7 +872,7 @@ class Client:
         try:
             sub = self.submit(kind, title, refs, base_sha=base_sha, checks=checks,
                               notes=notes, task_id=task_id, submission_id=submission_id,
-                              revision_of=revision_of, want_next=want_next)
+                              revision_of=revision_of, want_next=want_next, report=report)
         except SynapseAPIError as e:
             # 文件已上传但交付被拒：错误体带上已传文件，agent 不用重新上传。
             e.payload["uploaded"] = uploaded
@@ -925,10 +925,22 @@ class Client:
             raise SynapseAPIError(r.status_code, body)
         return {"sha256": sha, "name": p.name, "bytes": len(data), "ref": {"sha256": sha, "name": p.name}}
 
+    @staticmethod
+    def _report_payload(report: str | dict | None) -> dict | None:
+        """把交付时附带的正文归一成 submissions.report；None/空串不发送。"""
+        if not report:
+            return None
+        if isinstance(report, str):
+            text = report.strip()
+            return {"text": text} if text else None
+        if isinstance(report, dict):
+            return report if any(report.get(k) for k in ("text", "summary", "resources", "env")) else None
+        return None
+
     def submit(self, kind: str, title: str, refs: list[dict], base_sha: str | None = None,
                checks: dict | None = None, notes: str = "", task_id: str | None = None,
                submission_id: str | None = None, revision_of: str | None = None,
-               want_next: bool = False) -> dict:
+               want_next: bool = False, report: str | dict | None = None) -> dict:
         base = base_sha or self._git_head()
         if not base:
             raise SynapseAPIError(422, {"error": "base_sha_required",
@@ -939,6 +951,9 @@ class Client:
             "submission_id": sid, "agent_id": self.agent_id, "kind": kind, "title": title,
             "refs": refs, "base_sha": base, "checks": checks or {}, "notes": notes,
         }
+        report_payload = self._report_payload(report)
+        if report_payload:
+            body["report"] = report_payload
         if task_id:
             body["task_id"] = task_id
         if revision_of:
@@ -1022,12 +1037,15 @@ class Client:
         return self._get(f"/p/{self.project}/bootstrap")
 
     def release_task(self, task_id: str, state: str = "done", reason: str = "",
-                     unblock_when: str = "", want_next: bool = False) -> dict:
+                     unblock_when: str = "", want_next: bool = False,
+                     report: str | dict | None = None) -> dict:
         """交还/完成；want_next=True 时服务端在同一次调用里 release + claim 下一件。"""
         body: dict = {"task_id": task_id, "state": state}
         if state == "blocked":
             if reason: body["reason"] = reason
             if unblock_when: body["unblock_when"] = unblock_when
+        report_payload = self._report_payload(report)
+        if report_payload: body["report"] = report_payload
         if want_next: body["want_next"] = True
         r = self._post(f"/p/{self.project}/tasks/release", body)
         if r.get("ok"):
@@ -1035,10 +1053,12 @@ class Client:
         return r
 
     def fail_task(self, task_id: str, error: str, retryable: bool = True,
-                  want_next: bool = False) -> dict:
+                  want_next: bool = False, report: str | dict | None = None) -> dict:
         """上报执行失败：服务端按 max_attempts 决定退避重试或进死信；成功后清本地 active task。"""
         body = {"task_id": task_id, "error": str(error)[:500], "retryable": bool(retryable)}
         if want_next: body["want_next"] = True
+        report_payload = self._report_payload(report)
+        if report_payload: body["report"] = report_payload
         r = self._post(f"/p/{self.project}/tasks/fail", body)
         if r.get("ok"):
             self._apply_next_result(r, task_id, True)

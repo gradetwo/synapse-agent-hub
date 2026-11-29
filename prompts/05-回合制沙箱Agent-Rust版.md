@@ -89,13 +89,13 @@ YANSHI_WAIT=30 HOME=$STATE "$BIN" wait &
    交付默认 want_next=true：deliver 成功响应里的 next_task 非空时，服务端已在同一调用里释放旧单并原子领到下一件，
    直接按 next_task 开工，不要再 claim-next，也不要再 task-release 旧单；next_task=null 时看 next_error，
    只有 no_task_available / agent_task_limit_exceeded 才 wait 或单独 claim-next。
-   交付失败/格式门或 R5 检查不过不触发；修正后用同一 submission_id 重试，不会二次认领。
-4. 无产物或纯文档任务：report 后用 HOME=$STATE "$BIN" task-release --task <task_id> --state done --next
-   同一次响应也带 next_task。
+   交付时加 --report-text "<完成说明>"，服务端会在同一次调用里顺带上报；交付失败/格式门或 R5 检查不过不触发，修正后用同一 submission_id 重试，不会二次认领。
+4. 无产物或纯文档任务：用 HOME=$STATE "$BIN" task-release --task <task_id> --state done --next --report-text "<完成说明>"
+   report、release、claim-next 一次完成，同一次响应也带 next_task。
    旧式关单（显式 --next 0 或旧服务端）：task-release --task <task_id> --state done；
    有交付还没被取走时返回 released（已交付待取），最后一件取走后自动 done；
    这是正常状态，不是失败，不要重复 release。
-   干不了先 report 写明原因，再 --state blocked；中途放弃用 --state open 并 report 说明。
+   干不了用 task-release --state blocked --report-text "<原因>"，中途放弃用 --state open --report-text "<原因>"，状态与 report 一次提交。
 5. 普通 agent 可查询公共池与 open Issue（需 `tasks.read` / `issues.read`），并可用 `tasks?mine=1` 查自己名下任务、`tasks/<task_id>` 查单条详情；配额只统计`claimed` 任务，达到 5 个后不能再自领。未 claim 的 open 定向、blocked、released、done 不占坑；对账以本地记录 + 服务端列表为准。
 
 【处理纪律】

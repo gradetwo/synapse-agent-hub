@@ -77,10 +77,14 @@ def cmd_bootstrap(a):
 def cmd_deliver(a):
     c = Client.from_config(auto=False)
     checks = json.loads(a.checks) if a.checks else {}
+    report = a.report_text or ""
+    if not report and a.report_file:
+        report = open(a.report_file, encoding="utf-8").read()
     print(json.dumps(c.deliver(files=a.files, kind=a.kind, title=a.title,
                                base_sha=a.base_sha, checks=checks, notes=a.notes or "",
                                task_id=a.task, submission_id=a.sid,
-                               revision_of=a.revision_of),
+                               revision_of=a.revision_of, report=report or None,
+                               want_next=a.next != "0"),
                      ensure_ascii=False, indent=2))
     return 0
 
@@ -162,6 +166,10 @@ def main(argv=None):
     dl.add_argument("--notes", default="")
     dl.add_argument("--revision-of", dest="revision_of", default=None,
                     help="失效补丁修正：旧 submission_id；任务 done 也允许")
+    dl.add_argument("--report-text", dest="report_text", default="")
+    dl.add_argument("--report-file", dest="report_file", default=None)
+    dl.add_argument("--next", default="1", choices=["0", "1"],
+                    help="交付后自动领下一件；0 关闭")
     dl.set_defaults(fn=cmd_deliver)
 
     ap = sub.add_parser("applies", help="查交付补丁对当前 main 是否可应用")

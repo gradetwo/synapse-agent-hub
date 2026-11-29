@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Synapse Agent Hub
-  version: 0.5.14
+  version: 0.5.15
   description: |
     多项目 agent 协作中枢。data plane 使用 agent token；control plane 使用 admin token
     或 Cloudflare Access 会话。`/admin/*` 的浏览器别名是 `/console/admin/*`，CLI 别名是
@@ -215,6 +215,12 @@ components:
           type: boolean
           default: false
           description: 交付落库成功后自动 release 当前任务并原子 claim 下一件；响应带 next_task/claim_id/claim_expires_at
+        report:
+          oneOf:
+            - type: string
+            - type: object
+              additionalProperties: true
+          description: 同一次交付顺带上报的 report 正文；服务端转成 report 事件，失败不回滚交付，响应带 report/report_error
         state: { type: string, enum: [delivered, collected, archived], readOnly: true }
         result: { type: string, description: 纯信息备注，不改状态 }
     Issue:
@@ -513,10 +519,45 @@ paths:
                 task_id: { type: string }
                 state: { type: string, enum: [done, open, blocked] }
                 want_next: { type: boolean, default: false, description: 释放成功后在同一次调用里 claim 下一件，响应带 next_task/claim_id }
+                report:
+                  oneOf:
+                    - type: string
+                    - type: object
+                      additionalProperties: true
+                  description: 同一次 release 顺带上报的 report 正文；失败不影响 release，响应带 report/report_error
                 reason: { type: string, maxLength: 500, description: state=blocked 时的阻塞原因（如 prerequisite_unmerged） }
                 unblock_when: { type: string, maxLength: 500, description: state=blocked 时的解除条件（自由文本） }
       responses:
         '200': { description: ok；state=blocked 时返回 blocked_reason / blocked_by / unblock_when }
+  /p/{project}/tasks/fail:
+    post:
+      summary: 上报执行失败
+      description: 按 max_attempts 退避重试或进入死信；失败释放并发槽位，同一次调用可继续 claim 下一件并顺带上报 report。
+      parameters:
+        - $ref: '#/components/parameters/Project'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [task_id]
+              properties:
+                task_id: { type: string }
+                error: { type: string, maxLength: 500 }
+                retryable: { type: boolean, default: true }
+                want_next: { type: boolean, default: false, description: 失败处理成功后在同一次调用里 claim 下一件 }
+                report:
+                  oneOf:
+                    - type: string
+                    - type: object
+                      additionalProperties: true
+                  description: 失败时顺带上报的 report 正文；失败不影响 fail 处理，响应带 report/report_error
+      responses:
+        '200': { description: ok；返回 state / attempts / retry_at / dead_letter / next_task / report }
+        '403': { description: not_owner }
+        '404': { description: not_found }
+        '409': { description: task_not_claimed / has_pending_deliveries }
   /p/{project}/artifact/{sha256}:
     parameters:
       - $ref: '#/components/parameters/Project'

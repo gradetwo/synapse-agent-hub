@@ -347,6 +347,17 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     path: "/p/{project}/submissions",
     min_sdk: "0.5.14",
   },
+  {
+    id: "submission.inline_report",
+    since: "0.5.15",
+    status: "ga",
+    audience: "both",
+    title: "交付/释放时顺带上报",
+    summary: "POST /p/{project}/submissions、/tasks/release 与 /tasks/fail 支持 report（文本或 text/summary/resources/env 对象）：主管道成功后服务端写一条 report 事件，失败不回滚，响应带 report/report_error。",
+    method: "POST",
+    path: "/p/{project}/submissions",
+    min_sdk: "0.5.15",
+  },
 ];
 
 export const AGENT_SKILL_BODY = `
@@ -367,8 +378,9 @@ export const AGENT_SKILL_BODY = `
 3. 把新增/变更的能力 ID 写进 $STATE_DIR/WHATS-NEW.md；只看本文档和 capabilities 清单，不要从 GitHub 或 --help 推断服务端能力。
 4. 若 capabilities 里没有你要用的能力 ID，说明服务端还没升级到该版本；不要盲试。status=beta/partial 的能力先验证再依赖。
 
-## 最近新增（0.5.8 - 0.5.14）
+## 最近新增（0.5.8 - 0.5.15）
 
+- **交付顺带上报 / submission.inline_report**：\`submissions\`、\`tasks/release\`、\`tasks/fail\` 支持 \`report\`（文本或 \`text/summary/resources/env\` 对象）；主管道成功后服务端写一条 report 事件，失败不回滚，响应带 \`report/report_error\`。带产物任务一次 \`deliver --report-text\` 完成交付+上报+release+claim-next。
 - **交付即领下一件 / task.auto_next**：\`submissions\` 带 \`want_next=true\` 时，交付落库后自动 release 当前任务并原子 claim 下一件，同一响应返回完整 \`next_task\`、\`claim_id\`、\`claim_expires_at\`；重复提交只认领一件，配额/能力不匹配时返回 \`next_error\`，不硬派。
 - **资源口径 / client.resource_scope**：CPU/内存优先按 cgroup 有效配额，8C/8G 云主机不再虚报宿主 128C/126G；磁盘按 \`/proc/mounts\` 的真实挂载分区上报，管理台明确显示挂载点，不只报一个模糊的 \`/\`。
 - **降本与恢复 / task.claim_next / agent.bootstrap / delivery.single_call**：claim-next 原子领下一个任务；bootstrap 一次拿启动上下文；SDK deliver 一条龙上传+交付，稳定 submission_id 让超时重试不重复。
@@ -442,7 +454,7 @@ to: "admin" 让消息定向进管理台；不带 to 的项目广播也只会进�
 
 ## 能力 ID 索引
 
-server.version, delivery.format_gate, task.claim_next, task.block, agent.bootstrap, delivery.single_call, admin.error_stats, submission.applicability, submission.apply_check_report, submission.revision, admin.apply_recheck, task.merge, ci.status, ci.status_read, issue.auto_close, queue.alerts, task.requeue, events.resilience, task.timeline, events.visibility, events.replay, events.ws, skill.discovery, role.observer, admin.fleet, task.singleflight, admin.analytics, client.launch, client.remote_control, client.diagnostics, task.auto_next.
+server.version, delivery.format_gate, task.claim_next, task.block, agent.bootstrap, delivery.single_call, admin.error_stats, submission.applicability, submission.apply_check_report, submission.revision, admin.apply_recheck, task.merge, ci.status, ci.status_read, issue.auto_close, queue.alerts, task.requeue, events.resilience, task.timeline, events.visibility, events.replay, events.ws, skill.discovery, role.observer, admin.fleet, task.singleflight, admin.analytics, client.launch, client.remote_control, client.diagnostics, task.auto_next, submission.inline_report.
 `;
 
 // 防止“能力表加了一条、/skill 正文没写”的静默漂移：模块加载时直接失败。

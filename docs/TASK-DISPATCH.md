@@ -233,3 +233,8 @@ POST /submissions { task_id, files, checks, want_next:true }
 
 `want_next` 服务端默认 `false`，旧客户端不传时行为不变；新 SDK 的 `deliver` 默认开启，
 Rust 可用 `--next 0` 关闭。完整响应字段、错误码与三端 SDK 用法见 `docs/AUTO-CLAIM.md`。
+
+0.5.15 进一步把 `report` 合入交付/释放/失败接口：`submissions`、`tasks/release`、`tasks/fail` 都可带
+`report`（`text`/`summary`/`resources`/`env`），服务端在主管道成功后写一条内部 report 事件，
+响应返回 `report`/`report_error`。带产物任务一次 `deliver --report-text` 就完成“交付 + 上报 +
+release + claim-next”；无产物任务用 `task-release --next --report-text`。
