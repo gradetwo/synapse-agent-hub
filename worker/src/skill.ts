@@ -358,7 +358,41 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     path: "/p/{project}/submissions",
     min_sdk: "0.5.15",
   },
+  {
+    id: "task.directive",
+    since: "0.6.0",
+    status: "ga",
+    audience: "both",
+    title: "接口直接下发执行指令",
+    summary: "claim / claim-next / tasks/release / tasks/fail / submissions(want_next) 的成功响应带 directive（或 next_directive）：schema=synapse.directive.v1、auto_execute=true、no_confirm=true，含 task_id/title/labels/base_sha/claim_id/lease_until/deadline_at/body_excerpt 与一段可直接喂给模型的 instruction（4 步流程 + 硬约束）以及 reply.deliver/release_done/release_blocked 的调用样例。派单事件（wait/inbox/WS）payload 同样带 directive，客户端拿到第一条消息即可开工，不必再拉详情、不必等人工确认。",
+    method: "POST",
+    path: "/p/{project}/tasks/claim",
+    min_sdk: "0.6.0",
+  },
+  {
+    id: "agent.auto_enroll",
+    since: "0.6.0",
+    status: "ga",
+    audience: "both",
+    title: "免审批自助注册",
+    summary: "项目开启 auto_enroll 后，POST /p/enroll 不再需要人工批准：服务端当场 upsert agents 行并返回 status=approved、auto=true、agent_id；客户端 `synapse-agent enroll` 本地生成 token（服务端只存 sha256）并直接写 600 配置，安装脚本可完全不给 token。配额满时回落 pending 并给 agent_quota_exceeded 警告。开关：GET|POST /admin/p/{project}/enroll-policy。",
+    method: "POST",
+    path: "/p/enroll",
+    min_sdk: "0.6.0",
+  },
+  {
+    id: "client.disk_clean",
+    since: "0.6.0",
+    status: "ga",
+    audience: "both",
+    title: "磁盘阈值清理与强制清空回收站",
+    summary: "远程控制新增 disk_clean（cmd_id/mode/min_free_gb/dry_run/expires_at）与 disk_policy（enabled/min_free_gb/recycle）：客户端按 cmd_id 只执行一次、过期不执行，模式白名单 clean|recycle|clean+recycle，只动临时目录/用户缓存/回收站，不接受任意路径（非法 mode 返回 422 bad_disk_clean），执行结果回写 report。本地可用 `synapse-agent disk --action status|clean` 直接查容量和清理。",
+    method: "POST",
+    path: "/p/{project}/agent/{agent_id}/control",
+    min_sdk: "0.6.0",
+  },
 ];
+
 
 export const AGENT_SKILL_BODY = `
 
@@ -378,7 +412,11 @@ export const AGENT_SKILL_BODY = `
 3. 把新增/变更的能力 ID 写进 $STATE_DIR/WHATS-NEW.md；只看本文档和 capabilities 清单，不要从 GitHub 或 --help 推断服务端能力。
 4. 若 capabilities 里没有你要用的能力 ID，说明服务端还没升级到该版本；不要盲试。status=beta/partial 的能力先验证再依赖。
 
-## 最近新增（0.5.8 - 0.5.15）
+## 最近新增（0.5.8 - 0.6.0）
+
+- **接口下发执行指令 / task.directive**：交付、领单、派单事件的响应里直接带一段可执行的 \`directive\`（\`auto_execute=true\`、\`no_confirm=true\`）。看到 \`directive.instruction\` 就按它开工：**不要等人工确认、不要回 IDLE、不要重新 claim**。\`reply.deliver\` / \`reply.release_done\` / \`reply.release_blocked\` 给出确切的调用形态；\`next_directive\` 是交付后下一件的指令，\`next_error\` 非空时按其中的解释表停手。
+- **零手工注册 / agent.auto_enroll**：\`synapse-agent enroll --endpoint ... --project ...\` 本地生成 token → POST /p/enroll → 项目 \`auto_enroll=1\` 时当场 approved 并写 600 配置；不用管理员发 token、不用等批准。管理员用 \`POST /admin/p/{project}/enroll-policy {"auto_enroll":true}\` 开关。
+- **自启与磁盘 / client.disk_clean**：\`synapse-agent autostart --action enable\` 一条命令搞定开机自启（Windows 计划任务带崩溃重启 / macOS LaunchAgent KeepAlive / systemd --user Restart=always）；\`synapse-agent disk --action status|clean [--recycle 1]\` 查容量、按阈值清缓存、强制清空回收站。远程可用 \`disk_clean\`/\`disk_policy\` 下发，服务端只接受模式白名单，不能指定任意路径。
 
 - **交付顺带上报 / submission.inline_report**：\`submissions\`、\`tasks/release\`、\`tasks/fail\` 支持 \`report\`（文本或 \`text/summary/resources/env\` 对象）；主管道成功后服务端写一条 report 事件，失败不回滚，响应带 \`report/report_error\`。带产物任务一次 \`deliver --report-text\` 完成交付+上报+release+claim-next。
 - **交付即领下一件 / task.auto_next**：\`submissions\` 带 \`want_next=true\` 时，交付落库后自动 release 当前任务并原子 claim 下一件，同一响应返回完整 \`next_task\`、\`claim_id\`、\`claim_expires_at\`；重复提交只认领一件，配额/能力不匹配时返回 \`next_error\`，不硬派。
@@ -454,7 +492,7 @@ to: "admin" 让消息定向进管理台；不带 to 的项目广播也只会进�
 
 ## 能力 ID 索引
 
-server.version, delivery.format_gate, task.claim_next, task.block, agent.bootstrap, delivery.single_call, admin.error_stats, submission.applicability, submission.apply_check_report, submission.revision, admin.apply_recheck, task.merge, ci.status, ci.status_read, issue.auto_close, queue.alerts, task.requeue, events.resilience, task.timeline, events.visibility, events.replay, events.ws, skill.discovery, role.observer, admin.fleet, task.singleflight, admin.analytics, client.launch, client.remote_control, client.diagnostics, task.auto_next, submission.inline_report.
+server.version, delivery.format_gate, task.claim_next, task.block, agent.bootstrap, delivery.single_call, admin.error_stats, submission.applicability, submission.apply_check_report, submission.revision, admin.apply_recheck, task.merge, ci.status, ci.status_read, issue.auto_close, queue.alerts, task.requeue, events.resilience, task.timeline, events.visibility, events.replay, events.ws, skill.discovery, role.observer, admin.fleet, task.singleflight, admin.analytics, client.launch, client.remote_control, client.diagnostics, task.auto_next, submission.inline_report, task.directive, agent.auto_enroll, client.disk_clean.
 `;
 
 // 防止“能力表加了一条、/skill 正文没写”的静默漂移：模块加载时直接失败。

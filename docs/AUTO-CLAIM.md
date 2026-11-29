@@ -145,3 +145,87 @@ await client.releaseTask("T-1", "done", undefined, undefined, true, "文档任�
 synapse-agent deliver --file out/result.patch --task T-1 --report-text "已完成 T-1"
 synapse-agent task-release --task T-1 --state done --next --report-text "文档任务已完成"
 ```
+
+---
+
+## 0.6.0：指令下发、零手工接入、自启与磁盘
+
+0.5.15 之后仍然剩下的手工动作有三类：**读响应 → 自己判断下一步**、**拿 token → 手工 init**、
+**装完 → 手工配自启/清盘**。0.6.0 把这三类都塞进接口和 CLI。
+
+### 1. 响应里直接下发可执行指令（`task.directive`）
+
+领单/派单/交付的所有成功响应都带 `directive`（claim-next 语境叫 `next_directive`），schema 为
+`synapse.directive.v1`：
+
+```json
+{
+  "schema": "synapse.directive.v1",
+  "auto_execute": true,
+  "no_confirm": true,
+  "source": "claim-next",
+  "task_id": "T-42", "title": "修 ...", "priority": 2, "labels": ["bug"],
+  "base_sha": "a3da80c", "claim_id": "c-...", "lease_until": 1730000000000,
+  "deadline_at": null, "body_excerpt": "……",
+  "instruction": "现在立即开始执行 T-42 …… 不要等待人工确认、不要回 IDLE、不要重新 claim",
+  "must": ["先读正文再改代码", "..."],
+  "steps": [{ "n": 1, "do": "..." }],
+  "reply": {
+    "deliver": "synapse-agent deliver --file <patch> --task T-42 --report-text \"...\"",
+    "release_done": "synapse-agent task-release --task T-42 --state done --next --report-text \"...\"",
+    "release_blocked": "synapse-agent task-release --task T-42 --state blocked --report-text \"<原因>\""
+  }
+}
+```
+
+覆盖点：
+
+- `POST /tasks/claim` → `directive`（带 claim_id / lease_until）
+- `POST /tasks/claim-next`、`/tasks/release`、`/tasks/fail`、`POST /submissions`（want_next）→ `next_directive`
+- 派单事件 payload（`wait` / inbox / WS `task` 事件）→ `directive`，所以客户端拿到的**第一条消息**就能开工
+
+客户端契约：看到 `auto_execute=true && no_confirm=true` 就照 `instruction` 干，不再二次确认、不重新 claim、
+不额外拉详情。`next_error` 非空时按 instruction 尾部那张解释表停手（只有 `no_task_available` 该 wait）。
+
+### 2. 零手工 token（`agent.auto_enroll`）
+
+```bash
+synapse-agent enroll --endpoint https://synapse.wangda.today --project yanshi --agent doubao-dev-009
+```
+
+内部就三步：本地 `/dev/urandom` 生成 32 字节 token（无 rand 依赖时用 `RandomState` 兜底）→
+`POST /p/enroll` 只报 `token_sha` → 服务端 `status=approved` 时直接写 `~/.synapse-agent/config.json`（600）。
+服务端从不接触明文 token；项目 `auto_enroll=1` 时落库即签发，`=0` 时仍是人工审批，`enroll` 会轮询到
+`--wait` 超时并提示“批准后重跑（不用再给 token）”。
+
+开关（默认关闭，保持安全）：
+
+```bash
+curl -X POST "$HUB/x/admin/p/yanshi/enroll-policy" -H "Authorization: Bearer $HUB_ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"auto_enroll":true}'
+```
+
+配额满时不静默降级：返回 `status=pending` + `warning=agent_quota_exceeded:n/max`。
+
+### 3. 自启、进程守护、磁盘清理（`client.disk_clean`）
+
+```bash
+synapse-agent autostart --action enable    # Windows 计划任务(XML, RestartOnFailure) / LaunchAgent(KeepAlive) / systemd(Restart=always)
+synapse-agent disk --action status
+synapse-agent disk --action clean --recycle 1 --min-free-gb 10
+```
+
+远程控制新增两个字段（`POST /x/admin/p/{project}/agent/{agent_id}/control`）：
+
+```json
+{ "disk_clean": { "cmd_id": "dc-1", "mode": "clean+recycle", "min_free_gb": 5, "dry_run": false, "expires_at": 1730000000000 },
+  "disk_policy": { "enabled": true, "min_free_gb": 10, "recycle": false } }
+```
+
+- `mode` 只接受 `clean` / `recycle` / `clean+recycle`，其它值 422 `bad_disk_clean`——**不接受任意路径、任意命令**；
+- 同一 `cmd_id` 客户端只执行一次（`.synapse-agent/disk-clean-state.json`），过期不执行；
+- `disk_policy` 低于阈值才动手，一小时内最多一次；
+- 结果走 report 通道回传（`[disk] <cmd_id> → {...}`），管理端能在交付/上报流里看到释放了多少空间。
+
+清理范围白名单：Windows `%TEMP%`、`%LOCALAPPDATA%\Temp`、`C:\Windows\Temp`、INetCache；macOS
+`~/Library/Caches`、`~/Library/Logs`；Linux `~/.cache`；回收站按平台清空（Windows `Clear-RecycleBin` 全盘）。

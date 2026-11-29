@@ -1,6 +1,6 @@
 [package]
 name = "synapse-agent"
-version = "0.5.15"
+version = "0.6.0"
 edition = "2021"
 
 [dependencies]

@@ -1,8 +1,14 @@
 #!/bin/sh
-# Synapse agent 安装脚本：识别平台 → 选通道 → 校验 → 写配置（600）→ 常驻
+# Synapse agent 安装脚本：识别平台 → 选通道 → 校验 → 写配置（600）→ 自启常驻
+#
+# 两种接入方式：
+#   1) 管理员给 token：install.sh --endpoint URL --project NAME --token TOKEN [--agent ID]
+#   2) 完全零手工：不给 --token，脚本本地生成 token 调 `enroll`，
+#      项目开了 auto_enroll 就当场签发直接可用；否则等管理员在 /admin 点批准。
+#      curl -fsSL $ENDPOINT/dl/install.sh | sh -s -- --endpoint URL --project NAME
 set -eu
 
-ENDPOINT=""; PROJECT=""; TOKEN=""; AGENT=""
+ENDPOINT=""; PROJECT=""; TOKEN=""; AGENT=""; WAIT="120"; AUTOSTART=1
 LIBC="${SYNAPSE_LINUX_LIBC:-musl}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -11,11 +17,14 @@ while [ $# -gt 0 ]; do
     --token)    TOKEN="$2";    shift 2;;
     --agent)    AGENT="$2";    shift 2;;
     --libc)     LIBC="$2";     shift 2;;
+    --wait)     WAIT="$2";     shift 2;;
+    --no-autostart) AUTOSTART=0; shift;;
     *) shift;;
   esac
 done
-[ -n "$ENDPOINT" ] && [ -n "$PROJECT" ] && [ -n "$TOKEN" ] || {
-  echo "usage: install.sh --endpoint URL --project NAME --token TOKEN [--agent ID] [--libc musl|gnu]"; exit 2; }
+[ -n "$ENDPOINT" ] && [ -n "$PROJECT" ] || {
+  echo "usage: install.sh --endpoint URL --project NAME [--token TOKEN] [--agent ID] [--libc musl|gnu] [--wait 120] [--no-autostart]"
+  echo "       不给 --token 时走自助注册（项目 auto_enroll=1 则当场签发）"; exit 2; }
 case "$LIBC" in
   musl|gnu) ;;
   *) echo "✗ --libc 只能是 musl 或 gnu，当前：$LIBC"; exit 2;;
@@ -28,25 +37,26 @@ case "$ARCH" in x86_64|amd64) ARCH=x64;; aarch64|arm64) ARCH=arm64;; esac
 
 echo "→ endpoint=$ENDPOINT project=$PROJECT os=$OS arch=$ARCH"
 
-# 发布通道：Linux 预编译二进制（x64 / arm64），libc 通道由 --libc 选：
-# musl 是静态版（默认）；gnu 是动态 glibc 版，给 musl 自带 DNS 解析
-# 不可用的受限沙箱环境。
+# 发布通道：预编译二进制。Linux 分 musl（静态，默认）与 gnu（受限沙箱 DNS 兜底）；
+# macOS 用 darwin 产物（Apple Silicon / Intel）。
 # 不在客户端做 pip/cargo 回退：PyPI 版本落后，cargo 又要求本机编译，均不符合统一安装入口。
 case "$OS-$ARCH" in
   linux-x64)   BIN="synapse-agent-x86_64-linux-${LIBC}" ;;
   linux-arm64) BIN="synapse-agent-aarch64-linux-${LIBC}" ;;
+  darwin-x64)  BIN="synapse-agent-x86_64-apple-darwin" ;;
+  darwin-arm64) BIN="synapse-agent-aarch64-apple-darwin" ;;
   *)
-    echo "✗ 当前只发布 Linux x64 / arm64 预编译包；你的平台是 ${OS}-${ARCH}。"
+    echo "✗ 当前只发布 Linux x64/arm64 与 macOS x64/arm64 预编译包；你的平台是 ${OS}-${ARCH}。"
     echo "  已停止安装，不会自动 pip/cargo，也不会在本机编译。请让管理员提供对应平台安装包。"
     exit 1
     ;;
 esac
 
-if [ "$LIBC" = "gnu" ]; then
-  echo "→ 通道：预编译二进制（动态 glibc）"
-else
-  echo "→ 通道：预编译二进制（静态 musl，免 glibc）"
-fi
+case "$OS" in
+  darwin) echo "→ 通道：预编译二进制（macOS ${ARCH}）" ;;
+  *) if [ "$LIBC" = "gnu" ]; then echo "→ 通道：预编译二进制（动态 glibc）"
+     else echo "→ 通道：预编译二进制（静态 musl，免 glibc）"; fi ;;
+esac
   mkdir -p "${HOME}/.local/bin"
   TMP="$(mktemp)"
   trap 'rm -f "$TMP"' EXIT INT TERM
@@ -63,14 +73,37 @@ fi
   [ "$WANT" = "$GOT" ] || { echo "✗ 校验失败 want=$WANT got=$GOT"; exit 1; }
   echo "  ✓ sha256 校验通过 ($GOT)"
   install -m 755 "$TMP" "${HOME}/.local/bin/synapse-agent"
-  "${HOME}/.local/bin/synapse-agent" init --endpoint "$ENDPOINT" --project "$PROJECT" --token "$TOKEN" ${AGENT:+--agent "$AGENT"}
+  # macOS 上二进制来自 R2，可能带隔离属性，会弹"无法验证开发者"
+  if [ "$OS" = "darwin" ]; then
+    xattr -d com.apple.quarantine "${HOME}/.local/bin/synapse-agent" 2>/dev/null || true
+  fi
 
 CFG="${HOME}/.synapse-agent/config.json"
 PID_FILE="${HOME}/.synapse-agent/agent.pid"
 LOG_FILE="${HOME}/.synapse-agent/agent.log"
 BIN="${HOME}/.local/bin/synapse-agent"
 
-[ -f "$CFG" ] || { echo "✗ 配置未生成：$CFG"; exit 1; }
+# 接入：有 token 直接 init；没有就自助注册（enroll 内部本地生成 token + 落 600 配置）
+if [ -n "$TOKEN" ]; then
+  "$BIN" init --endpoint "$ENDPOINT" --project "$PROJECT" --token "$TOKEN" ${AGENT:+--agent "$AGENT"}
+else
+  echo "→ 未提供 token：走自助注册（本地生成 token，项目 auto_enroll=1 时当场签发）"
+  set +e
+  "$BIN" enroll --endpoint "$ENDPOINT" --project "$PROJECT" ${AGENT:+--agent "$AGENT"} --wait "$WAIT"
+  ENROLL_RC=$?
+  set -e
+  if [ "$ENROLL_RC" -ne 0 ]; then
+    echo "✗ 自助注册失败（exit=$ENROLL_RC）。可改用管理员发的 token：--token TOKEN 重跑。"
+    exit 1
+  fi
+fi
+
+[ -f "$CFG" ] || {
+  if [ -z "$TOKEN" ]; then
+    echo "！还没有配置：申请已提交，等待管理员在 /admin 批准后重跑本脚本（不必再给 token）。"
+    exit 1
+  fi
+  echo "✗ 配置未生成：$CFG"; exit 1; }
 
 stop_nohup() {
   if [ -f "$PID_FILE" ]; then
@@ -127,38 +160,25 @@ start_nohup() {
   fi
 }
 
-# 先探测 systemd 用户会话；有就注册服务，没有就自动用 nohup 常驻。
-if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-  echo "→ 检测到 systemd 用户会话，注册 synapse-agent.service"
+# 常驻：统一交给二进制的 autostart（Windows 计划任务 / macOS LaunchAgent / systemd --user），
+# 这样三条平台只有一份实现，装完即开机自启 + 崩溃自拉；失败再回退 nohup。
+if [ "$AUTOSTART" -eq 1 ]; then
   stop_nohup
-  UNIT_DIR="${HOME}/.config/systemd/user"
-  mkdir -p "$UNIT_DIR"
-  cat > "$UNIT_DIR/synapse-agent.service" <<UNIT
-[Unit]
-Description=synapse agent heartbeat daemon
-After=network-online.target
-
-[Service]
-Type=simple
-ExecStart=${BIN} run
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-UNIT
-  systemctl --user daemon-reload >/dev/null 2>&1 || true
-  if systemctl --user enable --now synapse-agent >/dev/null 2>&1 \
-     && systemctl --user restart synapse-agent >/dev/null 2>&1; then
-    echo "✓ 已注册并启动 systemd 用户服务（开机自启，崩溃自拉）"
+  echo "→ 注册开机自启（$(uname -s)）"
+  set +e
+  AS_OUT="$("$BIN" autostart --action enable 2>&1)"
+  AS_RC=$?
+  set -e
+  if [ "$AS_RC" -eq 0 ] && printf '%s' "$AS_OUT" | grep -q '"ok": true'; then
+    echo "✓ 已注册自启并启动（登录即起，崩溃自动重启）"
   else
-    echo "！systemd 注册失败，回退 nohup"
-    rm -f "$UNIT_DIR/synapse-agent.service" 2>/dev/null || true
+    echo "！自启注册失败，回退 nohup 后台启动。原因：$(printf '%s' "$AS_OUT" | tr '\n' ' ' | cut -c1-200)"
     start_nohup
   fi
 else
-  echo "→ 未检测到可用 systemd 用户会话，使用 nohup 后台启动"
+  echo "→ 已指定 --no-autostart，只做 nohup 后台启动"
   start_nohup
 fi
 
 echo "✓ 完成。配置在 ${CFG}（600），token 只在本地。"
+echo "  查看状态：${BIN} status    容量/清理：${BIN} disk --action status"

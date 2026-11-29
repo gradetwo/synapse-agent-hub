@@ -14,6 +14,7 @@ mod profile;
 mod winmsg;
 mod tmux;
 mod localbus;
+mod ops;
 use std::io::{Write, Read};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::Agent;
@@ -1950,7 +1951,15 @@ fn write_ws_state(dir: &PathBuf, connected: bool, queue: usize,
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     if argv.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
-        println!("synapse-agent {}\n\n基础用法:\n  synapse-agent init --endpoint <url> --project <p> --token <t> [--agent <id>] [--force 1]\n  synapse-agent run  [--exec \"cmd\"] [--event-cmd \"cmd\"] [--window 1 | --tmux <target|1|0>] [--proxy <url>|off]\n        --window 1：Windows 收件后先切到 window_conversation 会话再注入 window_app 窗口，UIA/剪贴板验证成功才 ACK。\n        --conversation <标题>：临时指定目标会话标题（特殊标记）；默认用 config.json 的 window_conversation。\n        --tmux <target|1|0>：Linux/macOS 收件后注入 tmux pane（如 %3 或 agent:0.0），看到 [Synapse #seq] 才 ACK；\n                          --tmux 1 使用 tmux-config 保存的目标，--tmux 0 关闭本次投递。\n        代理：默认先探测直连，直连不可用才使用 HTTPS_PROXY/ALL_PROXY 环境代理；--proxy <url> 强制代理，--proxy off 强制直连；NO_PROXY 命中直连。\n  synapse-agent status | whoami | restore [--backup <file>]\n  synapse-agent wait | peek | profile | subs [--mine] | sub-withdraw --submission <id> | get\n  synapse-agent agents | send | broadcast                  # 需 admin token\n  synapse-agent issue --title <t> [--body <s>|--body-file <path>] [--priority low|normal|high|urgent] [--labels <s>] [--self]\n        --self：上报的同时转成 reporter 自己的任务；也可稍后用 issue-take --issue <id> 转换。\n  synapse-agent issue-take --issue <id>                      # reporter 把本人 open Issue 转成自己的任务\n  synapse-agent issues [--status open|closed|merged] [--limit N]  # 需 admin token
+        println!("synapse-agent {}\n\n基础用法:\n  synapse-agent init --endpoint <url> --project <p> --token <t> [--agent <id>] [--force 1]\n  synapse-agent run  [--exec \"cmd\"] [--event-cmd \"cmd\"] [--window 1 | --tmux <target|1|0>] [--proxy <url>|off]\n        --window 1：Windows 收件后先切到 window_conversation 会话再注入 window_app 窗口，UIA/剪贴板验证成功才 ACK。\n        --conversation <标题>：临时指定目标会话标题（特殊标记）；默认用 config.json 的 window_conversation。\n        --tmux <target|1|0>：Linux/macOS 收件后注入 tmux pane（如 %3 或 agent:0.0），看到 [Synapse #seq] 才 ACK；\n                          --tmux 1 使用 tmux-config 保存的目标，--tmux 0 关闭本次投递。\n        代理：默认先探测直连，直连不可用才使用 HTTPS_PROXY/ALL_PROXY 环境代理；--proxy <url> 强制代理，--proxy off 强制直连；NO_PROXY 命中直连。\n  synapse-agent enroll --endpoint <url> --project <p> [--agent <id>] [--wait 120]
+        零手工接入：本地生成 token → POST /p/enroll（项目 auto_enroll=1 时立即签发）→ 写 600 配置。
+        人工审批项目会等到批准或超时；输出里 token 只出现一次。
+  synapse-agent autostart --action enable|disable|status
+        开机自启：Windows 计划任务(ONLOGON) / macOS LaunchAgent(KeepAlive) / systemd --user(Restart=always)。
+  synapse-agent disk [--action status|clean] [--mode clean|recycle|clean+recycle] \
+                     [--min-free-gb N] [--recycle 1] [--dry-run 1]
+        查容量 / 按阈值清缓存 / 强制清空所有磁盘回收站；只动临时目录、用户缓存、回收站。
+  synapse-agent status | whoami | restore [--backup <file>]\n  synapse-agent wait | peek | profile | subs [--mine] | sub-withdraw --submission <id> | get\n  synapse-agent agents | send | broadcast                  # 需 admin token\n  synapse-agent issue --title <t> [--body <s>|--body-file <path>] [--priority low|normal|high|urgent] [--labels <s>] [--self]\n        --self：上报的同时转成 reporter 自己的任务；也可稍后用 issue-take --issue <id> 转换。\n  synapse-agent issue-take --issue <id>                      # reporter 把本人 open Issue 转成自己的任务\n  synapse-agent issues [--status open|closed|merged] [--limit N]  # 需 admin token
   synapse-agent upgrade [--apply 1] [--platform <tag>]   # 按当前平台选包；默认只检查；升级后首次 run 自动刷新 /ver → /capabilities → /skill\n  init 覆盖已有 config.json 时先写 config.json.bak-<时间>（600）；文档模板值直接拒绝；换 token 需 --force 1。\n\n单机多身份（同一用户同时跑两个 synapse-agent 身份）:\n  所有子命令都可用 --config-dir <路径> 指定状态目录（config.json / cursor.json / run.lock /\n  run.state.json / 本机总线套接字都在该目录下）；也可用环境变量 SYNAPSE_AGENT_DIR 指定。\n  优先级：--config-dir > SYNAPSE_AGENT_DIR > 缺省 ~/.synapse-agent。\n  例：synapse-agent init --config-dir ~/.synapse-agent-2 --endpoint <url> --project <p> --token <t> --agent <id2>\n      synapse-agent run  --config-dir ~/.synapse-agent-2\n  不传覆盖时行为与旧版完全一致；不同目录的实例互不影响，同目录仍只允许一个 run 常驻。\n\n交付（upload/submit 已补齐，deliver 为回合制 agent 一次调用完成）:\n  synapse-agent upload --file <path>                       # 直传 R2，输出 ref\n  synapse-agent submit --kind patch --title <t> --ref <sha>[:<name>] [--ref ...] \\\n                        [--base-sha <sha>] [--checks <json字符串>] [--notes <s>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent deliver --file <path> --kind patch --title <t> [--base-sha <sha>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 0|1]\n        deliver 默认 --next 1：交付成功自动 release 当前任务并领下一件；--next 0 走旧式两步。\n  synapse-agent task-release --task <id> --state done|open|blocked [--reason <s>] [--unblock-when <s>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent task-fail --task <id> --error <s> [--retryable 0|1] [--next 1] [--report-text <s>|--report-file <path>]\n\nLinux/macOS tmux 投递（TUI）:\n  synapse-agent tmux-config --target <session:window.pane>  ★设置默认 pane 并开启（如 %3 或 agent:0.0）\n        tmux-config [--show|--clear] 查看/清除；tmux-config --enable 0 只关开关。\n        tmux-config --verify 0 关闭标记验证：alternate-screen TUI（CodeBuddy/Claude）不回显注入文字，\n                           用 0 改为注入即 ACK，避免标记读不到导致 WAL 每 5 秒重投、同一条消息反复粘贴。\n        也可用环境变量 SYNAPSE_TMUX_TARGET / SYNAPSE_TMUX_FORWARD=1 / SYNAPSE_TMUX_VERIFY=0 临时覆盖。\n  synapse-agent tmux-list                                     # 列出所有 pane，找 TUI 目标\n  synapse-agent tmux-send --target <...> (--text <文字>|--file <文件>|--stdin) [--enter 1] [--verify 1]\n        向 pane 注入文字并回车；--verify 1 用正文里的 [Synapse #seq] 标记验证。\n  synapse-agent run --tmux <target|1|0>                       # 收件后注入配置的 TUI pane，成功才 ACK\n\n本地窗口桥（Windows）:\n  synapse-agent win-config --app <应用名> --conversation <特殊标题标记>\n        ★设置默认目标与会话，写入 config.json（如 win-config --app 豆包 --conversation “◆dou-win-133”）\n        win-config [--show|--clear] 查看/清除默认目标与会话。设置后 win-send/win-read/bridge/run --window 1 自动使用。\n        也可用环境变量 SYNAPSE_WINDOW_APP / SYNAPSE_WINDOW_CONVERSATION 临时覆盖。\n  synapse-agent win-list [--app <应用名>] [--match <标题子串>]\n  synapse-agent uia-dump [--app <应用名>]    # 输出 UIA 控件树，用于排查 composer/输入框定位\n        发现窗口。--app 豆包 会按进程名自动找到豆包窗口（推荐，无需手输标题）。\n  synapse-agent win-send (--app <应用名> | --title <子串>) (--text <文字> | --file <UTF-8文件> | --stdin) [--enter 1] [--verify 1] [--method click|paste|copy|both]\n        向目标窗口发送文字。--app 时自动发现进程与窗口；默认 click=点击输入框再粘贴（对 Electron 豆包最稳，支持中文）。\n        ★发代码 / patch 请用 --file <文件> 或 --stdin（type p.patch | ... --stdin）：整段读 UTF-8，绕开命令行 32767 字符上限与转义。\n        --text / --file / --stdin 三选一（同时给时按此优先级取非空）。\n  synapse-agent win-read (--app <应用名> | --title <子串>) [--diff] [--no-restore]\n        读取目标窗口文本；--diff 输出相对上次的新增行（用于提取“新消息”）。\n  synapse-agent win-bridge --title <子串> --mode in|out [--name <管道名>]\n        把窗口对接到本机消息总线：in=窗口新消息读入总线；out=总线消息写入窗口。\n\n本机消息总线:\n  synapse-agent bus-serve [--name <管道名>]\n        常驻监听命名管道，逐条打印收到的 JSON Lines 消息（供配置程序/agent 读取）。\n  synapse-agent bus-send (--text <文字> | --file <UTF-8文件> | --stdin) [--dir in|out] [--topic <t>] [--sender <s>] [--name <管道名>]\n        向本机消息总线投递一条消息。发长文本同样推荐 --file / --stdin。\n  synapse-agent bridge --title <子串> [--name <管道名>] [--poll 3] [--hub 1|0]\n        一站式桥接：窗口↔总线↔Hub（需已 init）。--hub 1 时窗口新消息会 publish 到 Hub。", env!("CARGO_PKG_VERSION"));
         return;
     }
@@ -2042,6 +2051,84 @@ fn main() {
     //   busy: 正常运行（本进程在干活），心跳照常
     //   idle: `wait` 阻塞等一条指令；`peek` 非阻塞看一眼
     match cfg.cmd.as_str() {
+        "enroll" => {
+            // 零手工注册：本地生成 token → 服务端（免审批时立即签发）→ 落 600 配置。
+            let agent_id = args_map.get("agent").or_else(|| args_map.get("agent-id"))
+                .cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| cfg.agent_id.clone());
+            let scopes = args_map.get("scopes").cloned().unwrap_or_default();
+            let wait = args_map.get("wait").and_then(|v| v.parse::<u64>().ok()).unwrap_or(120);
+            let explicit = args_map.get("token").cloned();
+            let out = match ops::enroll(&agent, &base, &cfg.project, &agent_id,
+                                        explicit.as_deref(), &scopes, wait) {
+                Ok(v) => v,
+                Err(e) => { eprintln!("enroll 失败：{e}"); std::process::exit(1); }
+            };
+            if out["ok"].as_bool() == Some(true) {
+                let path = cfg.dir.join("config.json");
+                let old: Value = fs::read_to_string(&path).ok()
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}));
+                let old_token = old["token"].as_str().unwrap_or("").trim().to_string();
+                let force = args_map.get("force").map(|v| cfg_truthy(v)).unwrap_or(false)
+                    || flags.contains("force");
+                let new_token = out["token"].as_str().unwrap_or("").to_string();
+                if !old_token.is_empty() && old_token != new_token && !force {
+                    eprintln!("✗ 已有配置且 token 不同；确认轮换请加 --force 1（旧配置会先备份）");
+                } else {
+                    if path.exists() {
+                        let _ = backup_private_config(&path);
+                    }
+                    let prof = crate::profile::detect();
+                    let mut body = old.as_object().cloned().unwrap_or_default();
+                    body.insert("endpoint".into(), json!(base));
+                    body.insert("project".into(), json!(cfg.project));
+                    body.insert("agent_id".into(), json!(out["agent_id"].as_str().unwrap_or(&agent_id)));
+                    body.insert("token".into(), json!(new_token));
+                    body.insert("role".into(), json!("agent"));
+                    body.insert("heartbeat_s".into(), prof["heartbeat_s"].clone());
+                    body.insert("runtime".into(), prof["runtime"].clone());
+                    body.insert("host".into(), prof["host"].clone());
+                    body.insert("transport".into(), prof["transport"].clone());
+                    if let Err(e) = write_private_json(&path, &Value::Object(body)) {
+                        eprintln!("✗ 写配置失败：{e}"); std::process::exit(1);
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            return;
+        }
+        "autostart" | "service" => {
+            // 开机自启：Windows 计划任务 / macOS LaunchAgent / systemd --user，装完即生效。
+            let action = args_map.get("action").cloned()
+                .or_else(|| if flags.contains("enable") { Some("enable".into()) }
+                             else if flags.contains("disable") { Some("disable".into()) }
+                             else { None })
+                .unwrap_or_else(|| "status".into());
+            match ops::autostart(&action, &cfg.dir, &cfg.agent_id) {
+                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => { eprintln!("autostart 失败：{e}"); std::process::exit(1); }
+            }
+            return;
+        }
+        "disk" | "disk-clean" => {
+            // 容量查看 / 阈值清理 / 强制清空回收站；只动白名单目录。
+            let action = args_map.get("action").cloned()
+                .unwrap_or_else(|| if cfg.cmd == "disk-clean" { "clean".into() } else { "status".into() });
+            let recycle_flag = args_map.get("recycle").map(|v| cfg_truthy(v)).unwrap_or(false)
+                || flags.contains("recycle");
+            let mode = args_map.get("mode").cloned().unwrap_or_else(|| {
+                if recycle_flag { "clean+recycle".into() } else { "clean".into() }
+            });
+            let min = args_map.get("min-free-gb").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let dry = args_map.get("dry-run").map(|v| cfg_truthy(v)).unwrap_or(false)
+                || flags.contains("dry-run");
+            let out = if action == "clean" || action == "recycle" || action == "purge" {
+                ops::disk_clean(&mode, min, dry)
+            } else {
+                ops::disk_status()
+            };
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            return;
+        }
         "init" => {
             if cfg.token.is_empty() { eprintln!("init 需要 --token"); std::process::exit(2); }
             let path = cfg.dir.join("config.json");
@@ -4131,12 +4218,24 @@ fn launch_snapshot(cfg: &Cfg) -> Value {
 fn handle_heartbeat_result(
     res: std::result::Result<ureq::Response, ureq::Error>,
     need_launch: &mut bool,
+    cfg: &Cfg,
+    agent: &Agent,
+    base: &str,
 ) -> bool {
     match res {
         Ok(r) => {
             let v: Value = r.into_json().unwrap_or_else(|_| json!({}));
             let prev_rev = REMOTE_REV.load(Ordering::Relaxed);
             apply_remote_control(&v["control"]);
+            // 远程磁盘指令 / 本地阈值策略：命中就执行一次，并把结果写回 report。
+            let control = &v["control"];
+            if let Some(p) = ops::remote_disk_hook(control, &cfg.dir) {
+                ops::report_disk_result(agent, base, &cfg.project, &cfg.token, &cfg.agent_id, &p);
+                diag_log("info", format!("remote disk_clean {}", p["cmd_id"].as_str().unwrap_or("")));
+            } else if let Some(p) = ops::disk_policy_tick(control, &cfg.dir) {
+                ops::report_disk_result(agent, base, &cfg.project, &cfg.token, &cfg.agent_id, &p);
+                diag_log("info", "disk policy auto-clean fired");
+            }
             let control_changed = REMOTE_REV.load(Ordering::Relaxed) != prev_rev;
             *need_launch = v["launch_required"].as_bool() == Some(true) || control_changed;
             diag_log("debug", format!("heartbeat ok control_rev={}", REMOTE_REV.load(Ordering::Relaxed)));
@@ -4277,7 +4376,7 @@ fn run_poll(cfg: &Cfg, agent: &Agent, base: &str, max_duration: Option<Duration>
                     .set("x-sdk-version", env!("CARGO_PKG_VERSION"))
                     .set("connection", "close")
                     .send_json(body);
-                let ok = handle_heartbeat_result(res, &mut need_launch);
+                let ok = handle_heartbeat_result(res, &mut need_launch, &cfg2, &agent2, &base2);
                 if !ok { eprintln!("[poll] heartbeat 失败 hb={hb}"); }
                 write_run_state(&cfg2.dir, &json!({
                     "connected": ok, "transport": "poll", "last_hb_ok": ok,
@@ -4613,7 +4712,7 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
                     .set("authorization", &format!("Bearer {}", tok))
                     .set("connection", "close")
                     .send_json(body);
-                let ok = handle_heartbeat_result(res, &mut need_launch);
+                let ok = handle_heartbeat_result(res, &mut need_launch, &cfg4, &agent2, &base2);
                 let _g = gate3.lock().unwrap();
                 let connected_now = conn3.load(Ordering::Relaxed);
                 write_run_state(&dir2, &json!({

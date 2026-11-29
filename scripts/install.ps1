@@ -3,10 +3,11 @@
 # 也支持 -Binary 指定本机已编译的 exe，跳过下载。
 #
 # 一行安装（下载脚本到内存执行，参数走环境变量，绕开 iex 无法传参 + 执行策略）：
-#   $env:SYNAPSE_ENDPOINT="https://synapse.wangda.today"; $env:SYNAPSE_PROJECT="yanshi"; $env:SYNAPSE_TOKEN="<TOKEN>"; `
-#     iwr "https://synapse.wangda.today/dl/install.ps1" | iex
+#   $env:SYNAPSE_ENDPOINT="https://synapse.wangda.today"; $env:SYNAPSE_PROJECT="yanshi"; `
+#     iwr "https://synapse.wangda.today/dl/install.ps1" | iex        # 不给 token 也能装：走自助注册
 #
 # 常规用法（存成文件）：
+#   .\install.ps1 -Endpoint https://synapse.wangda.today -Project yanshi                      # 零手工
 #   .\install.ps1 -Endpoint https://synapse.wangda.today -Project yanshi -Token <TOKEN>
 #   .\install.ps1 -Endpoint https://synapse.wangda.today -Project yanshi -Token <TOKEN> -WindowApp 豆包 -WindowConversation "◆dou-win-133"
 #   .\install.ps1 -Endpoint https://synapse.wangda.today -Project yanshi -Token <TOKEN> -Binary .\synapse-agent.exe
@@ -44,6 +45,12 @@ param(
   # 可选：跳过联网自检（离线安装时用）
   [switch]$SkipCheck,
 
+  # 可选：不注册开机自启（默认注册：登录即启动 + 崩溃 1 分钟后重启）
+  [switch]$NoAutostart,
+
+  # 自助注册等待批准的秒数（项目未开 auto_enroll 时生效）
+  [int]$Wait = 120,
+
   # 可选：注册每天定时给目标窗口发消息的任务（需配合 -TaskTime / -TaskText）
   [switch]$InstallTask,
   [string]$TaskTime = "09:00",
@@ -61,7 +68,7 @@ if (-not $Project)  { $Project  = $env:SYNAPSE_PROJECT }
 if (-not $Token)    { $Token    = $env:SYNAPSE_TOKEN }
 if (-not $Endpoint) { throw "缺少 -Endpoint（或环境变量 SYNAPSE_ENDPOINT）" }
 if (-not $Project)  { throw "缺少 -Project（或环境变量 SYNAPSE_PROJECT）" }
-if (-not $Token)    { throw "缺少 -Token（或环境变量 SYNAPSE_TOKEN）" }
+# -Token 可省略：省略时调 synapse-agent enroll 自助注册，项目 auto_enroll=1 则当场签发
 
 function Invoke-WebRequestSimple {
   param(
@@ -222,9 +229,21 @@ Write-Host "sha256=$actualHash" -ForegroundColor DarkGray
 Write-Host "source=$sourceLabel" -ForegroundColor DarkGray
 Write-Host "endpoint=$Endpoint project=$Project agent=$Agent" -ForegroundColor Cyan
 
-# 1) init：写 endpoint/project/token 等（会重写 config.json）
-& $Target init --endpoint $Endpoint --project $Project --token $Token --agent $Agent
-if ($LASTEXITCODE -ne 0) { throw "synapse-agent init 失败，exit=$LASTEXITCODE" }
+# 1) 接入：有 token 走 init；没有就走自助注册（enroll 本地生成 token、落 600 配置）
+if ($Token) {
+  & $Target init --endpoint $Endpoint --project $Project --token $Token --agent $Agent
+  if ($LASTEXITCODE -ne 0) { throw "synapse-agent init 失败，exit=$LASTEXITCODE" }
+} else {
+  Write-Host "未提供 token：走自助注册（auto_enroll=1 的项目会当场签发）" -ForegroundColor Cyan
+  & $Target enroll --endpoint $Endpoint --project $Project --agent $Agent --wait $Wait
+  if ($LASTEXITCODE -ne 0) {
+    throw "自助注册失败（exit=$LASTEXITCODE）。可改用 -Token <TOKEN> 重跑。"
+  }
+  if (-not (Test-Path -LiteralPath $configPath)) {
+    Write-Host "申请已提交，等管理员在 /admin 批准后重跑本脚本即可（不必再给 token）。" -ForegroundColor Yellow
+    return
+  }
+}
 
 # 2) win-config：在 init 之后设置默认目标窗口，避免被 init 冲掉。
 #    优先级：本次 -WindowApp > 安装前已有设置 > 默认"豆包"
@@ -270,7 +289,20 @@ if (-not $SkipCheck) {
   }
 }
 
-# 5) 可选：注册每天定时给目标窗口发消息的任务
+# 5) 开机自启：登录触发 + 崩溃 1 分钟后自动重启（计划任务 XML）
+#    先停掉可能在跑的手工进程，再由任务拉起，避免两个实例抢同一个 agent_id。
+if (-not $NoAutostart) {
+  Get-Process -Name "synapse-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  $asOut = & $Target autostart --action enable 2>&1 | Out-String
+  if ($asOut -match '"ok":\s*true') {
+    Write-Host "开机自启已注册（登录即启动，崩溃自动重启）" -ForegroundColor Green
+  } else {
+    Write-Warning "自启注册失败：$($asOut.Trim())"
+    Write-Host "可手动常驻：$Target run" -ForegroundColor Yellow
+  }
+}
+
+# 6) 可选：注册每天定时给目标窗口发消息的任务
 #    任务以"当前用户、仅登录时运行"注册（不加 /RU SYSTEM），否则跑在 Session 0 看不到桌面窗口。
 if ($InstallTask) {
   if (-not $TaskText) { throw "注册定时任务需要 -TaskText <要发送的文字>" }
@@ -288,4 +320,5 @@ if ($InstallTask) {
 }
 
 Write-Host "完成。配置在 $configPath" -ForegroundColor Green
-Write-Host ("常驻请自行注册计划任务或 Windows 服务：" + $Target + " run") -ForegroundColor Green
+Write-Host ("查看状态：{0} status   容量/清理：{0} disk --action status" -f $Target) -ForegroundColor Green
+if ($NoAutostart) { Write-Host ("未注册自启；常驻请自行运行：" + $Target + " run") -ForegroundColor Yellow }

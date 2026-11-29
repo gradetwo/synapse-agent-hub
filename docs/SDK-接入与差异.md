@@ -1,4 +1,4 @@
-# Synapse 三语言 SDK 接入与差异（0.5.15）
+# Synapse 三语言 SDK 接入与差异（0.6.0）
 
 三端协议一致：`init` 写 600 配置 → 心跳 → 游标 + epoch 拉取 → ack → 发布/上报 → WS 票据长连接 → 连不上回退轮询。
 差异只在交付形态和平台能力：Python/TS 是库 + CLI，Rust 是单二进制 agent 运行时。
@@ -8,7 +8,7 @@
 - Endpoint：`https://synapse.wangda.today`
 - 安装入口：`https://synapse.wangda.today/dl/install.sh`
 - 发布平台：Linux x86_64（musl 静态二进制）
-- SDK 版本：`0.5.15`
+- SDK 版本：`0.6.0`
 
 ## 1. 安装
 
@@ -206,3 +206,24 @@ synapse-agent task-fail --task T-1 --error "build failed" --next --report-text "
 `next_task=null` 时看 `next_error`（`no_task_available` / `agent_task_limit_exceeded` /
 `task_unbound` / `task_not_owned` / `task_blocked`）；只有 `no_task_available` 才继续
 `wait`/`claim-next`。重复提交同一个 `submission_id` 由服务端单飞去重，不会二次认领。
+
+## 9. 0.6.0：指令字段、零手工注册、自启与磁盘
+
+### 响应里的 `directive`
+
+三端 SDK 都原样透传服务端 JSON，因此在 `claim()`/`claim_next()`/`release()`/`deliver()` 的返回值里
+会看到 `directive` / `next_directive`。判定口径只有一条：`auto_execute == true` 且 `no_confirm == true`
+就按 `directive.instruction` 立即开工，不要再确认、不要重新 claim、不要回 IDLE；`next_error` 非空时
+读 `instruction` 尾部的解释表决定“等 / 扩配额 / 查绑定”。SDK 不做任何改写，保证了新旧服务端兼容。
+
+### Rust CLI 新增子命令
+
+```bash
+synapse-agent enroll   --endpoint <url> --project <p> [--agent <id>] [--wait 120] [--force 1]
+synapse-agent autostart --action enable|disable|status
+synapse-agent disk     --action status|clean [--mode clean|recycle|clean+recycle] [--min-free-gb N] [--dry-run 1]
+```
+
+`enroll` 本地生成 token 并只上报 sha256，成功即写 600 配置（已有不同 token 需 `--force 1`，会先备份）。
+`autostart` 是安装脚本唯一依赖的常驻入口（Windows 计划任务 / LaunchAgent / systemd --user）。
+`disk` 只动白名单目录与回收站，远程 `disk_clean` 指令走同一条实现。

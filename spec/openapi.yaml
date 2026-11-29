@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Synapse Agent Hub
-  version: 0.5.15
+  version: 0.6.0
   description: |
     多项目 agent 协作中枢。data plane 使用 agent token；control plane 使用 admin token
     或 Cloudflare Access 会话。`/admin/*` 的浏览器别名是 `/console/admin/*`，CLI 别名是
@@ -26,6 +26,42 @@ components:
       required: true
       schema: { type: string, pattern: '^[a-z0-9-]+$' }
   schemas:
+    Directive:
+      type: object
+      description: |
+        随响应下发的可执行指令（synapse.directive.v1）。客户端/模型看到 auto_execute=true 且 no_confirm=true
+        就立即开工：不要等人工确认、不要回 IDLE、不要重新 claim。instruction 是可直接喂给模型的自然语言指令；
+        steps 是结构化步骤；must 是硬约束；reply 给出交付/释放的确切调用形态。
+      properties:
+        schema: { type: string, const: synapse.directive.v1 }
+        auto_execute: { type: boolean, const: true }
+        no_confirm: { type: boolean, const: true }
+        source: { type: string, enum: [claim, claim-next, dispatch, submissions] }
+        project: { type: string }
+        task_id: { type: string }
+        title: { type: string }
+        priority: { type: integer }
+        labels:
+          type: array
+          items: { type: string }
+        base_sha: { type: string }
+        claim_id: { type: string }
+        lease_until: { type: integer }
+        deadline_at: { type: [integer, 'null'] }
+        body_excerpt: { type: string }
+        instruction: { type: string }
+        must:
+          type: array
+          items: { type: string }
+        steps:
+          type: array
+          items: { type: object }
+        reply:
+          type: object
+          properties:
+            deliver: { type: string }
+            release_done: { type: string }
+            release_blocked: { type: string }
     Envelope:
       type: object
       required: [seq, project, sender, topic, kind, ts]
@@ -480,7 +516,14 @@ paths:
               properties:
                 task_id: { type: string }
       responses:
-        '200': { description: '成功，返回 lease_until、claim_id、claimed_at、claim_expires_at；已在名下且租约有效时 already=true' }
+        '200':
+          description: '成功，返回 lease_until、claim_id、claimed_at、claim_expires_at、directive；已在名下且租约有效时 already=true'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  directive: { $ref: '#/components/schemas/Directive' }
         '409': { description: locked / already_done / blocked / released_pending_collection / agent_task_limit_exceeded（公共任务且名下 claimed≥5，带 active_tasks、limit、task_ids、message） }
   /p/{project}/tasks/claim-next:
     post:
@@ -501,7 +544,14 @@ paths:
                   items: { type: string }
                   description: 自动下一步时排除刚释放/刚失败的任务，避免原地重领
       responses:
-        '200': { description: '成功，返回 task_id、task、claim_id、claimed_at、claim_expires_at、lease_expires_at、next' }
+        '200':
+          description: '成功，返回 task_id、task、claim_id、claimed_at、claim_expires_at、lease_expires_at、next、next_directive'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  next_directive: { $ref: '#/components/schemas/Directive' }
         '404': { description: 'no_task_available（附 mine/public_pool/inbox 下一步）' }
   /p/{project}/tasks/release:
     post:
@@ -598,7 +648,17 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/Submission' }
       responses:
-        '200': { description: 已创建或幂等返回 }
+        '200':
+          description: '已创建或幂等返回；want_next=true 时带 next_task/claim_id/next_directive，next_error 非空表示没领到下一件'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  next_task: { type: object }
+                  claim_id: { type: string }
+                  next_error: { type: string }
+                  next_directive: { $ref: '#/components/schemas/Directive' }
         '422': { description: base_sha 缺失 / blob_missing / secret_detected }
   /p/{project}/submissions/{id}/bundle:
     get:
@@ -715,7 +775,7 @@ paths:
         '200': { description: '{ sockets: N }' }
   /p/enroll:
     post:
-      summary: 自助注册（创建 pending enrollment，等待管理员审批）
+      summary: 自助注册（项目 auto_enroll=1 时免审批当场签发）
       security: []
       requestBody:
         required: true
@@ -723,11 +783,11 @@ paths:
           application/json:
             schema:
               type: object
-              required: [project, agent_id, token, machine]
+              required: [project, agent_id, token_sha]
               properties:
                 project: { type: string }
                 agent_id: { type: string }
-                token: { type: string, description: 客户端生成，服务端存 SHA-256 }
+                token_sha: { type: string, pattern: '^[a-f0-9]{64}$', description: 客户端本地生成 token 后只上报 SHA-256；明文不出客户端、服务端不存储 }
                 scopes:
                   oneOf:
                     - type: string
@@ -735,8 +795,23 @@ paths:
                       items: { type: string }
                 machine: { type: string }
       responses:
-        '200': { description: 返回 enrollment id / code / poll_after_s }
-        '422': { description: bad_scope 等 }
+        '200':
+          description: '项目 auto_enroll=1 且配额允许时返回 status=approved、auto=true（当场可用，不必审批）；否则返回 status=pending、poll_after_s，配额外流时带 warning=agent_quota_exceeded:n/max'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  code: { type: string }
+                  status: { type: string, enum: [pending, approved, rejected, expired] }
+                  auto: { type: boolean }
+                  agent_id: { type: string }
+                  scopes: { type: string }
+                  warning: { type: [string, 'null'] }
+                  poll_after_s: { type: integer }
+        '422': { description: bad_name / bad_token_sha / bad_scope }
+        '429': { description: too_many_enrollments / queue_full }
   /admin/stats:
     get:
       summary: 总览统计
@@ -911,6 +986,23 @@ paths:
                 auto_forward: { type: string, enum: [inherit, on, off] }
                 debug: { type: boolean }
                 heartbeat_s: { type: [integer, 'null'], minimum: 0, maximum: 300, description: '15–300 为有效值；0/null 清除覆盖' }
+                disk_clean:
+                  type: object
+                  description: 一次性磁盘清理指令；客户端按 cmd_id 只执行一次，过期不执行
+                  properties:
+                    cmd_id: { type: string }
+                    mode: { type: string, enum: [clean, recycle, clean+recycle] }
+                    min_free_gb: { type: number, description: '>0 时只在剩余空间低于该值才真正清理' }
+                    dry_run: { type: boolean }
+                    expires_at: { type: integer, description: 毫秒时间戳 }
+                    issued_by: { type: string }
+                disk_policy:
+                  type: object
+                  description: 常驻策略；客户端每小时最多自动触发一次
+                  properties:
+                    enabled: { type: boolean }
+                    min_free_gb: { type: number }
+                    recycle: { type: boolean, description: 自动清理时是否一并清空回收站 }
       responses:
         '200':
           description: '{ ok, agent_id, remote_control }'
@@ -923,7 +1015,30 @@ paths:
                   agent_id: { type: string }
                   remote_control: { $ref: '#/components/schemas/RemoteControl' }
         '404': { description: agent_not_found }
-        '422': { description: control_field_required / bad_auto_forward / bad_debug / bad_heartbeat_s / delivery_target_missing }
+        '422': { description: control_field_required / bad_auto_forward / bad_debug / bad_heartbeat_s / delivery_target_missing / bad_disk_clean（只接受 mode 白名单，不允许指定任意路径或命令） }
+  /admin/p/{project}/enroll-policy:
+    get:
+      summary: 读取项目的免审批注册开关
+      parameters:
+        - $ref: '#/components/parameters/Project'
+      responses:
+        '200': { description: '{ project, auto_enroll }' }
+    post:
+      summary: 开关免审批注册（auto_enroll）
+      description: 开启后该项目的 /p/enroll 落库即签发 agent token，客户端 install/enroll 不需要人工发 token、不需要等批准。
+      parameters:
+        - $ref: '#/components/parameters/Project'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [auto_enroll]
+              properties:
+                auto_enroll: { type: boolean }
+      responses:
+        '200': { description: '{ ok, project, auto_enroll, hint }' }
   /admin/p/{project}/snapshot:
     get:
       summary: seq + agents + tasks

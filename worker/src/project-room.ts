@@ -1,5 +1,6 @@
 // ProjectRoom：每项目一个 Durable Object。
 // 单线程 ⇒ seq 单调递增、任务认领免锁 CAS、心跳覆盖写。
+import { taskDirective, continueDirective } from "./directive";
 import { Env, Msg, Task, ClientEvent, IDLE_AFTER_DEFAULT_S, IDLE_DEFAULT_MESSAGE, IDLE_FOLLOWUP_DEFAULT_S, IDLE_ONLINE_MS } from "./types";
 
 const LATEST_KEEP = 2000; // 热窗口：最近 2000 条；更早的查 D1（归档任务）
@@ -124,6 +125,37 @@ function normalizeControl(raw: any): any | null {
   };
 }
 
+/** 一次性磁盘清理指令：只允许 clean（清缓存/临时文件）与 recycle（清空回收站）两种模式。 */
+function normalizeDiskClean(raw: any): any | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const mode = String(raw.mode ?? "clean").trim();
+  if (!["clean", "recycle", "clean+recycle"].includes(mode)) return null;
+  const minFree = launchNumber(raw.min_free_gb);
+  const issued = launchNumber(raw.issued_at) ?? Date.now();
+  const ttl = Math.min(60 * 60_000, Math.max(60_000, launchNumber(raw.ttl_ms) ?? 10 * 60_000));
+  return {
+    cmd_id: String(raw.cmd_id ?? "").trim().slice(0, 80) || `disk-${issued.toString(36)}`,
+    mode,
+    min_free_gb: minFree == null ? 0 : Math.max(0, Math.min(1024, minFree)),
+    dry_run: raw.dry_run === true,
+    issued_at: issued,
+    expires_at: launchNumber(raw.expires_at) ?? issued + ttl,
+    issued_by: String(raw.issued_by ?? "admin").slice(0, 80),
+  };
+}
+
+/** 常驻策略：低于阈值自动清理（客户端本地执行，不另发指令）。 */
+function normalizeDiskPolicy(raw: any): any | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const minFree = launchNumber(raw.min_free_gb);
+  return {
+    enabled: raw.enabled === true,
+    min_free_gb: minFree == null ? 10 : Math.max(1, Math.min(1024, minFree)),
+    recycle: raw.recycle === true,
+    updated_at: launchNumber(raw.updated_at) ?? Date.now(),
+  };
+}
+
 /** 远程控制只允许安全、可回滚的参数；执行命令/代理/凭据永不下发。 */
 function normalizeRemoteControl(raw: any): any | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -132,6 +164,9 @@ function normalizeRemoteControl(raw: any): any | null {
     auto_forward: launchEnum(raw.auto_forward, ["inherit", "on", "off"]) ?? "inherit",
     debug: launchBool(raw.debug) === true,
     heartbeat_s: launchNumber(raw.heartbeat_s),
+    // 一次性磁盘清理指令 + 常驻清理策略；结构在这里收敛，客户端只做白名单动作。
+    disk_clean: normalizeDiskClean(raw.disk_clean),
+    disk_policy: normalizeDiskPolicy(raw.disk_policy),
     updated_at: launchNumber(raw.updated_at) ?? 0,
     updated_by: launchText(raw.updated_by, 80) ?? "admin",
   };
@@ -493,7 +528,10 @@ export class ProjectRoom implements DurableObject {
       payload: { task_id: taskId, title: t.title ?? "", body: t.body ?? "",
                  work_item: true, dispatch_count: count, priority: clampPriority(t.priority),
                  effective_priority: this.effectivePriority(t), deadline_at: t.deadline_at ?? null,
-                 attempts: Number(t.attempts ?? 0), retried, ...extra },
+                 attempts: Number(t.attempts ?? 0), retried,
+                 // 派单消息本身就带执行指令：wait/inbox 收到的第一条就能直接开工。
+                 directive: taskDirective(next, project, { source: "dispatch" }),
+                 ...extra },
       dedupe_key: `task-dispatch:${taskId}:${count}`,
     });
     return { notified: true, dispatch_state: "notified", seq, max_parallel: max };
@@ -1680,11 +1718,14 @@ export class ProjectRoom implements DurableObject {
                                    priority: clampPriority(t.priority),
                                    deadline_at: t.deadline_at ?? null },
                         dedupe_key: `claim:${b.task_id}:${b.agent_id}:${now}` });
+    const claimProject = String(b.project ?? t.project ?? this.projectName());
     return json({ ok: true, task_id: b.task_id, lease_until: lease,
                   claim_id: claimId, claimed_at: claimedAt, claim_expires_at: lease,
                   lease_expires_at: lease, task: claimedTask,
-                  next: this.taskNext(String(b.project ?? t.project ?? this.projectName()),
-                                       String(b.task_id)) });
+                  // 执行指令：让节点拿到任务就开工，不必再问一句“要不要现在做”。
+                  directive: taskDirective(claimedTask, claimProject,
+                                           { source: "claim", claimId, leaseUntil: lease }),
+                  next: this.taskNext(claimProject, String(b.task_id)) });
   }
 
   /** claim/claim-next 的响应自带下一步，agent 不需要再背 endpoint。 */
@@ -1888,13 +1929,19 @@ export class ProjectRoom implements DurableObject {
                                      exclude_task_ids: excluded, single_flight: singleFlight });
     const d: any = await r.json().catch(() => ({ error: "claim_bad_payload" }));
     if (r.ok && d?.task) {
+      const source = d.next_source ?? (d.already ? "already_active" : "claimed");
       return { next_task: d.task, claim_id: d.claim_id ?? null,
                claim_expires_at: d.claim_expires_at ?? d.lease_until ?? null,
-               next_source: d.next_source ?? (d.already ? "already_active" : "claimed"),
-               next_status: r.status };
+               next_source: source, next_status: r.status,
+               next_directive: d.directive ?? taskDirective(d.task, project,
+                 { source: "claim-next", claimId: d.claim_id ?? null,
+                   leaseUntil: d.claim_expires_at ?? d.lease_until ?? null }) };
     }
-    return { next_task: null, next_error: String(d?.error ?? "no_task_available"),
+    const nextError = String(d?.error ?? "no_task_available");
+    return { next_task: null, next_error: nextError,
              next_hint: d?.hint ?? null, next_status: r.status,
+             // 没领到也要给指令：告诉节点该等、该扩配额，还是该检查绑定，避免它自己猜。
+             next_directive: continueDirective(null, project, nextError),
              ...(d?.active_tasks != null ? { active_tasks: d.active_tasks } : {}) };
   }
 
@@ -2674,7 +2721,9 @@ export class ProjectRoom implements DurableObject {
     const hasAuto = "auto_forward" in raw;
     const hasDebug = "debug" in raw;
     const hasHeartbeat = "heartbeat_s" in raw;
-    if (!hasAuto && !hasDebug && !hasHeartbeat)
+    const hasDiskClean = "disk_clean" in raw;
+    const hasDiskPolicy = "disk_policy" in raw;
+    if (!hasAuto && !hasDebug && !hasHeartbeat && !hasDiskClean && !hasDiskPolicy)
       return json({ error: "control_field_required" }, 422);
     const prev = normalizeRemoteControl(rec.remote_control) ?? {
       rev: 0, auto_forward: "inherit", debug: false, heartbeat_s: null,
@@ -2705,12 +2754,29 @@ export class ProjectRoom implements DurableObject {
         heartbeat = n;
       }
     }
+    let diskClean = prev.disk_clean ?? null;
+    if (hasDiskClean) {
+      if (raw.disk_clean === null) diskClean = null;      // null = 撤销尚未执行的指令
+      else {
+        diskClean = normalizeDiskClean({ ...raw.disk_clean, issued_by: String(b?.sender ?? "admin") });
+        if (!diskClean) return json({ error: "bad_disk_clean",
+          allowed_modes: ["clean", "recycle", "clean+recycle"],
+          hint: "disk_clean 只接受白名单动作；不接受任意路径/任意命令。" }, 422);
+      }
+    }
+    let diskPolicy = prev.disk_policy ?? null;
+    if (hasDiskPolicy) {
+      diskPolicy = raw.disk_policy === null ? null : normalizeDiskPolicy(raw.disk_policy);
+      if (raw.disk_policy !== null && !diskPolicy) return json({ error: "bad_disk_policy" }, 422);
+    }
     const next = {
       ...prev,
       rev: Number(prev.rev ?? 0) + 1,
       auto_forward: auto ?? "inherit",
       debug,
       heartbeat_s: heartbeat,
+      disk_clean: diskClean,
+      disk_policy: diskPolicy,
       updated_at: Date.now(),
       updated_by: String(b?.sender ?? "admin").slice(0, 80),
     };

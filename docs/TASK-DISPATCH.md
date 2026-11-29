@@ -238,3 +238,9 @@ Rust 可用 `--next 0` 关闭。完整响应字段、错误码与三端 SDK 用�
 `report`（`text`/`summary`/`resources`/`env`），服务端在主管道成功后写一条内部 report 事件，
 响应返回 `report`/`report_error`。带产物任务一次 `deliver --report-text` 就完成“交付 + 上报 +
 release + claim-next”；无产物任务用 `task-release --next --report-text`。
+
+0.6.0 起，派单消息（`kind=task`）的 `payload` 直接带 `directive`（`synapse.directive.v1`）：
+`auto_execute=true`、`no_confirm=true`，附 `instruction`（一段可直接喂给模型的“现在就做”指令）、
+`steps`、`must` 与 `reply.deliver`/`release_done`/`release_blocked` 调用样例。节点收到 `wait`/inbox
+的第一条任务消息即可开工，不必先拉详情、也不必再问“要不要现在做”。`claim` 响应的 `directive`、
+`claim-next`/`release`/`fail`/`submissions` 响应的 `next_directive` 是同一结构，只是 `source` 不同。

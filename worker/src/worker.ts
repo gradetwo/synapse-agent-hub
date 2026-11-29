@@ -1,5 +1,6 @@
 // Worker：唯一入口。data plane = /p/{project}/…（agent token）
 //                      control plane = /admin/…（admin token 或 Access 已通过）
+import { continueDirective } from "./directive";
 import { Env, IDLE_AFTER_DEFAULT_S, IDLE_DEFAULT_MESSAGE, IDLE_FOLLOWUP_DEFAULT_S } from "./types";
 import CONSOLE_HTML from "../../admin/index.html";
 import { ACTIVE_TASK_LIMIT } from "./project-room";
@@ -16,9 +17,9 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "delivery-report-20261129";
+const BUILD_TAG = "directive-autostart-20261129";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
-const SDK_VERSION = "0.5.15";
+const SDK_VERSION = "0.6.0";
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -586,7 +587,16 @@ async function enroll(req: Request, env: Env, url: URL, path: string) {
   if (!/^[a-z0-9._-]{2,40}$/.test(project) || !/^[a-z0-9._-]{2,40}$/.test(agentId))
     return err(422, "bad_name");
   if (!/^[a-f0-9]{64}$/.test(tokenSha)) return err(422, "bad_token_sha");
-  const p = await env.DB.prepare("SELECT status FROM projects WHERE project = ?").bind(project).first<any>();
+  // auto_enroll 是 0.6.0 新增列：老库没跑迁移时 SELECT 会整条失败，
+  // 兜底成不读该列（等价于人工审批），别让 /p/enroll 直接 500。
+  let p: any = null;
+  try {
+    p = await env.DB.prepare("SELECT status, auto_enroll FROM projects WHERE project = ?")
+      .bind(project).first<any>();
+  } catch {
+    p = await env.DB.prepare("SELECT status FROM projects WHERE project = ?")
+      .bind(project).first<any>();
+  }
   if (!p) return err(404, "unknown_project");
   if (String(p.status ?? "active") !== "active")
     return err(423, String(p.status) === "archived" ? "project_archived" : "project_paused");
@@ -627,12 +637,40 @@ async function enroll(req: Request, env: Env, url: URL, path: string) {
   const scopes = listScopes.filter(Boolean).length
     ? [...new Set(listScopes.filter(Boolean))].join(",")
     : allowed.join(",");
+  const now = Date.now();
   await env.DB.prepare(
     `INSERT INTO enrollments (id, project, agent_id, token_sha, code, scopes, machine, ip,
                               created_at, expires_at, status)
      VALUES (?,?,?,?,?,?,?,?,?,?, 'pending')`
   ).bind(id, project, agentId, tokenSha, code, scopes,
-         String(b.machine ?? "").slice(0, 80), ip, Date.now(), Date.now() + 86400000).run();
+         String(b.machine ?? "").slice(0, 80), ip, now, now + 86400000).run();
+  // 免审批项目：落库即签发，客户端一次 enroll 就拿到可用 token，不需要人工点批准。
+  // token 本身由客户端本地生成（服务端只见 sha256），所以这里不需要回传明文。
+  if (Number(p?.auto_enroll ?? 0) === 1) {
+    const q = await projectQuota(env, project);
+    const n = await activeAgentCountExcluding(env, project, agentId);
+    if (n < q.maxAgents) {
+      await env.DB.prepare(
+        `INSERT INTO agents (project, agent_id, role, scopes, token_sha, created_at, expires_at)
+         VALUES (?,?,?,?,?,?,NULL)
+         ON CONFLICT(project, agent_id, token_sha) DO UPDATE SET
+           role = excluded.role, scopes = excluded.scopes,
+           revoked_at = NULL, expires_at = NULL, created_at = excluded.created_at`
+      ).bind(project, agentId, "agent", scopes, tokenSha, now).run();
+      await env.DB.prepare(
+        `UPDATE agents SET revoked_at = ?
+          WHERE project = ? AND agent_id = ? AND revoked_at IS NULL AND token_sha <> ?`
+      ).bind(now, project, agentId, tokenSha).run();
+      await env.DB.prepare(
+        "UPDATE enrollments SET status='approved', decided_at=?, decided_by='auto_enroll' WHERE id=?"
+      ).bind(now, id).run();
+      return json({ id, code, status: "approved", auto: true, agent_id: agentId,
+                    project, scopes, poll_after_s: 0 });
+    }
+    // 配额满不静默降级成 pending：明确告诉客户端要管理员扩容。
+    return json({ id, code, status: "pending", auto: false,
+                  warning: `agent_quota_exceeded:${n}/${q.maxAgents}`, poll_after_s: 10 });
+  }
   return json({ id, code, status: "pending", poll_after_s: 5 });
 }
 
@@ -1708,6 +1746,26 @@ async function admin(req: Request, env: Env, url: URL) {
       return err(403, "project_not_visible");
     const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
 
+    // 自助注册免审批开关：一次调用切换，客户端 enroll 即可拿到 token。
+    if (action === "enroll-policy" && (req.method === "GET" || req.method === "POST")) {
+      if (req.method === "GET") {
+        const row = await env.DB.prepare("SELECT auto_enroll FROM projects WHERE project = ?")
+          .bind(project).first<any>().catch(() => null);
+        return json({ project, auto_enroll: Number(row?.auto_enroll ?? 0) === 1 });
+      }
+      const b: any = await req.json().catch(() => ({}));
+      const on = b.auto_enroll === true || b.auto_enroll === 1 || b.auto_enroll === "1" ? 1 : 0;
+      try {
+        await env.DB.prepare("UPDATE projects SET auto_enroll = ?, updated_at = ? WHERE project = ?")
+          .bind(on, Date.now(), project).run();
+      } catch {
+        return err(409, "migration_required: worker/migrations/20261129-auto-enroll.sql");
+      }
+      return json({ ok: true, project, auto_enroll: on === 1,
+                    hint: on === 1
+                      ? "该项目的 /p/enroll 现在免审批：客户端 enroll 落库即签发 token"
+                      : "已恢复人工审批；新 enroll 申请会停在 pending" });
+    }
     if (action === "repo/status" && req.method === "GET") {
       const cfg = await githubConfig(env, project);
       const main = await repoMainSha(env, project);
@@ -2398,7 +2456,9 @@ async function admin(req: Request, env: Env, url: URL) {
                       report: report?.report_id ? { report_id: report.report_id, seq: report.seq ?? null } : null,
                       report_error: report?.error ?? null,
                       want_next: b.want_next === true, auto_release: auto.auto_release ?? null,
-                      next_task: auto.next_task ?? null, claim_id: auto.claim_id ?? null,
+                      next_task: auto.next_task ?? null,
+                      next_directive: auto.next_directive ?? continueDirective(auto.next_task ?? null, project, auto.next_error ?? null),
+                      claim_id: auto.claim_id ?? null,
                       claim_expires_at: auto.claim_expires_at ?? null,
                       next_error: auto.next_error ?? null, next_source: auto.next_source ?? null,
                       next: submissionNext(project, sid, old?.task_id ?? taskId, old?.state ?? "delivered") });
@@ -2436,7 +2496,9 @@ async function admin(req: Request, env: Env, url: URL) {
                              report: report?.report_id ? { report_id: report.report_id, seq: report.seq ?? null } : null,
                              report_error: report?.error ?? null,
                              want_next: b.want_next === true, auto_release: auto.auto_release ?? null,
-                             next_task: auto.next_task ?? null, claim_id: auto.claim_id ?? null,
+                             next_task: auto.next_task ?? null,
+                             next_directive: auto.next_directive ?? continueDirective(auto.next_task ?? null, project, auto.next_error ?? null),
+                             claim_id: auto.claim_id ?? null,
                              claim_expires_at: auto.claim_expires_at ?? null,
                              next_error: auto.next_error ?? null, next_source: auto.next_source ?? null,
                              next: submissionNext(project, sid, taskId, "delivered") });

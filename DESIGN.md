@@ -1,7 +1,7 @@
 # Agent Hub 设计文档
 
 > 多 agent 协作中枢（Cloudflare Workers）。本文件是唯一设计单源；代码按此实现。
-> 版本 v0.5.15 · 2026-11-29
+> 版本 v0.6.0 · 2026-11-29
 
 ---
 
@@ -306,6 +306,46 @@ delivered ──▶ collected ──▶ archived
 - `tasks/claim-next` 默认单飞：已有有效 `claimed` 任务时返回该任务（`already=true`），防止重复提交/重试领第二件。
 - `tasks/release` 与 `tasks/fail` 的 `want_next` 走同一 `autoNext` 逻辑；`blocked` 不自动领下一件，返回 `next_error="task_blocked"`。
 - 服务端默认 `want_next=false`，旧客户端不传时保持原两步流程；`docs/AUTO-CLAIM.md` 是完整契约。
+
+### 接口即指令 / 零手工接入 / 自启与磁盘（0.6.0）
+
+前三个版本解决的是“少发几次请求”，0.6.0 解决的是“少做几次判断、少做几次人工操作”。
+数据仍然走同一批接口，新增的只是**随响应下发的执行指令**和**客户端本地能自洽的动作**。
+
+#### directive：响应里带“现在就做”
+
+- `worker/src/directive.ts` 是唯一生成点，产出 `synapse.directive.v1`。字段分三层：
+  身份（`task_id`/`title`/`labels`/`base_sha`/`claim_id`/`lease_until`/`deadline_at`/`body_excerpt`）、
+  开关（`auto_execute=true`/`no_confirm=true`）、可执行载荷（`instruction` 自然语言 + `steps` 结构化 + `must` 硬约束 + `reply` 调用样例）。
+- 覆盖：`tasks/claim` → `directive`；`tasks/claim-next`、`tasks/release`、`tasks/fail`、`submissions(want_next)` → `next_directive`；
+  派单事件（`dispatchTaskOrQueueUnlocked` 的 `task` payload）→ `directive`。后者的价值最大：`wait`/inbox 拿到的第一条消息就能开工，
+  不需要“先收通知、再拉详情、再问要不要做”。
+- 没领到任务时也给 `next_directive`（`continueDirective`），把 `no_task_available` / `agent_task_limit_exceeded` /
+  `task_unbound` / `task_not_owned` / `already_settled` / `not_requested` 翻译成“该等 / 该扩配额 / 该查绑定”，
+  避免模型把 409 当成未知错误反复重试。
+- 兼容性：字段只增不改，旧客户端忽略即回到 0.5.x 行为；`auto_execute` 是提示而非授权，没有 `tasks.claim` 的 token 照样 claim 不了。
+
+#### auto_enroll：把“发 token”变成一次 HTTP
+
+- 客户端 `synapse-agent enroll` 本地生成 32 字节 token（`/dev/urandom`，无 rand 依赖时用 `RandomState`），
+  只上报 `token_sha`；服务端 `agents` 表存的也一直是 sha256，明文从不离开客户端。
+- 项目 `auto_enroll=1` 时，`/p/enroll` 落库后直接 upsert `agents` 并把 enrollment 置 `approved`，响应 `status=approved, auto=true`；
+  同一 agent 换 token 时把旧 token 行置 `revoked_at`，避免悄悄留下可用的旧凭据。
+- 配额（`projectQuota.maxAgents`）满不静默降级：回落 `pending` 并给 `warning=agent_quota_exceeded:n/max`。
+- 开关 `GET|POST /admin/p/{project}/enroll-policy`；默认 0（人工审批），迁移 `worker/migrations/20261129-auto-enroll.sql`。
+  老库未迁移时 `SELECT auto_enroll` 会失败，`enroll()` 兜底成不读该列；POST 开关返回 409 `migration_required`。
+
+#### autostart / disk：客户端把常驻和清理做完
+
+- `autostart`：Windows 用 schtasks XML（`LogonTrigger` + `RestartOnFailure PT1M×999` + `IgnoreNew`），失败退回 `/TR` 简写；
+  macOS 写 `~/Library/LaunchAgents/com.synapse.<unit>.plist`（`KeepAlive`）；Linux 写 systemd user unit（`Restart=always`）。
+  安装脚本只调这一个命令，三平台不再各写一套服务注册。
+- `disk`：白名单目录（临时目录 / 用户缓存 / 回收站）+ `statvfs`（Windows 走 `Get-PSDrive`）算容量；
+  `--min-free-gb` 给阈值，`--dry-run` 只统计不删。
+- 远程 `disk_clean` / `disk_policy` 经 `/control` 下发，`normalizeDiskClean` 只放行 `clean|recycle|clean+recycle`，
+  其它 mode 直接 422 `bad_disk_clean`——**管理端不因为“清理”就获得任意路径删除能力**。
+  客户端按 `cmd_id` 去重（`disk-clean-state.json`），过期不执行，结果以 report 回传。
+- 心跳钩子 `handle_heartbeat_result` 拿到 `control` 后先跑一次 `remote_disk_hook`，再跑 `disk_policy_tick`（1 小时限流）。
 
 ### 提交清单
 

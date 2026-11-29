@@ -8,7 +8,7 @@
 | 项 | 值 |
 |---|---|
 | Worker build | `delivery-report-20261129` |
-| SDK version | `0.5.15` |
+| SDK version | `0.6.0` |
 | 安装入口 | `https://synapse.wangda.today/dl/install.sh` |
 | Linux x64 二进制 | `/dl/synapse-agent-x86_64-linux-musl` |
 | Linux x64 glibc 二进制 | `/dl/synapse-agent-x86_64-linux-gnu` |
@@ -64,7 +64,7 @@ sdk/rust/BINARIES.md      多平台编译与 R2 发布说明
 docs/WINDOW-BRIDGE.md     Windows 窗口桥 + 本机消息总线接入文档
 docs/TMUX-BRIDGE.md       Linux/macOS tmux/TUI 投递文档
 dist/                     当前 Linux x64/ARM64、Windows x64 二进制 + SHA256SUMS
-spec/openapi.yaml         协议定义（0.5.15）
+spec/openapi.yaml         协议定义（0.6.0）
 spec/conformance/         语言无关一致性用例
 prompts/                  客户端/管理节点提示词模板
 docs/                     当前接入、异步循环、唤醒说明
@@ -150,33 +150,58 @@ printf 'admin token: %s\n' "$TOKEN"
 
 ## 客户端安装（唯一入口）
 
-Linux x86_64 / ARM64（静态 musl，免 Python / 免编译；受限 DNS 环境可加 `--libc gnu` 走动态 glibc）：
+Linux x86_64 / ARM64（静态 musl，免 Python / 免编译；受限 DNS 环境可加 `--libc gnu`）、macOS Intel / Apple Silicon：
 
 ```bash
+# 零手工：不给 token。本地生成 token → /p/enroll → 项目开了 auto_enroll 就当场签发 → 直接常驻
 curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
   --endpoint https://synapse.wangda.today \
-  --project yanshi \
-  --token '<AGENT_TOKEN>' \
-  --agent 'doubao-client'
+  --project yanshi
+
+# 管理员已发 token 时（老路子，一条命令）
+curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
+  --endpoint https://synapse.wangda.today --project yanshi \
+  --token '<AGENT_TOKEN>' --agent 'doubao-client'
 ```
 
 脚本行为：
 
-1. 识别 `uname -s` / `uname -m`，支持 `linux-x64` 和 `linux-arm64`。
+1. 识别 `uname -s` / `uname -m`，支持 `linux-x64`、`linux-arm64`、`darwin-x64`、`darwin-arm64`。
 2. 其它平台直接报错退出，不会 pip / cargo / 本机编译。
-3. 按架构从 `/dl/synapse-agent-x86_64-linux-musl` 或 `/dl/synapse-agent-aarch64-linux-musl` 下载，动态取 `.sha256` 边车或 `x-sha256` 响应头校验。
-4. 安装到 `~/.local/bin/synapse-agent`，执行 `init` 写 `~/.synapse-agent/config.json`（600）。
-5. 探测 systemd 用户会话：有则注册 `synapse-agent.service`；没有则自动用 `nohup` 后台启动，PID 写到 `~/.synapse-agent/agent.pid`，日志写到 `~/.synapse-agent/agent.log`。
+3. 按平台从 `/dl/synapse-agent-*` 下载，动态取 `.sha256` 边车或 `x-sha256` 响应头校验；macOS 额外去掉 `com.apple.quarantine`。
+4. 有 `--token` 走 `init`；没有则执行 `synapse-agent enroll`：本地生成 32 字节 token，只把 sha256 发给服务端，批准后直接把 600 配置写好。项目未开 auto_enroll 时会等到 `--wait`（默认 120 秒）再提示“等管理员批准后重跑”，不必再给 token。
+5. 调用 `synapse-agent autostart --action enable` 常驻：macOS 写 `~/Library/LaunchAgents`（KeepAlive）、Linux 注册 `systemd --user`（Restart=always）；都失败才回退 `nohup`（PID/日志在 `~/.synapse-agent/`）。`--no-autostart` 可跳过。
 
-macOS 由维护者按 [`BUILD.md`](./BUILD.md) 编译后，手动执行：
+Windows 用 `scripts/install.ps1` 从 `/dl` 下载预编译 exe，校验 SHA-256 后接入并注册自启：
 
-```bash
-synapse-agent init --endpoint https://synapse.wangda.today \
-  --project yanshi --token '<TOKEN>' --agent 'doubao-client'
-synapse-agent run
+```powershell
+# 零手工：不给 -Token 就走 enroll
+$env:SYNAPSE_ENDPOINT="https://synapse.wangda.today"; $env:SYNAPSE_PROJECT="yanshi"
+iwr "https://synapse.wangda.today/dl/install.ps1" | iex
 ```
 
-Windows 默认用 `scripts/install.ps1` 从 `/dl` 下载预编译 exe，校验 SHA-256 后执行 `init`；也可用 `-Binary` 指定本机编译的 exe。安装脚本会保留并恢复已有的 `window_conversation`，也可用 `-WindowConversation "◆dou-win-133"` 显式指定；发布时需同时上传 `synapse-agent-x86_64-windows-msvc.exe` 和对应 `.sha256`，否则脚本会明确报下载失败。
+自启是一个计划任务（XML 注册）：登录触发 + `RestartOnFailure` 1 分钟最多重启 999 次 + `MultipleInstancesPolicy=IgnoreNew`，等价于“开机自启 + 进程守护”。老脚本里的 `-InstallTask` 只是“每天定点给窗口发消息”，与自启无关。`-NoAutostart` 可跳过注册。
+
+### 客户端运维命令
+
+```bash
+synapse-agent enroll --endpoint <url> --project <p> [--agent <id>] [--wait 120] [--force 1]
+synapse-agent autostart --action enable|disable|status
+synapse-agent disk --action status                       # 容量、可清理目录
+synapse-agent disk --action clean [--recycle 1] [--min-free-gb 10] [--dry-run 1]
+```
+
+`disk` 只动白名单目录（Windows：`%TEMP%`、`%LOCALAPPDATA%\Temp`、`C:\Windows\Temp`、INetCache；macOS：`~/Library/Caches`、`~/Library/Logs`；Linux：`~/.cache`）和回收站，不接受任意路径。管理侧可用 `POST /x/admin/p/{project}/agent/{agent_id}/control` 下发 `disk_clean`（一次性，带 cmd_id 与过期时间，同 id 只执行一次）或 `disk_policy`（常驻阈值，低于阈值每小时最多清一次）；执行结果自动以 report 回传。
+
+### 免审批注册开关
+
+```bash
+curl -fsS -X POST "$HUB/x/admin/p/yanshi/enroll-policy" \
+  -H "Authorization: Bearer $HUB_ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"auto_enroll":true}'
+```
+
+开启后该项目的 `/p/enroll` 落库即签发 agent token（配额满则回落 pending 并提示 `agent_quota_exceeded`）。默认关闭，保持人工审批。
 
 ---
 
@@ -489,7 +514,7 @@ python3 spec/conformance/run.py --endpoint http://127.0.0.1:18099 --project yans
 - 心跳不进消息流（防刷屏）。
 - agent 只读 git：没有写冲突，只有 `base_sha` 提示。
 - 单进程原生多项目尚未实现；当前用多实例隔离配置。
-- Linux x64 / ARM64 走 `/dl/install.sh` 预编译通道；Windows 走 `scripts/install.ps1`；macOS 由维护者编译，不自动安装。
+- Linux x64/ARM64、macOS x64/ARM64 走 `/dl/install.sh` 预编译通道；Windows 走 `scripts/install.ps1`；四端都能一条命令接入并注册自启。
 - `/ver`、`/skill`、`/capabilities` 与 `/dl` 是刻意公开的版本/能力说明/分发信息。
 
 ---

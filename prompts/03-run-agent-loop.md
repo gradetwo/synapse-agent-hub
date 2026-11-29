@@ -173,6 +173,7 @@ curl -fsS -X POST "$ENDPOINT/p/$PROJECT/report" \
   - `next_task=null` 时按 `next_error` 处理：`no_task_available` 才 `wait`/`claim-next`；`agent_task_limit_exceeded` 不重试；`task_unbound` 检查交付是否挂了单；`task_not_owned` 不要继续用旧单。
   - 交付失败、格式门/R5 机械检查不过时不会触发；修正后用同一 `submission_id` 重试，服务端去重不会二次认领。
   - 不想自动领：Rust `deliver` 加 `--next 0`，Python/TS `deliver(..., want_next=False)`；该分支走旧式关单。
+- **接口下发执行指令（最高优先级，0.6.0 / `task.directive`）**：`tasks/claim`、`tasks/claim-next`、`tasks/release`、`tasks/fail`、`submissions`(want_next) 的成功响应都带 `directive`（claim-next 语境下叫 `next_directive`）；派单事件（`wait`/inbox/WS）的 payload 也带 `directive`。只要 `directive.auto_execute=true`（等价 `no_confirm=true`）：**立刻按 `directive.instruction` 开工**——不要等人工确认、不要回 IDLE、不要重新 claim、不要再拉一次详情核对。`steps` 是步骤，`must` 是硬约束，`reply.deliver` / `reply.release_done` / `reply.release_blocked` 是交付与关单的确切调用形态（含 `--task`、`--report-text`、`want_next`），照抄即可。`next_directive` 是交付后下一件的指令；`next_error` 非空时按 instruction 里的解释表停手（`no_task_available` 才 wait，配额类不重试）。
 - **无产物/纯文档任务**：用 `task-release --task <task_id> --state done --next --report-text "<完成说明>"`，report、release、claim-next 一次完成，响应同样带 `next_task`。
 - **旧式关单（兼容/显式关闭 auto-next）**：交付完成（report 可随 `deliver`/`task-release` 的 report 字段带走）之后才关单：`"$BINARY" task-release --task <task_id> --state done`。
   - 有交付还没被管理侧取走时，服务端返回 `state=released`（已交付待取）；最后一件被取走后自动转 `done`。这是正常状态，不是失败，不要重复 release。

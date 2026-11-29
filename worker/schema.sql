@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS projects (
   max_storage_mb  INTEGER NOT NULL DEFAULT 2048,
   max_msgs_per_min INTEGER NOT NULL DEFAULT 60,
   retention_days  INTEGER NOT NULL DEFAULT 30,
+  -- 1 = 自助注册免审批（enroll 直接签发 token），0 = 仍需管理台批准
+  auto_enroll     INTEGER NOT NULL DEFAULT 0,
   -- 项目级基线仓库；NULL/空表示继承 Worker 环境变量
   github_repo     TEXT,
   github_branch   TEXT,
