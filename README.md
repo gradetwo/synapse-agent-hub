@@ -7,8 +7,9 @@
 
 | 项 | 值 |
 |---|---|
-| Worker build | `delivery-report-20261129` |
+| Worker build | `directive-autostart-20261129` |
 | SDK version | `0.6.0` |
+| License | [MIT](./LICENSE) |
 | 安装入口 | `https://synapse.wangda.today/dl/install.sh` |
 | Linux x64 二进制 | `/dl/synapse-agent-x86_64-linux-musl` |
 | Linux x64 glibc 二进制 | `/dl/synapse-agent-x86_64-linux-gnu` |
@@ -35,6 +36,28 @@
      │                                        │
      └─poll/heartbeat/report─▶ 中枢(DO+D1) ◀─broadcast──┘
 ```
+
+---
+
+## 控制台
+
+单文件控制台（`admin/index.html`，线上 `/console`）跑在同一个 Worker 里，桌面与手机同一套代码。
+
+**总览**：在线/注册 agent、24h 心跳、任务 / 交付 / Issue 状态分布、节点健康与近 7 天趋势。
+
+![控制台总览](docs/screenshots/console-overview.png)
+
+**名册**：每台机器的 CPU / 内存 / 磁盘、基线版本、心跳与异常徽标（投送关、旧版 SDK、异常上报）。
+
+![名册](docs/screenshots/console-fleet.png)
+
+**任务**：队列深度、最老等待、周期 P95、吞吐与失败率，死信可一键回收；节点队列按 agent 展开。
+
+![任务与效率观测](docs/screenshots/console-tasks.png)
+
+**手机**：同一入口，值班时在手机上收交付、看异常。
+
+<img src="docs/screenshots/console-mobile.png" width="360" alt="手机控制台">
 
 ---
 
@@ -534,3 +557,12 @@ python3 spec/conformance/run.py --endpoint http://127.0.0.1:18099 --project yans
 | [`prompts/06-bootstrap-client.md`](./prompts/06-bootstrap-client.md) | 自助注册 + 安装 + 收件/回复（单文件直接发客户端） |
 
 历史审计与整改记录在 [`docs/archive/`](./docs/archive/README.md)，仅用于追溯，不代表当前行为。
+
+---
+
+## License
+
+[MIT](./LICENSE) © 2026 gradetwo
+
+允许商用、修改、分发、再许可，只需保留版权声明与许可声明；软件按“现状”提供，不含任何担保。
+`worker/`、`admin/`、`sdk/`（Python / TypeScript / Rust）、`prompts/`、`spec/` 与脚本一视同仁。

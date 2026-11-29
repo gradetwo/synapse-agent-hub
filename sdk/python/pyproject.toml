@@ -8,6 +8,7 @@ version = "0.6.0"
 description = "Agent Hub SDK：心跳托管 / 游标续传 / 离线队列 / 交付上传"
 requires-python = ">=3.9"
 dependencies = ["requests>=2.28"]
+license = { text = "MIT" }
 
 [project.scripts]
 synapse = "synapse.__main__:main"
