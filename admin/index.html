@@ -1449,9 +1449,9 @@ if (location.search.includes("reset=1")) {
     </details>
     <div class="cap" style="margin-top:12px">资源趋势 <span class="scopeHint">最近 120 个采样</span></div>
     <div class="charts">
-      <div><div class="cap">CPU %</div><canvas id="cCpu"></canvas></div>
-      <div><div class="cap">内存 MB</div><canvas id="cMem"></canvas></div>
-      <div><div class="cap">磁盘占用 %</div><canvas id="cDisk"></canvas></div>
+      <div><div class="cap">CPU %（有效核数口径）</div><canvas id="cCpu"></canvas></div>
+      <div><div class="cap">内存 MB（cgroup 有效限额内）</div><canvas id="cMem"></canvas></div>
+      <div><div class="cap">主分区占用 %（挂载点见名册）</div><canvas id="cDisk"></canvas></div>
     </div>
     <div class="permBar" style="margin-top:8px">
       <label class="permTtl">定向并发上限
@@ -2430,8 +2430,29 @@ function offlineChip() {
   return span;
 }
 
+function primaryDisk(load) {
+  const disks = Array.isArray(load && load.disk) ? load.disk : [];
+  return disks.find((d) => d && d.primary)
+    || disks.find((d) => d && d.mount === "/")
+    || disks[0] || {};
+}
+
+function fmtMb(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "—";
+  if (n < 1024) return `${Math.round(n)}M`;
+  return `${Math.round(n / 1024 * 10) / 10}G`;
+}
+
+function fmtGb(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "—";
+  return `${Math.round(n * 10) / 10}G`;
+}
+
 function agentRow(a) {
-  const w = a.work || {}, l = a.load || {}, dk = (l.disk || [{}])[0];
+  const w = a.work || {}, l = a.load || {}, dk = primaryDisk(l);
+  const disks = Array.isArray(l.disk) ? l.disk : [];
   const errCount = Number(a.error_count ?? 0);
   const errTotal = Number(a.error_count_total ?? errCount);
   const errWindowMin = Math.max(1, Math.round(Number(a.error_window_ms ?? 30 * 60_000) / 60_000));
@@ -2514,16 +2535,45 @@ function agentRow(a) {
     ? decEsc(w.phase === "idle" || !w.phase ? (state === "idle" ? "空闲" : (state || "—")) : w.phase)
     : "—";
   setPctCell(cells[4], l.cpu_pct, 85);
-  cells[5].textContent = l.mem_used_mb != null && l.mem_total_mb != null
-    ? `${l.mem_used_mb}/${l.mem_total_mb}` : "—";
+  if (l.cores != null && Number.isFinite(Number(l.cores))) {
+    const core = document.createElement("span");
+    core.className = "muted";
+    core.textContent = ` · ${Math.round(Number(l.cores) * 10) / 10}c`;
+    cells[4].append(core);
+  }
+  cells[4].title = [
+    l.cpu_pct != null ? `CPU ${l.cpu_pct}%` : "CPU 使用率未上报",
+    l.cores != null ? `有效 ${Math.round(Number(l.cores) * 10) / 10} 核` : "",
+    l.cpu_host_cores != null ? `宿主 ${l.cpu_host_cores} 核` : "",
+    l.cpu_scope ? `口径 ${l.cpu_scope}` : "",
+  ].filter(Boolean).join("；");
+  if (l.mem_used_mb != null && l.mem_total_mb != null) {
+    cells[5].textContent = `${fmtMb(l.mem_used_mb)}/${fmtMb(l.mem_total_mb)}`;
+    cells[5].title = [
+      `已用 ${l.mem_used_mb} / 可用 ${l.mem_total_mb} MB`,
+      l.mem_host_total_mb != null && Number(l.mem_host_total_mb) !== Number(l.mem_total_mb)
+        ? `宿主物理 ${l.mem_host_total_mb} MB` : "",
+      l.mem_scope ? `口径 ${l.mem_scope}` : "",
+    ].filter(Boolean).join("；");
+  } else {
+    cells[5].textContent = "—";
+  }
   if (dk && dk.used_pct != null) {
     setPctCell(cells[6], dk.used_pct, 90);
     if (dk.free_gb != null) {
       const free = document.createElement("span");
       free.className = "muted";
-      free.textContent = `${dk.free_gb}G`;
+      free.textContent = `${fmtGb(dk.free_gb)}`;
       cells[6].append(" ", free);
     }
+    const mount = document.createElement("span");
+    mount.className = "muted";
+    mount.textContent = ` ${dk.mount || "/"}`;
+    cells[6].append(mount);
+    cells[6].title = disks.length
+      ? disks.filter(Boolean).map((d) => `${d.mount || "?"}（${d.device || "?"} ${d.fstype || ""}）: `
+          + `${d.used_pct ?? "?"}% 已用，可用 ${fmtGb(d.free_gb)} / 共 ${fmtGb(d.total_gb)}`).join("\n")
+      : "磁盘未上报";
   } else {
     cells[6].textContent = "—";
   }

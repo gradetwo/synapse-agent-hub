@@ -43,8 +43,7 @@ cd ../..
 ```
 
 macOS / Windows 的交叉构建需要对应 SDK / MSVC，本仓库不附带工具链；只发布你实际验证过的目标。
-Rust 资源采集目前主要面向 Linux；macOS / Windows 可编译运行，但 CPU / load / disk / mem 可能为空，
-心跳会带 `degraded=true`。平台采集补丁见 `BUILD.md`。
+Rust 资源采集目前主要面向 Linux：CPU/内存按 cgroup 有效配额，磁盘按真实挂载分区；macOS / Windows 可编译运行，但 CPU / load / disk / mem 可能为空，心跳会带 `degraded=true`。平台采集补丁见 `BUILD.md`。
 
 ## 发布到 R2
 

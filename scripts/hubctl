@@ -92,16 +92,21 @@ def cmd_projects(a):
 
 def cmd_agents(a):
     d = req("GET", f"/x/admin/p/{a.project}/agents")
-    print(f"{'agent':<16}{'状态':<8}{'在做什么':<22}{'CPU':<6}{'内存':<14}{'磁盘':<10}")
+    print(f"{'agent':<16}{'状态':<8}{'在做什么':<22}{'CPU':<10}{'内存':<14}{'磁盘':<16}")
     for g in d["agents"]:
         w = g.get("work") or {}
         load = g.get("load") or {}
-        disk = (load.get("disk") or [{}])[0]
+        disks = load.get("disk") or [{}]
+        disk = next((x for x in disks if x.get("primary")), None) \
+            or next((x for x in disks if x.get("mount") == "/"), disks[0])
         mem = f"{load.get('mem_used_mb','?')}/{load.get('mem_total_mb','?')}"
+        cpu = str(load.get('cpu_pct', '-')) + '%'
+        if load.get('cores') is not None:
+            cpu += f"·{load['cores']}c"
         print(f"{g['agent_id']:<16}{g['alive']:<8}"
               f"{(w.get('phase') or w.get('state') or '-'):<22}"
-              f"{str(load.get('cpu_pct','-'))+'%':<6}{mem:<14}"
-              f"{str(disk.get('free_gb','?'))+'G '+str(disk.get('used_pct','?'))+'%':<10}")
+              f"{cpu:<10}{mem:<14}"
+              f"{str(disk.get('free_gb','?'))+'G '+str(disk.get('used_pct','?'))+'% '+str(disk.get('mount','?')):<16}")
 
 
 def cmd_inbox(a):

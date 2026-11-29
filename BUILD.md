@@ -110,8 +110,7 @@ sha256sum dist/synapse-agent-x86_64-linux-musl
 | Linux arm64 | `rustup target add aarch64-unknown-linux-musl`，准备 aarch64 交叉工具链后构建 |
 | Windows x64 | 安装 MSVC Build Tools + Rust target `x86_64-pc-windows-msvc`，在 Windows 上构建 |
 
-Rust 的 CPU / load / disk / mem 采集当前主要使用 `/proc` 和 GNU `df`；macOS / Windows 编译可过，
-但指标会降级为空。若要把它们作为正式发布平台，需要在 `sdk/rust/src/main.rs` 补平台采集实现，
+Rust 的 CPU / load / disk / mem 采集当前主要使用 `/proc`、cgroup v1/v2 和 `statvfs`；磁盘按 `/proc/mounts` 的真实挂载分区上报，不再依赖 GNU `df` 的输出格式。macOS / Windows 编译可过，但指标会降级为空。若要把它们作为正式发布平台，需要在 `sdk/rust/src/main.rs` 补平台采集实现，
 并在 `sdk/rust/BINARIES.md` 标注状态。
 
 ## 5. 发布到 R2 / 安装入口

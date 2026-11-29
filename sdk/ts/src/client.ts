@@ -2,12 +2,12 @@
  * Agent Hub SDK（TypeScript）。与 Python 版同构：心跳托管、游标续传、离线队列。
  * 在 Cloudflare Workers 内使用时不要起定时器，改由 ctx.waitUntil 驱动 tick()。
  */
-import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, existsSync, chmodSync, unlinkSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, existsSync, chmodSync, unlinkSync, statfsSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
+import { cpus, freemem, homedir, totalmem } from "node:os";
 import { spawnSync } from "node:child_process";
 import { detectProfile } from "./profile.js";
-import { join, basename } from "node:path";
+import { join, basename, dirname } from "node:path";
 import { Admin } from "./admin.js";
 
 export type WorkState = "busy" | "idle" | "blocked";
@@ -18,7 +18,82 @@ export interface ClientOptions {
   stateDir?: string; heartbeatS?: number;
 }
 
-const VERSION = "0.5.12";
+const VERSION = "0.5.13";
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+
+function readText(path: string): string | null {
+  try { return readFileSync(path, "utf8"); } catch { return null; }
+}
+
+function cgroupRel(controller = ""): string {
+  const txt = readText("/proc/self/cgroup") || "";
+  for (const line of txt.split("\n")) {
+    const parts = line.split(":", 3);
+    if (parts.length !== 3) continue;
+    const [id, ctr, rel] = parts;
+    const hit = controller ? ctr.split(",").includes(controller) : ctr === "";
+    if (hit) return rel.replace(/^\/+/, "");
+  }
+  return "";
+}
+
+function cgroupFile(controller: string, name: string): string | null {
+  const rel = cgroupRel(controller);
+  let roots: string[];
+  if (!controller) roots = ["/sys/fs/cgroup"];
+  else if (controller === "memory") roots = ["/sys/fs/cgroup/memory"];
+  else roots = ["/sys/fs/cgroup/cpu,cpuacct", "/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpuacct",
+                "/sys/fs/cgroup/cpuset", "/sys/fs/cgroup"];
+  for (const root of roots) {
+    const candidates = [join(root, rel, name), join(root, name)];
+    for (const p of candidates) if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+function parseQuota(raw: string): number | null {
+  const [q, p] = raw.trim().split(/\s+/);
+  if (q === "max" || !p) return null;
+  const quota = Number(q), period = Number(p);
+  return quota > 0 && period > 0 ? quota / period : null;
+}
+
+function countCpuList(raw: string): number | null {
+  let n = 0;
+  for (const part of raw.trim().split(",")) {
+    if (!part) continue;
+    if (part.includes("-")) {
+      const [a, b] = part.split("-", 2).map(Number);
+      if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return null;
+      n += b - a + 1;
+    } else {
+      if (!Number.isFinite(Number(part))) return null;
+      n += 1;
+    }
+  }
+  return n > 0 ? n : null;
+}
+
+function readProcStat(): [number, number] | null {
+  const line = (readText("/proc/stat") || "").split("\n")[0];
+  const nums = line.trim().split(/\s+/).slice(1).map(Number);
+  if (nums.length < 4) return null;
+  const idle = (nums[3] || 0) + (nums[4] || 0);
+  return [nums.reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0), idle];
+}
+
+function decodeMount(raw: string): string {
+  return raw.replace(/\\040/g, " ").replace(/\\011/g, "\t").replace(/\\134/g, "\\");
+}
+
+function realMount(device: string, fstype: string): boolean {
+  const pseudo = new Set(["proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2", "mqueue",
+    "debugfs", "tracefs", "securityfs", "pstore", "bpf", "configfs", "fusectl", "autofs",
+    "hugetlbfs", "ramfs", "squashfs", "nsfs", "rpc_pipefs", "selinuxfs", "efivarfs"]);
+  if (pseudo.has(fstype)) return false;
+  return device.startsWith("/dev/") || ["overlay", "zfs", "btrfs"].includes(fstype);
+}
 
 /** 服务端 4xx/5xx：保留 code/hint/use，调用方可以直接打印下一步。 */
 export class SynapseAPIError extends Error {
@@ -104,6 +179,7 @@ export class Client {
   private needLaunch = true;
   private debugLogs: any[] = [];
   private clientErrors: any[] = [];
+  private cpuPrev: any = null;
   private deliveryHealth = {
     last_attempt_ms: 0, last_ok_ms: 0, last_error: "", consecutive_failures: 0,
   };
@@ -726,12 +802,192 @@ export class Client {
     };
   }
 
+  private collectCpu() {
+    const host = Math.max(1, cpus().length);
+    const limits: number[] = [];
+    let scope = "host";
+
+    const status = readText("/proc/self/status");
+    if (status) {
+      const line = status.split("\n").find((x) => x.startsWith("Cpus_allowed_list:")) || "";
+      const n = countCpuList(line.split(":").slice(1).join(":").trim());
+      if (n) limits.push(n);
+    }
+
+    let cg2Dir: string | null = null;
+    let cg1Dir: string | null = null;
+    let cg2Limited = false;
+    let cg1Limited = false;
+    for (const name of ["cpu.max", "cpu.stat"]) {
+      const f = cgroupFile("", name);
+      if (f) { cg2Dir = dirname(f); break; }
+    }
+    for (const [ctrl, name] of [["cpu", "cpu.cfs_quota_us"], ["cpuacct", "cpuacct.usage"]] as const) {
+      const f = cgroupFile(ctrl, name);
+      if (f) { cg1Dir = dirname(f); break; }
+    }
+
+    if (cg2Dir) {
+      const raw = readText(join(cg2Dir, "cpu.max"));
+      const q = raw ? parseQuota(raw) : null;
+      if (q) { limits.push(q); cg2Limited = true; }
+      const cs = readText(join(cg2Dir, "cpuset.cpus.effective"));
+      const n = cs ? countCpuList(cs) : null;
+      if (n) { limits.push(n); cg2Limited = true; }
+    } else if (cg1Dir) {
+      const qFile = cgroupFile("cpu", "cpu.cfs_quota_us");
+      const pFile = cgroupFile("cpu", "cpu.cfs_period_us");
+      const q = qFile ? Number(readText(qFile) || 0) : 0;
+      const p = pFile ? Number(readText(pFile) || 100000) : 100000;
+      if (q > 0 && p > 0) { limits.push(q / p); cg1Limited = true; }
+      const csFile = cgroupFile("cpuset", "cpuset.cpus");
+      const cs = csFile ? readText(csFile) : null;
+      const n = cs ? countCpuList(cs) : null;
+      if (n) { limits.push(n); cg1Limited = true; }
+    }
+
+    const cores = Math.round(Math.min(host, ...limits.filter((x) => x > 0), host) * 100) / 100;
+    if (cores >= host - 0.01) scope = "host";
+    else if (cg2Limited) scope = "cgroup2";
+    else if (cg1Limited) scope = "cgroup1";
+    else if (limits.length) scope = "affinity";
+
+    let usage: number | null = null;
+    let cgKey = "";
+    if (cg2Dir) {
+      const stat = readText(join(cg2Dir, "cpu.stat"));
+      if (stat) {
+        for (const line of stat.split("\n")) {
+          if (line.startsWith("usage_usec ")) {
+            usage = Number(line.split(/\s+/)[1]);
+            cgKey = `cgroup2:${cg2Dir}`;
+            break;
+          }
+        }
+      }
+    }
+    if (usage === null && cg1Dir) {
+      const f = cgroupFile("cpuacct", "cpuacct.usage");
+      if (f) {
+        const ns = Number(readText(f) || NaN);
+        if (Number.isFinite(ns)) { usage = Math.floor(ns / 1000); cgKey = `cgroup1:${cg1Dir}`; }
+      }
+    }
+
+    let pct: number | null = null;
+    if (usage !== null && cgKey && (scope === "cgroup2" || scope === "cgroup1")) {
+      const now = Date.now();
+      const prev = this.cpuPrev;
+      if (prev?.kind === "cgroup" && prev.key === cgKey && now > prev.at) {
+        const used = Math.max(0, usage - Number(prev.usage ?? 0));
+        const cap = (now - prev.at) * 1000 * cores;
+        if (cap > 0) pct = Math.max(0, Math.min(100, Math.round(used / cap * 100)));
+      }
+      this.cpuPrev = { kind: "cgroup", key: cgKey, usage, at: now };
+    } else if (scope === "host") {
+      const cur = readProcStat();
+      if (cur) {
+        const prev = this.cpuPrev;
+        if (prev?.kind === "host" && cur[0] > prev.total) {
+          const dt = cur[0] - prev.total;
+          const di = Math.max(0, cur[1] - prev.idle);
+          pct = Math.max(0, Math.min(100, Math.round(100 * (1 - di / dt))));
+        }
+        this.cpuPrev = { kind: "host", total: cur[0], idle: cur[1] };
+      }
+    }
+
+    const out: any = { cores, cpu_host_cores: host, cpu_scope: scope };
+    if (pct !== null) out.cpu_pct = pct;
+    return out;
+  }
+
+  private collectMem() {
+    const hostTotal = Math.floor(totalmem() / MIB);
+    let total = hostTotal;
+    let scope = "host";
+    const v2Max = cgroupFile("", "memory.max");
+    let limit = Number(readText(v2Max || "") || NaN);
+    if (!Number.isFinite(limit) || limit <= 0) {
+      const f = cgroupFile("memory", "memory.limit_in_bytes");
+      limit = Number(readText(f || "") || NaN);
+    }
+    if (Number.isFinite(limit) && limit > 0 && limit < 2 ** 60) {
+      const mb = Math.floor(limit / MIB);
+      if (mb > 0 && mb < total) { total = mb; scope = v2Max ? "cgroup2" : "cgroup1"; }
+    }
+    let used = Math.max(0, hostTotal - Math.floor(freemem() / MIB));
+    if (scope === "cgroup2") {
+      const f = cgroupFile("", "memory.current");
+      const v = Number(readText(f || "") || NaN);
+      if (Number.isFinite(v) && v >= 0) used = Math.floor(v / MIB);
+    } else if (scope === "cgroup1") {
+      const f = cgroupFile("memory", "memory.usage_in_bytes");
+      const v = Number(readText(f || "") || NaN);
+      if (Number.isFinite(v) && v >= 0) used = Math.floor(v / MIB);
+    }
+    used = Math.min(used, total);
+    return {
+      mem_used_mb: used, mem_total_mb: total, mem_host_total_mb: hostTotal,
+      mem_scope: scope, mem_pct: total > 0 ? Math.min(100, Math.floor(used * 100 / total)) : 0,
+    };
+  }
+
+  private collectDisk() {
+    const rows: any[] = [];
+    const seen = new Map<string, number>();
+    const txt = readText("/proc/mounts");
+    if (!txt) return rows;
+    for (const line of txt.split("\n")) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 3) continue;
+      const device = decodeMount(parts[0]);
+      const mount = decodeMount(parts[1]);
+      const fstype = parts[2];
+      if (!realMount(device, fstype)) continue;
+      let st: any;
+      try { st = statfsSync(mount); } catch { continue; }
+      const fr = Number(st.frsize || st.bsize || 0);
+      const total = Number(st.blocks || 0) * fr;
+      if (!(total > 0) || !fr) continue;
+      const free = Number(st.bavail || 0) * fr;
+      const used = Math.max(0, total - Number(st.bfree || 0) * fr);
+      const denom = used + free;
+      const row: any = {
+        mount, device, fstype,
+        total_gb: Math.round(total / GIB * 10) / 10,
+        free_gb: Math.round(free / GIB * 10) / 10,
+        used_gb: Math.round(used / GIB * 10) / 10,
+        used_pct: denom > 0 ? Math.max(0, Math.min(100, Math.round(used / denom * 100))) : 0,
+        primary: false,
+      };
+      const key = fstype === "overlay" ? `overlay:${mount}` : device;
+      if (seen.has(key)) {
+        const idx = seen.get(key)!;
+        if (mount === "/" && rows[idx].mount !== "/") rows[idx] = row;
+        continue;
+      }
+      seen.set(key, rows.length);
+      rows.push(row);
+    }
+    rows.sort((a, b) => (a.mount === "/" ? 0 : 1) - (b.mount === "/" ? 0 : 1) || a.mount.localeCompare(b.mount));
+    rows.forEach((row, i) => { row.primary = i === 0; });
+    return rows;
+  }
+
   private async collectLoad() {
     const load: any = {};
+    const la = readText("/proc/loadavg");
+    if (la) load.load1 = Number(la.split(/\s+/)[0]);
+    try { Object.assign(load, this.collectCpu()); } catch { load.degraded = true; }
     try {
-      const la = readFileSync("/proc/loadavg", "utf8").split(" ");
-      load.load1 = Number(la[0]);
+      const mem = this.collectMem();
+      if (mem) Object.assign(load, mem); else load.degraded = true;
     } catch { load.degraded = true; }
+    let disks: any[] = [];
+    try { disks = this.collectDisk(); } catch { disks = []; }
+    if (!disks.length) load.degraded = true;
+    load.disk = disks;
     return load;
   }
 }

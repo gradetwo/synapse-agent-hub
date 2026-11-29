@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 import requests
 
-__version__ = "0.5.12"
+__version__ = "0.5.13"
 
 class SynapseAPIError(RuntimeError):
     """服务端 4xx/5xx：保留 code/hint/use，agent 可以直接照着下一步调用。"""
@@ -45,6 +45,9 @@ def _state_dir() -> Path:
 
 CONFIG_DIR = _state_dir()
 
+MIB = 1024 * 1024
+GIB = 1024 * 1024 * 1024
+
 _LAUNCH_SECRET_FLAGS = {"--token", "--admin-token", "--api-key", "--secret", "--password", "--proxy"}
 
 
@@ -68,6 +71,95 @@ def _redacted_argv(argv: list[str], limit: int = 64) -> list[str]:
         else:
             out.append(s)
     return out
+
+
+def _cgroup_rel(controller: str = "") -> str:
+    """进程在 cgroup 层级中的相对路径；v2 用空 controller 匹配 `0::/path`。"""
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            ctr, rel = parts[1], parts[2].strip("/")
+            if (not controller and not ctr) or (controller and controller in ctr.split(",")):
+                return rel
+    except Exception:
+        pass
+    return ""
+
+
+def _cgroup_file(controller: str, name: str) -> Path | None:
+    rel = _cgroup_rel(controller)
+    if not controller:
+        roots = [Path("/sys/fs/cgroup")]
+    elif controller == "memory":
+        roots = [Path("/sys/fs/cgroup/memory")]
+    else:
+        roots = [Path("/sys/fs/cgroup/cpu,cpuacct"), Path("/sys/fs/cgroup/cpu"),
+                 Path("/sys/fs/cgroup/cpuacct"), Path("/sys/fs/cgroup/cpuset"),
+                 Path("/sys/fs/cgroup")]
+    for root in roots:
+        for cand in (root / rel / name, root / name):
+            if cand.exists():
+                return cand
+    return None
+
+
+def _parse_quota(raw: str) -> float | None:
+    parts = raw.split()
+    if len(parts) < 2 or parts[0] == "max":
+        return None
+    try:
+        quota, period = float(parts[0]), float(parts[1])
+    except ValueError:
+        return None
+    return quota / period if quota > 0 and period > 0 else None
+
+
+def _count_cpu_list(raw: str) -> float | None:
+    n = 0
+    for part in raw.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            try:
+                a, b = (int(x) for x in part.split("-", 1))
+            except ValueError:
+                return None
+            if b >= a:
+                n += b - a + 1
+        else:
+            try:
+                int(part)
+            except ValueError:
+                return None
+            n += 1
+    return float(n) if n else None
+
+
+def _read_num(path: Path | None) -> int | None:
+    if not path:
+        return None
+    try:
+        return int(path.read_text().strip())
+    except Exception:
+        return None
+
+
+def _decode_mount(raw: str) -> str:
+    return raw.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+
+
+def _real_mount(device: str, fstype: str) -> bool:
+    if fstype in {
+        "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2", "mqueue",
+        "debugfs", "tracefs", "securityfs", "pstore", "bpf", "configfs", "fusectl",
+        "autofs", "hugetlbfs", "ramfs", "squashfs", "nsfs", "rpc_pipefs", "selinuxfs",
+        "efivarfs",
+    }:
+        return False
+    return device.startswith("/dev/") or fstype in {"overlay", "zfs", "btrfs"}
 
 
 @dataclass
@@ -137,6 +229,7 @@ class Client:
         self._work = Work()
         self._hb_seq = 0
         self._cpu_prev = self._read_stat()
+        self._cg_cpu_prev: dict[str, Any] | None = None
         self._stop = threading.Event()
         self._hb_thread: threading.Thread | None = None
         # 事件订阅与消息订阅分离：事件只通知，不进入任务队列，不会误触 exec/窗口注入。
@@ -1075,30 +1168,214 @@ class Client:
         except Exception:
             return None
 
-    def _collect_load(self) -> dict:
-        load: dict[str, Any] = {}
+    def _collect_cpu(self) -> dict:
+        """CPU 使用率按“有效可用核数”计算；有 cgroup 配额时取同一 cgroup 的 usage。"""
+        host = float(os.cpu_count() or 1)
+        limits: list[float] = []
+        scope = "host"
         try:
+            raw = Path("/proc/self/status").read_text()
+            line = next((x for x in raw.splitlines() if x.startswith("Cpus_allowed_list:")), "")
+            aff = _count_cpu_list(line.split(":", 1)[-1])
+            if aff:
+                limits.append(aff)
+        except Exception:
+            pass
+
+        cg2_dir = None
+        cg1_dir = None
+        cg2_limited = False
+        cg1_limited = False
+        for name in ("cpu.max", "cpu.stat"):
+            f = _cgroup_file("", name)
+            if f:
+                cg2_dir = f.parent
+                break
+        for ctrl, name in (("cpu", "cpu.cfs_quota_us"), ("cpuacct", "cpuacct.usage")):
+            f = _cgroup_file(ctrl, name)
+            if f:
+                cg1_dir = f.parent
+                break
+
+        if cg2_dir:
+            try:
+                q = _parse_quota((cg2_dir / "cpu.max").read_text())
+                if q:
+                    limits.append(q)
+                    cg2_limited = True
+            except Exception:
+                pass
+            try:
+                cs = _count_cpu_list((cg2_dir / "cpuset.cpus.effective").read_text())
+                if cs:
+                    limits.append(cs)
+                    cg2_limited = True
+            except Exception:
+                pass
+        elif cg1_dir:
+            q = _read_num(_cgroup_file("cpu", "cpu.cfs_quota_us"))
+            p = _read_num(_cgroup_file("cpu", "cpu.cfs_period_us")) or 100_000
+            if q and q > 0 and p > 0:
+                limits.append(float(q) / float(p))
+                cg1_limited = True
+            try:
+                cs = _count_cpu_list((_cgroup_file("cpuset", "cpuset.cpus") or Path("/nonexistent")).read_text())
+                if cs:
+                    limits.append(cs)
+                    cg1_limited = True
+            except Exception:
+                pass
+
+        cores = round(min([host, *[x for x in limits if x > 0]]), 2)
+        if cores >= host - 0.01:
+            scope = "host"
+        elif cg2_limited:
+            scope = "cgroup2"
+        elif cg1_limited:
+            scope = "cgroup1"
+        elif limits:
+            scope = "affinity"
+
+        # cgroup v2：usage_usec 是微秒级累计值；v1 cpuacct.usage 是纳秒。
+        usage: int | None = None
+        cg_key = ""
+        if cg2_dir:
+            try:
+                for line in (cg2_dir / "cpu.stat").read_text().splitlines():
+                    if line.startswith("usage_usec "):
+                        usage = int(line.split()[1])
+                        cg_key = f"cgroup2:{cg2_dir}"
+                        break
+            except Exception:
+                pass
+        if usage is None and cg1_dir:
+            ns = _read_num(_cgroup_file("cpuacct", "cpuacct.usage"))
+            if ns is not None:
+                usage = ns // 1000
+                cg_key = f"cgroup1:{cg1_dir}"
+
+        pct = None
+        if usage is not None and cg_key and scope in ("cgroup2", "cgroup1"):
+            now = time.monotonic()
+            prev = self._cg_cpu_prev
+            if prev and prev.get("key") == cg_key and now > prev.get("at", 0):
+                used = max(0, usage - int(prev.get("usage", 0)))
+                cap = (now - float(prev["at"])) * 1_000_000 * cores
+                if cap > 0:
+                    pct = int(max(0, min(100, round(used / cap * 100))))
+            self._cg_cpu_prev = {"key": cg_key, "usage": usage, "at": now}
+        elif scope == "host":
             cur = self._read_stat()
             if cur and self._cpu_prev:
                 dt, di = cur[0] - self._cpu_prev[0], cur[1] - self._cpu_prev[1]
                 if dt > 0:
-                    load["cpu_pct"] = round(100 * (1 - di / dt))
+                    pct = int(max(0, min(100, round(100 * (1 - di / dt)))))
             self._cpu_prev = cur
+
+        out: dict[str, Any] = {"cores": cores, "cpu_host_cores": int(host), "cpu_scope": scope}
+        if pct is not None:
+            out["cpu_pct"] = pct
+        return out
+
+    def _collect_mem(self) -> dict | None:
+        try:
+            txt = Path("/proc/meminfo").read_text()
+            vals = {k: int(v) for k, v in re.findall(r"^(\w+):\s+(\d+)\s+kB", txt, re.M)}
+            host_total = vals["MemTotal"] // 1024
+            avail = vals.get("MemAvailable", vals.get("MemFree", 0)) // 1024
+        except Exception:
+            return None
+
+        total, scope = host_total, "host"
+        v2max = _cgroup_file("", "memory.max")
+        limit = _read_num(v2max)
+        if not limit:
+            limit = _read_num(_cgroup_file("memory", "memory.limit_in_bytes"))
+        if limit and 0 < limit < (1 << 60):
+            mb = limit // MIB
+            if 0 < mb < total:
+                total, scope = mb, ("cgroup2" if v2max else "cgroup1")
+
+        current = None
+        if scope == "cgroup2":
+            current = _read_num(_cgroup_file("", "memory.current"))
+        elif scope == "cgroup1":
+            current = _read_num(_cgroup_file("memory", "memory.usage_in_bytes"))
+        used = current // MIB if current is not None else max(0, host_total - avail)
+        used = min(used, total)
+        return {
+            "mem_used_mb": used, "mem_total_mb": total,
+            "mem_host_total_mb": host_total, "mem_scope": scope,
+            "mem_pct": int(used * 100 / total) if total else 0,
+        }
+
+    def _collect_disk(self) -> list[dict]:
+        rows: list[dict] = []
+        seen: dict[str, int] = {}
+        try:
+            lines = Path("/proc/mounts").read_text().splitlines()
+        except Exception:
+            return rows
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            device, mount, fstype = _decode_mount(parts[0]), _decode_mount(parts[1]), parts[2]
+            if not _real_mount(device, fstype):
+                continue
+            try:
+                st = os.statvfs(mount)
+            except Exception:
+                continue
+            fr = st.f_frsize or st.f_bsize
+            total = st.f_blocks * fr
+            if total <= 0:
+                continue
+            free = st.f_bavail * fr
+            used = max(0, total - st.f_bfree * fr)
+            pct = int(round(used / (used + free) * 100)) if used + free else 0
+            row = {
+                "mount": mount, "device": device, "fstype": fstype,
+                "total_gb": round(total / GIB, 1), "free_gb": round(free / GIB, 1),
+                "used_gb": round(used / GIB, 1), "used_pct": max(0, min(100, pct)),
+                "primary": False,
+            }
+            key = f"overlay:{mount}" if fstype == "overlay" else device
+            if key in seen:
+                idx = seen[key]
+                if mount == "/" and rows[idx].get("mount") != "/":
+                    rows[idx] = row
+                continue
+            seen[key] = len(rows)
+            rows.append(row)
+        rows.sort(key=lambda r: (0 if r["mount"] == "/" else 1, r["mount"]))
+        for i, row in enumerate(rows):
+            row["primary"] = i == 0
+        return rows
+
+    def _collect_load(self) -> dict:
+        load: dict[str, Any] = {}
+        try:
             load["load1"] = round(float(open("/proc/loadavg").read().split()[0]), 2)
         except Exception:
             pass
         try:
-            mem = dict(re.findall(r"(\w+):\s+(\d+)", open("/proc/meminfo").read()))
-            cap_mb = int(open("/sys/fs/cgroup/memory.max").read()) // 1048576 if os.path.exists("/sys/fs/cgroup/memory.max") else int(mem["MemTotal"]) // 1024
-            used_mb = int(open("/sys/fs/cgroup/memory.current").read()) // 1048576 if os.path.exists("/sys/fs/cgroup/memory.current") else int(mem["MemAvailable"]) // 1024
-            load.update(mem_total_mb=cap_mb, mem_used_mb=min(used_mb, cap_mb))
-        except Exception:
-            pass
-        try:
-            out = subprocess.check_output(["df", "-BG", "--output=avail,pcent", "/"], text=True, stderr=subprocess.DEVNULL).strip().splitlines()[-1].split()
-            load["disk"] = [{"mount": "/", "free_gb": int(out[0].rstrip("G")), "used_pct": int(out[1].rstrip("%"))}]
+            load.update(self._collect_cpu())
         except Exception:
             load["degraded"] = True
+        try:
+            mem = self._collect_mem()
+            if mem:
+                load.update(mem)
+        except Exception:
+            load["degraded"] = True
+        try:
+            disks = self._collect_disk()
+        except Exception:
+            disks = []
+        if not disks:
+            load["degraded"] = True
+        load["disk"] = disks
         return load
 
     def _collect_env(self) -> dict:

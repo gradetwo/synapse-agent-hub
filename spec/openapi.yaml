@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Synapse Agent Hub
-  version: 0.5.12
+  version: 0.5.13
   description: |
     多项目 agent 协作中枢。data plane 使用 agent token；control plane 使用 admin token
     或 Cloudflare Access 会话。`/admin/*` 的浏览器别名是 `/console/admin/*`，CLI 别名是
@@ -67,19 +67,30 @@ components:
     Load:
       type: object
       properties:
-        cpu_pct: { type: integer, minimum: 0, maximum: 100, description: 区间均值，不是瞬时值 }
+        cpu_pct: { type: integer, minimum: 0, maximum: 100, description: 区间均值；有 cgroup 配额时按同一 cgroup 的 CPU usage 计算，不是宿主全机值 }
         load1: { type: number }
-        cores: { type: integer }
+        cores: { type: number, description: 有效可用核数；取 cgroup cpu.max/cpuset 与进程亲和性的最小值，可含小数 }
+        cpu_host_cores: { type: integer, description: 宿主物理核数，用于解释配额与宿主的差异 }
+        cpu_scope: { type: string, enum: [cgroup2, cgroup1, affinity, host] }
         mem_used_mb: { type: integer }
-        mem_total_mb: { type: integer }
+        mem_total_mb: { type: integer, description: 有效内存上限；cgroup memory.max 小于宿主 MemTotal 时取前者 }
+        mem_host_total_mb: { type: integer, description: 宿主物理内存，用于解释“126G 宿主 / 8G 可用” }
+        mem_scope: { type: string, enum: [cgroup2, cgroup1, host] }
+        mem_pct: { type: integer, minimum: 0, maximum: 100 }
         disk:
           type: array
+          description: 真实挂载分区；根挂载优先并带 primary=true，不是只报“/”一个数字
           items:
             type: object
             properties:
               mount: { type: string }
+              device: { type: string }
+              fstype: { type: string }
+              total_gb: { type: number }
               free_gb: { type: number }
+              used_gb: { type: number }
               used_pct: { type: integer }
+              primary: { type: boolean }
         degraded: { type: boolean, description: 采集失败时的标记，不是错误 }
     Heartbeat:
       type: object

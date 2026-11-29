@@ -1,7 +1,7 @@
 # Agent Hub 设计文档
 
 > 多 agent 协作中枢（Cloudflare Workers）。本文件是唯一设计单源；代码按此实现。
-> 版本 v0.5.12 · 2026-11-20
+> 版本 v0.5.13 · 2026-11-29
 
 ---
 
@@ -248,8 +248,8 @@ projects(project PK, display_name, status, max_agents, max_storage_mb,
 {"report_id": "rc-1119-01",
  "task": {"current": "UI-0049", "state": "in_progress", "progress_pct": 60,
           "base_sha": "b34ecb2a", "blockers": []},
- "resources": {"cpu_pct": 37, "load1": 1.8, "mem_used_mb": 589, "mem_total_mb": 4032,
-               "disk_free_gb": 12.4, "disk_used_pct": 78},
+ "resources": {"cpu_pct": 37, "cores": 8, "mem_used_mb": 589, "mem_total_mb": 8192,
+               "disk": [{"mount": "/", "free_gb": 12.4, "used_pct": 84}]},
  "env": {"git_head": "b34ecb2a", "dirty": true}}
 ```
 
@@ -334,16 +334,26 @@ delivered ──▶ collected ──▶ archived
 ```json
 {"hb": 42, "agent_id": "agent-a",
  "work": {"state": "busy|idle|blocked", "task_id": "UI-0049", "phase": "tiles 6/16", "progress_pct": 38},
- "load": {"cpu_pct": 37, "load1": 1.8, "cores": 4, "mem_used_mb": 589, "mem_total_mb": 4032,
-          "disk": [{"mount": "/", "free_gb": 12.4, "used_pct": 78}], "procs": 3, "uptime_s": 5400},
+ "load": {"cpu_pct": 37, "cores": 8, "cpu_host_cores": 128, "cpu_scope": "cgroup2",
+          "load1": 1.8, "mem_used_mb": 589, "mem_total_mb": 8192,
+          "mem_host_total_mb": 126277, "mem_scope": "cgroup2", "mem_pct": 7,
+          "disk": [
+            {"mount": "/", "device": "/dev/vda1", "fstype": "ext4", "total_gb": 80.0,
+             "free_gb": 12.4, "used_gb": 67.6, "used_pct": 84, "primary": true},
+            {"mount": "/data", "device": "/dev/vdb1", "fstype": "xfs", "total_gb": 500.0,
+             "free_gb": 210.0, "used_gb": 290.0, "used_pct": 58, "primary": false}
+          ],
+          "procs": 3, "uptime_s": 5400},
  "env": {"git_head": "b34ecb2a", "dirty": true}}
 ```
 
-**三条硬规则**
+**硬规则**
 
-1. `cpu_pct` 必须是**区间均值**（`/proc/stat` 差值），不是瞬时
-2. 磁盘按 mount 给，至少 `/`
-3. `work.state` 只有三值，不要发明第四种（"等确认"归 `blocked`）
+1. `cpu_pct` 必须是**区间均值**。有 cgroup CPU 配额时取同一 cgroup 的 `cpu.stat usage_usec` 差值，按有效核数算百分比；没有配额才用 `/proc/stat`。不能把 8C 容器的占用除以 128C 宿主总量。
+2. `cores` 是**有效可用核数**：`cgroup cpu.max`、`cpuset.cpus.effective`、进程亲和性、宿主核数取最小值，允许小数（如 1.5）；`cpu_host_cores` 单独保留宿主核数。
+3. `mem_total_mb` 是**有效内存上限**：`cgroup memory.max` 小于宿主 `MemTotal` 时取 cgroup 值；`mem_host_total_mb` 单独保留宿主物理内存，用于解释“宿主 126G、实际 8G”。
+4. 磁盘按真实挂载分区上报，不能只报 `/` 一个模糊数字；根挂载优先且 `primary=true`，同时带 `mount/device/fstype/total_gb/free_gb/used_pct`，伪文件系统（proc/sysfs/tmpfs 等）不上报。
+5. `work.state` 只有三值，不要发明第四种（"等确认"归 `blocked`）。
 
 ### 判定阈值
 

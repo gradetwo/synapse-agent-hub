@@ -5,7 +5,7 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
@@ -513,30 +513,360 @@ fn load1() -> Option<f64> {
     fs::read_to_string("/proc/loadavg").ok()?.split(' ').next()?.parse().ok()
 }
 
-fn mem_mb() -> Option<(u64, u64)> {
-    let txt = fs::read_to_string("/proc/meminfo").ok()?;
-    let total = txt.lines().find(|l| l.starts_with("MemTotal"))?.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024;
-    let avail = txt.lines().find(|l| l.starts_with("MemAvailable"))?.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024;
-    Some((total - avail, total))
+const MIB: u64 = 1024 * 1024;
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// 资源口径：优先按进程所在 cgroup 的“可用配额”上报，而不是宿主机物理总量。
+/// 这样 8C/8G 的云主机不会因为 /proc/meminfo 看到宿主 126G 而虚报。
+#[derive(Clone)]
+struct CgCpuPrev {
+    key: String,
+    usage_usec: u64,
+    wall_ms: u128,
 }
 
-fn disk() -> Value {
-    // 简化：读 statfs 需要 libc，这里用 df 兜底
-    let out = std::process::Command::new("df").args(["-BG", "--output=avail,pcent", "/"]).output();
-    if let Ok(o) = out {
-        let s = String::from_utf8_lossy(&o.stdout);
-        if let Some(line) = s.lines().last() {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() >= 2 {
-                return json!([{
-                    "mount": "/",
-                    "free_gb": f[0].trim_end_matches('G').parse::<i64>().unwrap_or(0),
-                    "used_pct": f[1].trim_end_matches('%').parse::<i64>().unwrap_or(0)
-                }]);
+#[derive(Clone, Copy)]
+struct HostCpuPrev {
+    total: u64,
+    idle: u64,
+}
+
+static CG_CPU_PREV: Mutex<Option<CgCpuPrev>> = Mutex::new(None);
+static HOST_CPU_PREV: Mutex<Option<HostCpuPrev>> = Mutex::new(None);
+
+fn read_num_file(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+/// 返回 cgroup 限额对应的有效 MB；`max`/超大哨兵值返回 None，避免把宿主总量当限额。
+fn cgroup_mem_mb(host_total_mb: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || bytes >= (1u64 << 60) { return None; }
+    let mb = bytes / MIB;
+    if mb > 0 && mb < host_total_mb { Some(mb) } else { None }
+}
+
+fn cgroup_rel(controller: &str) -> String {
+    let txt = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    for line in txt.lines() {
+        let parts: Vec<&str> = line.splitn(3, ':').collect();
+        if parts.len() != 3 { continue; }
+        let ctr = parts[1];
+        let hit = if controller.is_empty() {
+            ctr.is_empty()
+        } else {
+            ctr.split(',').any(|x| x == controller)
+        };
+        if hit { return parts[2].trim_start_matches('/').to_string(); }
+    }
+    String::new()
+}
+
+fn cg_path_v2(name: &str) -> Option<PathBuf> {
+    let base = Path::new("/sys/fs/cgroup");
+    let rel = cgroup_rel("");
+    for p in [base.join(&rel).join(name), base.join(name)] {
+        if p.exists() { return Some(p); }
+    }
+    None
+}
+
+fn cg_path_v1(controller: &str, name: &str) -> Option<PathBuf> {
+    let rel = cgroup_rel(controller);
+    let roots: &[&str] = if controller == "memory" {
+        &["/sys/fs/cgroup/memory"]
+    } else {
+        &["/sys/fs/cgroup/cpu,cpuacct", "/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpuacct",
+          "/sys/fs/cgroup/cpuset", "/sys/fs/cgroup"]
+    };
+    for root in roots {
+        let base = Path::new(root);
+        for p in [base.join(&rel).join(name), base.join(name)] {
+            if p.exists() { return Some(p); }
+        }
+    }
+    None
+}
+
+fn mem_mb() -> Option<(u64, u64, u64, &'static str)> {
+    // 返回值：used_mb, effective_total_mb, host_total_mb, scope
+    let txt = fs::read_to_string("/proc/meminfo").ok()?;
+    let total_kb = txt.lines().find(|l| l.starts_with("MemTotal:"))?
+        .split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    let avail_kb = txt.lines().find(|l| l.starts_with("MemAvailable:"))
+        .or_else(|| txt.lines().find(|l| l.starts_with("MemFree:")))
+        .and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let host_total_mb = total_kb / 1024;
+    let mut total_mb = host_total_mb;
+    let mut scope = "host";
+
+    // cgroup v2：memory.max == max 表示未限额；普通 Docker/K8s 容器会给出真实上限。
+    if let Some(p) = cg_path_v2("memory.max") {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(bytes) = raw.trim().parse::<u64>() {
+                if let Some(mb) = cgroup_mem_mb(host_total_mb, bytes) {
+                    total_mb = mb;
+                    scope = "cgroup2";
+                }
             }
         }
     }
-    json!([])
+    if scope == "host" {
+        if let Some(limit) = cg_path_v1("memory", "memory.limit_in_bytes").and_then(|p| read_num_file(&p)) {
+            if let Some(mb) = cgroup_mem_mb(host_total_mb, limit) {
+                total_mb = mb;
+                scope = "cgroup1";
+            }
+        }
+    }
+
+    let used_mb = if scope == "cgroup2" {
+        cg_path_v2("memory.current").and_then(|p| read_num_file(&p))
+            .map(|b| b / MIB).unwrap_or_else(|| total_kb.saturating_sub(avail_kb) / 1024)
+    } else if scope == "cgroup1" {
+        cg_path_v1("memory", "memory.usage_in_bytes").and_then(|p| read_num_file(&p))
+            .map(|b| b / MIB).unwrap_or_else(|| total_kb.saturating_sub(avail_kb) / 1024)
+    } else {
+        total_kb.saturating_sub(avail_kb) / 1024
+    };
+    Some((used_mb.min(total_mb), total_mb, host_total_mb, scope))
+}
+
+fn host_cpu_count() -> u64 {
+    fs::read_to_string("/proc/stat").ok().map(|txt| {
+        txt.lines().filter(|l| {
+            l.starts_with("cpu") && l.as_bytes().get(3).map(|b| b.is_ascii_digit()).unwrap_or(false)
+        }).count() as u64
+    }).filter(|n| *n > 0).unwrap_or(1)
+}
+
+fn count_cpu_list(raw: &str) -> Option<f64> {
+    let mut n = 0u64;
+    for part in raw.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() { continue; }
+        if let Some((a, b)) = part.split_once('-') {
+            let a = a.trim().parse::<u64>().ok()?;
+            let b = b.trim().parse::<u64>().ok()?;
+            if b >= a { n += b - a + 1; }
+        } else {
+            part.parse::<u64>().ok()?;
+            n += 1;
+        }
+    }
+    if n > 0 { Some(n as f64) } else { None }
+}
+
+fn affinity_count() -> Option<f64> {
+    let txt = fs::read_to_string("/proc/self/status").ok()?;
+    let raw = txt.lines().find(|l| l.starts_with("Cpus_allowed_list:"))?
+        .split_once(':')?.1.trim();
+    count_cpu_list(raw)
+}
+
+fn quota_cores(raw: &str) -> Option<f64> {
+    let mut it = raw.split_whitespace();
+    let quota = it.next()?;
+    let period = it.next()?.parse::<f64>().ok()?;
+    if quota == "max" || period <= 0.0 { return None; }
+    let q = quota.parse::<f64>().ok()?;
+    if q <= 0.0 { None } else { Some(q / period) }
+}
+
+fn proc_stat() -> Option<(u64, u64)> {
+    let txt = fs::read_to_string("/proc/stat").ok()?;
+    let line = txt.lines().next()?;
+    let nums: Vec<u64> = line.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    if nums.len() < 4 { return None; }
+    Some((nums.iter().sum(), nums[3] + nums.get(4).copied().unwrap_or(0)))
+}
+
+fn cpu_report() -> (Option<u8>, f64, u64, &'static str) {
+    let host = host_cpu_count() as f64;
+    let aff = affinity_count();
+    let cg2_dir = cg_path_v2("cpu.max").or_else(|| cg_path_v2("cpu.stat"))
+        .and_then(|p| p.parent().map(|x| x.to_path_buf()));
+    let cg1_cpu = cg_path_v1("cpu", "cpu.cfs_quota_us");
+    let cg1_acct = cg_path_v1("cpuacct", "cpuacct.usage");
+    let mut limits: Vec<f64> = Vec::new();
+    let mut scope = "host";
+
+    if let Some(dir) = &cg2_dir {
+        if let Ok(raw) = fs::read_to_string(dir.join("cpu.max")) {
+            if let Some(q) = quota_cores(&raw) { limits.push(q); scope = "cgroup2"; }
+        }
+        if let Ok(raw) = fs::read_to_string(dir.join("cpuset.cpus.effective")) {
+            if let Some(n) = count_cpu_list(&raw) { limits.push(n); scope = "cgroup2"; }
+        }
+    } else if let Some(p) = &cg1_cpu {
+        if let Some(q) = read_num_file(p).map(|v| v as f64) {
+            let period = cg_path_v1("cpu", "cpu.cfs_period_us").and_then(|x| read_num_file(&x))
+                .unwrap_or(100_000) as f64;
+            if q > 0.0 && period > 0.0 { limits.push(q / period); scope = "cgroup1"; }
+        }
+        if let Some(raw) = cg_path_v1("cpuset", "cpuset.cpus").and_then(|x| fs::read_to_string(x).ok()) {
+            if let Some(n) = count_cpu_list(&raw) { limits.push(n); scope = "cgroup1"; }
+        }
+    }
+
+    if let Some(n) = aff { limits.push(n); }
+    let cores = limits.into_iter().filter(|n| *n > 0.0).fold(host, f64::min);
+    let cores = (cores.max(0.1) * 100.0).round() / 100.0;
+    if cores >= host - 0.01 {
+        scope = "host";
+    } else if scope == "host" {
+        // 只有 Cpus_allowed_list / 亲和性限制，没有 cgroup 配额：允许的核数
+        // 与宿主总量不同，不能拿宿主全机 /proc/stat 去算占用，否则会被稀释。
+        scope = "affinity";
+    }
+
+    // 有 cgroup 配额时，CPU 使用率必须取同一 cgroup 的 usage 差值；
+    // 否则 /proc/stat 是宿主全机口径，8C 配额会被 128C 宿主稀释。
+    let mut pct: Option<u8> = None;
+    let mut cg_key = String::new();
+    let mut cg_usage: Option<u64> = None;
+    if let Some(dir) = &cg2_dir {
+        if let Ok(txt) = fs::read_to_string(dir.join("cpu.stat")) {
+            if let Some(v) = txt.lines().find(|l| l.starts_with("usage_usec "))
+                .and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse::<u64>().ok()) {
+                cg_key = format!("cgroup2:{}", dir.display());
+                cg_usage = Some(v);
+            }
+        }
+    }
+    if cg_usage.is_none() {
+        if let Some(p) = &cg1_acct {
+            if let Some(v) = read_num_file(p) {
+                cg_key = format!("cgroup1:{}", p.display());
+                cg_usage = Some(v / 1000); // v1 是纳秒，统一成微秒
+            }
+        }
+    }
+
+    if (scope == "cgroup2" || scope == "cgroup1") && cg_usage.is_some() {
+        let usage = cg_usage.unwrap();
+        let now = now_ms();
+        if let Ok(mut guard) = CG_CPU_PREV.lock() {
+            if let Some(prev) = guard.as_ref() {
+                if prev.key == cg_key && now > prev.wall_ms {
+                    let cap = (now - prev.wall_ms) as f64 * 1000.0 * cores;
+                    if cap > 0.0 {
+                        let used = usage.saturating_sub(prev.usage_usec) as f64;
+                        pct = Some((used / cap * 100.0).clamp(0.0, 100.0).round() as u8);
+                    }
+                }
+            }
+            *guard = Some(CgCpuPrev { key: cg_key.clone(), usage_usec: usage, wall_ms: now });
+        }
+    } else if scope == "host" {
+        if let Some((total, idle)) = proc_stat() {
+            if let Ok(mut guard) = HOST_CPU_PREV.lock() {
+                if let Some(prev) = *guard {
+                    if total > prev.total {
+                        let dt = (total - prev.total) as f64;
+                        let di = idle.saturating_sub(prev.idle) as f64;
+                        pct = Some((100.0 * (1.0 - di / dt)).clamp(0.0, 100.0).round() as u8);
+                    }
+                }
+                *guard = Some(HostCpuPrev { total, idle });
+            }
+        }
+    }
+    (pct, cores, host as u64, scope)
+}
+
+fn decode_mount(raw: &str) -> String {
+    raw.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+}
+
+fn real_mount(device: &str, fstype: &str) -> bool {
+    if matches!(fstype, "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "cgroup" | "cgroup2"
+        | "mqueue" | "debugfs" | "tracefs" | "securityfs" | "pstore" | "bpf" | "configfs"
+        | "fusectl" | "autofs" | "hugetlbfs" | "ramfs" | "squashfs" | "nsfs" | "rpc_pipefs"
+        | "selinuxfs" | "efivarfs") { return false; }
+    device.starts_with("/dev/") || matches!(fstype, "overlay" | "zfs" | "btrfs")
+}
+
+#[cfg(unix)]
+fn disk_usage(path: &str) -> Option<(u64, u64, u64)> {
+    use std::ffi::CString;
+    let c = CString::new(path.as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+    if rc != 0 { return None; }
+    let fr = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    let total = (st.f_blocks as u64).saturating_mul(fr);
+    let free = (st.f_bavail as u64).saturating_mul(fr);
+    let used = total.saturating_sub((st.f_bfree as u64).saturating_mul(fr));
+    if total == 0 { None } else { Some((total, free, used)) }
+}
+
+#[cfg(not(unix))]
+fn disk_usage(_path: &str) -> Option<(u64, u64, u64)> { None }
+
+fn disk() -> Value {
+    #[cfg(not(target_os = "linux"))]
+    { return json!([]); }
+    #[cfg(target_os = "linux")]
+    {
+        let txt = match fs::read_to_string("/proc/mounts") { Ok(t) => t, Err(_) => return json!([]) };
+        let mut rows: Vec<Value> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for line in txt.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 3 { continue; }
+            let device = decode_mount(f[0]);
+            let mount = decode_mount(f[1]);
+            let fstype = f[2];
+            if !real_mount(&device, fstype) { continue; }
+            let (total, free, used) = match disk_usage(&mount) { Some(x) => x, None => continue };
+            let pct = if used + free > 0 { (used as f64 / (used + free) as f64 * 100.0).round() as u64 } else { 0 };
+            let key = if fstype == "overlay" { format!("overlay:{mount}") } else { device.clone() };
+            let row = json!({
+                "mount": mount, "device": device, "fstype": fstype,
+                "total_gb": ((total as f64 / GIB) * 10.0).round() / 10.0,
+                "free_gb": ((free as f64 / GIB) * 10.0).round() / 10.0,
+                "used_gb": ((used as f64 / GIB) * 10.0).round() / 10.0,
+                "used_pct": pct.min(100), "primary": false
+            });
+            if let Some(idx) = seen.get(&key).copied() {
+                // 同一个文件系统的 bind mount 只保留一条；根挂载优先。
+                if mount == "/" && rows[idx]["mount"].as_str() != Some("/") { rows[idx] = row; }
+                continue;
+            }
+            seen.insert(key, rows.len());
+            rows.push(row);
+        }
+        rows.sort_by_key(|v| {
+            let root = if v["mount"].as_str() == Some("/") { 0 } else { 1 };
+            (root, v["mount"].as_str().unwrap_or("").to_string())
+        });
+        for (i, row) in rows.iter_mut().enumerate() { row["primary"] = json!(i == 0); }
+        json!(rows)
+    }
+}
+
+fn collect_load() -> Value {
+    let mut load = json!({});
+    if let Some(l) = load1() { load["load1"] = json!(l); }
+    let (cpu_pct, cores, host_cores, cpu_scope) = cpu_report();
+    load["cores"] = json!(cores);
+    load["cpu_host_cores"] = json!(host_cores);
+    load["cpu_scope"] = json!(cpu_scope);
+    if let Some(p) = cpu_pct { load["cpu_pct"] = json!(p); }
+    if let Some((used, total, host_total, scope)) = mem_mb() {
+        load["mem_used_mb"] = json!(used);
+        load["mem_total_mb"] = json!(total);
+        load["mem_host_total_mb"] = json!(host_total);
+        load["mem_scope"] = json!(scope);
+        load["mem_pct"] = json!(if total > 0 { (used * 100 / total).min(100) } else { 0 });
+    } else {
+        load["degraded"] = json!(true);
+    }
+    let disks = disk();
+    if disks.as_array().map(|x| x.is_empty()).unwrap_or(true) { load["degraded"] = json!(true); }
+    load["disk"] = disks;
+    load
 }
 
 fn git_head() -> Option<String> {
@@ -3772,10 +4102,7 @@ fn handle_heartbeat_result(
 
 fn heartbeat_payload(cfg: &Cfg, hb: u64, queue: usize, journal: &Arc<Mutex<Vec<Value>>>,
                      surface: &Arc<Mutex<SurfaceStatus>>, include_launch: bool) -> Value {
-    let mut load = json!({});
-    if let Some(l) = load1() { load["load1"] = json!(l); }
-    if let Some((u, t)) = mem_mb() { load["mem_used_mb"] = json!(u); load["mem_total_mb"] = json!(t); }
-    load["disk"] = disk();
+    let load = collect_load();
     let st = surface.lock().unwrap().clone();
     let active = st.active_task.clone();
     let launch = launch_snapshot(cfg);
@@ -4225,7 +4552,7 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
                                                "state": surf.state, "active_task_id": surf.active_task.clone(),
                                                "queue": surf.queue_len},
                                   "max_parallel_tasks": if surface_kind(&cfg4) == "none" { 2 } else { 1 },
-                                  "load": {"disk": disk()}, "sdk_version": env!("CARGO_PKG_VERSION"),
+                                  "load": collect_load(), "sdk_version": env!("CARGO_PKG_VERSION"),
                                   "launch_hash": launch_hash,
                                   "debug": debug_payload(), "errors": errors_payload(),
                                   "delivery_health": delivery_health_payload(),
@@ -4876,5 +5203,49 @@ mod discovery_tests {
         assert_eq!(init_template_field("https://synapse.wangda.today", "yeban", "a", "t"), Some("agent"));
         assert_eq!(init_template_field("https://synapse.wangda.today", "yeban", "doubao-dev-003", "..."), Some("token"));
         assert_eq!(init_template_field("https://synapse.wangda.today", "yeban", "doubao-dev-003", "real"), None);
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    #[test]
+    fn parses_cgroup_cpu_quota() {
+        assert_eq!(quota_cores("800000 100000"), Some(8.0));
+        assert_eq!(quota_cores("150000 100000"), Some(1.5));
+        assert_eq!(quota_cores("max 100000"), None);
+    }
+
+    #[test]
+    fn counts_cpuset_ranges() {
+        assert_eq!(count_cpu_list("0-3,8-9"), Some(6.0));
+        assert_eq!(count_cpu_list("5"), Some(1.0));
+        assert_eq!(count_cpu_list(""), None);
+    }
+
+    #[test]
+    fn decodes_mount_escapes() {
+        assert_eq!(decode_mount("/data/my\\040disk"), "/data/my disk");
+    }
+
+    #[test]
+    fn skips_pseudo_filesystems_but_keeps_overlay() {
+        assert!(!real_mount("proc", "proc"));
+        assert!(!real_mount("tmpfs", "tmpfs"));
+        assert!(real_mount("/dev/vda1", "ext4"));
+        assert!(real_mount("overlay", "overlay"));
+    }
+
+    #[test]
+    fn memory_never_exceeds_host_total() {
+        assert_eq!(cgroup_mem_mb(126277, 8 * 1024 * 1024 * 1024), Some(8192));
+        assert_eq!(cgroup_mem_mb(8192, 0), None, "0 表示未限额/读取失败");
+        assert_eq!(cgroup_mem_mb(8192, u64::MAX), None, "接近 max 的哨兵值应忽略");
+        assert_eq!(cgroup_mem_mb(8192, 16 * 1024 * 1024 * 1024), None, "大于宿主总量不应抬高上限");
+        if let Some((used, total, host, _)) = mem_mb() {
+            assert!(total <= host);
+            assert!(used <= total);
+        }
     }
 }

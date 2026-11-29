@@ -326,15 +326,15 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     min_sdk: "0.5.10",
   },
   {
-    id: "client.diagnostics",
-    since: "0.5.10",
+    id: "client.resource_scope",
+    since: "0.5.13",
     status: "ga",
     audience: "both",
-    title: "客户端诊断与异常上报",
-    summary: "心跳可带 debug 日志环和客户端异常；崩溃/投递失败可在管理台诊断卡查看，不必登机器翻日志。",
+    title: "资源口径：cgroup 配额与真实分区",
+    summary: "心跳按容器/虚机可用配额上报 CPU 和内存（cgroup v1/v2），磁盘枚举真实挂载分区并标记主分区；管理台显示有效核数、cgroup 限额与挂载点。",
     method: "POST",
     path: "/p/{project}/heartbeat",
-    min_sdk: "0.5.10",
+    min_sdk: "0.5.13",
   },
 ];
 
@@ -356,8 +356,9 @@ export const AGENT_SKILL_BODY = `
 3. 把新增/变更的能力 ID 写进 $STATE_DIR/WHATS-NEW.md；只看本文档和 capabilities 清单，不要从 GitHub 或 --help 推断服务端能力。
 4. 若 capabilities 里没有你要用的能力 ID，说明服务端还没升级到该版本；不要盲试。status=beta/partial 的能力先验证再依赖。
 
-## 最近新增（0.5.8 - 0.5.12）
+## 最近新增（0.5.8 - 0.5.13）
 
+- **资源口径 / client.resource_scope**：CPU/内存优先按 cgroup 有效配额，8C/8G 云主机不再虚报宿主 128C/126G；磁盘按 `/proc/mounts` 的真实挂载分区上报，管理台明确显示挂载点，不只报一个模糊的 `/`。
 - **降本与恢复 / task.claim_next / agent.bootstrap / delivery.single_call**：claim-next 原子领下一个任务；bootstrap 一次拿启动上下文；SDK deliver 一条龙上传+交付，稳定 submission_id 让超时重试不重复。
 - **补丁失效感知 / submission.applicability / submission.revision**：collected 不是终点；GET submissions/{id}/applies 给出当前 main 能否应用、失败文件和目标行（failures 同时带 patch_line/target_line）。main 前进导致冲突时提交人会收到 submission.apply_conflict，用 revision_of 交 rebase 版，不需要管理员 reopen 任务。
 

@@ -318,6 +318,14 @@ function isSdkOutdated(client: unknown, latest: unknown): boolean {
 
 const msgKey = (n: number) => `msg:${String(n).padStart(10, "0")}`;
 
+/** 资源历史只落“主分区”，避免把多个挂载点的占用混进同一条曲线。 */
+function primaryDisk(load: any): any {
+  const disks = Array.isArray(load?.disk) ? load.disk : [];
+  return disks.find((d: any) => d?.primary === true)
+    ?? disks.find((d: any) => d?.mount === "/")
+    ?? disks[0] ?? {};
+}
+
 class DoError extends Error {
   constructor(public status: number, public code: string, public detail: any = {}) {
     super(code);
@@ -1339,6 +1347,7 @@ export class ProjectRoom implements DurableObject {
     if (rec.last_bucket !== bucket) {
       rec.last_bucket = bucket;
       await this.st.put(key, rec);
+      const primary = primaryDisk(b.load);
       await this.env.DB.prepare(
         `INSERT OR REPLACE INTO hb_hist
          (project, agent_id, bucket, cpu_pct, mem_used_mb, mem_total_mb, disk_used_pct, work_state)
@@ -1346,7 +1355,7 @@ export class ProjectRoom implements DurableObject {
       ).bind(
         b.project ?? "unknown", b.agent_id, bucket,
         b.load?.cpu_pct ?? null, b.load?.mem_used_mb ?? null, b.load?.mem_total_mb ?? null,
-        b.load?.disk?.[0]?.used_pct ?? null, b.work?.state ?? null
+        primary?.used_pct ?? null, b.work?.state ?? null
       ).run().catch(() => {});   // 心跳不能因 D1 配额/抖动失败；DO 仍会续租
     }
     return json({
