@@ -527,6 +527,28 @@ build_macos() {
   run_cmd cargo build --release --target "$1"
 }
 
+# macOS 产物收尾：strip 会破坏 Rust 链接器给的 ad-hoc 签名，必须重签。
+# Apple Silicon 上无有效签名（含 ad-hoc）的二进制会被内核直接杀掉（killed: 9），
+# 所以这里不是“可选优化”，是能跑起来的前提。
+macos_finalize() {
+  local file="$1"
+  if [ "$(uname -s)" != "Darwin" ]; then
+    warn "非 macOS 主机，跳过 strip/codesign：$file"
+    return 0
+  fi
+  if command -v strip >/dev/null 2>&1; then
+    strip -x "$file" || warn "strip 失败，保留未 strip 产物：$file"
+  fi
+  if ! command -v codesign >/dev/null 2>&1; then
+    warn "缺少 codesign（需安装 Xcode Command Line Tools），产物在 Apple Silicon 上可能无法执行：$file"
+    return 0
+  fi
+  codesign --force --sign - --timestamp=none "$file" \
+    || die "ad-hoc 签名失败：$file（macOS arm64 无签名会被内核拒绝执行）"
+  codesign --verify --strict "$file" || die "签名校验失败：$file"
+  ok "已 ad-hoc 签名：$(basename "$file")"
+}
+
 artifact_name() {
   case "$1" in
     linux-x64)    printf '%s' "synapse-agent-x86_64-linux-musl" ;;
@@ -603,6 +625,9 @@ for t in $TARGETS; do
 
   cp -f "$src" "$dst"
   chmod 755 "$dst"
+  case "$t" in
+    macos-arm64|macos-x64) macos_finalize "$dst" ;;
+  esac
   hash="$(sha256_file "$dst")"
   printf '%s  %s\n' "$hash" "$name" > "$dst.sha256"
   SUMS="${SUMS}${hash}  ${name}"$'\n'
@@ -629,6 +654,11 @@ if [ "$DRY_RUN" = 0 ]; then
   case " $TARGETS " in
     *" win-x64 "*)
       warn "Windows 产物不走 /dl/install.sh；用 scripts/install.ps1 从 /dl 自动下载对应 exe（msvc/gnu）安装，并自行注册常驻服务。"
+      ;;
+  esac
+  case " $TARGETS " in
+    *" macos-arm64 "*|*" macos-x64 "*)
+      warn "macOS 产物已 ad-hoc 签名；上传到 R2 后 /sdk/manifest 会自动列出 darwin-aarch64 / darwin-x86_64，install.sh 已支持。"
       ;;
   esac
 fi

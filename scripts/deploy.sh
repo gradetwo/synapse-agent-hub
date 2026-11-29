@@ -7,6 +7,7 @@
 #
 # 默认发布五套二进制：
 #   linux-x64 / linux-arm64 / linux-x64-gnu / linux-arm64-gnu / win-x64
+#   macOS 主机上默认再加 macos-arm64 / macos-x64（本机原生编译 + ad-hoc 签名）
 #
 # 用法：
 #   ./scripts/deploy.sh bootstrap --fresh --yes
@@ -40,7 +41,13 @@ FRESH=0
 SINCE=""
 ALL=0
 ALL_TARGETS=0
-TARGETS="linux-x64 linux-arm64 linux-x64-gnu linux-arm64-gnu win-x64"
+# 默认目标随主机走：macOS 主机额外带上两个 darwin 目标（Apple 链接器只在 macOS 上可用），
+# 其它主机保持原来的五套，不会因为多了 macos 目标而整批失败。
+DEFAULT_TARGETS="linux-x64 linux-arm64 linux-x64-gnu linux-arm64-gnu win-x64"
+if [ "$(uname -s)" = "Darwin" ]; then
+  DEFAULT_TARGETS="$DEFAULT_TARGETS macos-arm64 macos-x64"
+fi
+TARGETS="$DEFAULT_TARGETS"
 WIN_TOOLCHAIN="msvc"
 SKIP_BUILD=0
 SKIP_WORKER=0
@@ -489,7 +496,7 @@ build_binaries() {
     for target in $TARGETS; do
       case "$target" in
         linux-x64|linux-arm64|linux-x64-gnu|linux-arm64-gnu|win-x64) build_native_linux "$target" ;;
-        *) die "Linux 主机不能编译 ${target}；请用 macOS 主机或 --skip-build" ;;
+        *) die "Linux 主机不能编译 ${target}（Apple SDK/链接器不可跨平台分发）；请用 macOS 主机、GitHub Actions 的 macos runner，或 --skip-build 提供 dist 产物" ;;
       esac
     done
   else

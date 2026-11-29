@@ -172,6 +172,10 @@ curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
 4. 有 `--token` 走 `init`；没有则执行 `synapse-agent enroll`：本地生成 32 字节 token，只把 sha256 发给服务端，批准后直接把 600 配置写好。项目未开 auto_enroll 时会等到 `--wait`（默认 120 秒）再提示“等管理员批准后重跑”，不必再给 token。
 5. 调用 `synapse-agent autostart --action enable` 常驻：macOS 写 `~/Library/LaunchAgents`（KeepAlive）、Linux 注册 `systemd --user`（Restart=always）；都失败才回退 `nohup`（PID/日志在 `~/.synapse-agent/`）。`--no-autostart` 可跳过。
 
+macOS 的两套产物（arm64 / x64）由 `.github/workflows/release-macos.yml` 在 GitHub 的 macos runner 上原生编译、
+strip 后重新做 ad-hoc 签名，再上传到 R2 的 `bin/`；对象一出现，`/dl` 和 `/sdk/manifest` 自动列出，无需重新部署 Worker。
+没有 macOS 机器时打一个 tag（或手动 Run workflow）就能发版，细节见 [`BUILD.md`](./BUILD.md#macos-二进制怎么编译怎么发060-起)。
+
 Windows 用 `scripts/install.ps1` 从 `/dl` 下载预编译 exe，校验 SHA-256 后接入并注册自启：
 
 ```powershell

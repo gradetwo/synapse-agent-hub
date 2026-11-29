@@ -105,10 +105,53 @@ sha256sum dist/synapse-agent-x86_64-linux-musl
 
 | 目标 | 构建 |
 |---|---|
-| macOS Intel | `rustup target add x86_64-apple-darwin`，在 macOS 上 `cargo build --release --target x86_64-apple-darwin` |
-| macOS Apple Silicon | `rustup target add aarch64-apple-darwin`，在 macOS 上构建 |
+| macOS Intel | `rustup target add x86_64-apple-darwin`，在 macOS 上 `cargo build --release --target x86_64-apple-darwin`；日常由 `.github/workflows/release-macos.yml` 在 `macos-13` 上产出并发布 |
+| macOS Apple Silicon | `rustup target add aarch64-apple-darwin`，在 `macos-14` 上构建；同一条工作流负责 strip + ad-hoc 签名 + 上传 R2 |
 | Linux arm64 | `rustup target add aarch64-unknown-linux-musl`，准备 aarch64 交叉工具链后构建 |
 | Windows x64 | 安装 MSVC Build Tools + Rust target `x86_64-pc-windows-msvc`，在 Windows 上构建 |
+
+### macOS 二进制怎么编译、怎么发（0.6.0 起）
+
+Apple 的链接器和 SDK 不能跨平台分发，所以 **macOS 产物只能在 macOS 上编译**：Linux/Windows 主机
+（包括 `cargo-zigbuild`）能编出目标文件，但最后一定会卡在 `Security.framework` / `CoreFoundation.framework`
+找不到——不要在这条路上耗时间。正式通道是 GitHub Actions：
+
+```bash
+# 手工触发（仓库 → Actions → release-macos → Run workflow），或者打 tag 自动跑
+git tag v0.6.0 && git push origin v0.6.0
+```
+
+工作流内容（`.github/workflows/release-macos.yml`）：
+
+1. `macos-14` 编 `aarch64-apple-darwin`，`macos-13` 编 `x86_64-apple-darwin`，各自原生编译；
+2. `strip -x` 后 `codesign --force --sign -` 重新做 ad-hoc 签名（**strip 会破坏链接器的签名，
+   Apple Silicon 上无有效签名会被内核直接杀掉**），再 `codesign --verify --strict`；
+3. 生成 `dist/<name>` 与 `dist/<name>.sha256`，跑一次 `--help` 冒烟；
+4. `wrangler r2 object put` 上传 `bin/<name>` + `bin/<name>.sha256`；
+5. 回读 `HEAD /dl/<name>` 必须 200，且 `/sdk/manifest` 里出现该文件名，否则 job 失败。
+
+需要的仓库配置：`secrets.CLOUDFLARE_API_TOKEN`（R2 写）、`secrets.CLOUDFLARE_ACCOUNT_ID`；
+可选 `vars.SYNAPSE_ENDPOINT`、`vars.R2_BUCKET`。没配 token 时只产出 workflow artifact，不碰线上。
+
+在 macOS 本机手工出一份也可以：
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+./scripts/build-cross.sh macos-arm64 macos-x64      # 脚本内已含 strip + ad-hoc 签名
+# 或在 macOS 主机上让 deploy.sh 自动带上两个 darwin 目标
+./scripts/deploy.sh release --all --yes
+```
+
+发布完的验证口径与 Linux 相同：
+
+```bash
+curl -sI https://synapse.wangda.today/dl/synapse-agent-aarch64-apple-darwin | head -1   # 200
+curl -fsS https://synapse.wangda.today/sdk/manifest | grep darwin
+```
+
+`scripts/install.sh` 已在 `darwin-x64` / `darwin-arm64` 分支下载对应产物，并自动
+`xattr -d com.apple.quarantine`；客户端拿到的是 ad-hoc 签名版本，未做 Developer ID 公证，
+首次运行若被 Gatekeeper 拦，用 `xattr -dr com.apple.quarantine ~/.local/bin/synapse-agent` 放行。
 
 Rust 的 CPU / load / disk / mem 采集当前主要使用 `/proc`、cgroup v1/v2 和 `statvfs`；磁盘按 `/proc/mounts` 的真实挂载分区上报，不再依赖 GNU `df` 的输出格式。macOS / Windows 编译可过，但指标会降级为空。若要把它们作为正式发布平台，需要在 `sdk/rust/src/main.rs` 补平台采集实现，
 并在 `sdk/rust/BINARIES.md` 标注状态。
@@ -154,7 +197,9 @@ curl -fsSL https://synapse.wangda.today/dl/install.sh | head -5
 curl -fsSL https://synapse.wangda.today/dl/BUILD.txt
 ```
 
-`/dl` 应该出现：`install.sh`、`install.ps1`、Linux x64/ARM64 二进制及 `.sha256`、Windows exe 及 `.sha256`、图标、`BUILD.txt`。
+`/dl` 应该出现：`install.sh`、`install.ps1`、Linux x64/ARM64（musl + glibc）二进制及 `.sha256`、
+Windows exe 及 `.sha256`、**macOS arm64/x64 二进制及 `.sha256`**、图标、`BUILD.txt`。
+macOS 两套由 `.github/workflows/release-macos.yml` 发布，不要手工上传未签名的产物。
 不要再上传 `yanshi-agent-*` 或旧 `/install*` wrapper。
 
 ## 6. 版本号位置
