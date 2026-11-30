@@ -540,11 +540,15 @@ export default {
             const last = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
               .bind(key).first<any>().catch(() => null);
             if (String(last?.value ?? "") !== main.sha) {
-              const out = await checkCollectedApplies(env, r.project, main.sha);
+              // 定时任务只更新 apply_state，不发逐条 apply_conflict：
+              // main 一前进，历史上所有 collected 补丁都会冲突，逐条通知会瞬间刷爆
+              // 管理台和节点 inbox。需要主动提醒时走 repo/applicability 并显式传 notify=true。
+              const out = await checkCollectedApplies(env, r.project, main.sha, false);
+              // applymain 只用于 cron 水位，不依赖 settings.updated_at；旧库缺列也能落。
               await env.DB.prepare(
-                "INSERT INTO settings (key, value, updated_at) VALUES (?,?,?) " +
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
-              ).bind(key, main.sha, Date.now()).run().catch(() => {});
+                "INSERT INTO settings (key, value) VALUES (?,?) " +
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+              ).bind(key, main.sha).run().catch(() => {});
               console.log("apply recheck", r.project, main.sha, out);
             }
           }
@@ -1875,12 +1879,15 @@ async function admin(req: Request, env: Env, url: URL) {
       if (!target) target = (await repoMainSha(env, project)).sha ?? "";
       if (!/^[a-f0-9]{7,64}$/.test(target))
         return err(422, "target_sha_not_hex", { hint: "target_sha 7-64 位十六进制；也可留空用当前配置的基线分支。" });
-      const out = await checkCollectedApplies(env, project, target);
+      // 默认只重算、不逐条通知：历史 collected 补丁在 main 前进后几乎全部冲突，
+      // 一次全量重查会产生成百上千条 apply_conflict。需要通知时显式传 notify=true。
+      const notify = b.notify === true;
+      const out = await checkCollectedApplies(env, project, target, notify);
       await env.DB.prepare(
-        "INSERT INTO settings (key, value, updated_at) VALUES (?,?,?) " +
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
-      ).bind(`applymain:${project}`, target, Date.now()).run().catch(() => {});
-      return json({ ok: true, target_sha: target, ...out });
+        "INSERT INTO settings (key, value) VALUES (?,?) " +
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      ).bind(`applymain:${project}`, target).run().catch(() => {});
+      return json({ ok: true, target_sha: target, notified: notify, ...out });
     }
     if (action === "idle" && req.method === "GET") {
       const config = await idleConfig(env, project);
@@ -4536,7 +4543,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 }
 
 async function checkCollectedApplies(
-  env: Env, project: string, targetSha: string
+  env: Env, project: string, targetSha: string, notifyConflicts = true
 ): Promise<{ checked: number; conflicts: number; errors: number; skipped: number }> {
   const rows = await env.DB.prepare(
     `SELECT submission_id, agent_id, task_id, kind, base_sha, refs_json, state, apply_state, apply_target_sha
@@ -4564,8 +4571,9 @@ async function checkCollectedApplies(
     checked += 1;
     if (result.state === "conflict") {
       conflicts += 1;
-      if (String(row.apply_state ?? "unknown") !== "conflict" ||
-          String(row.apply_target_sha ?? "") !== result.target_sha)
+      if (notifyConflicts &&
+          (String(row.apply_state ?? "unknown") !== "conflict" ||
+           String(row.apply_target_sha ?? "") !== result.target_sha))
         await notifyApplyConflict(env, project, row, result);
     } else if (result.state === "error") errors += 1;
   }
