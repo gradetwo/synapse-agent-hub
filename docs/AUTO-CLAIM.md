@@ -229,3 +229,11 @@ synapse-agent disk --action clean --recycle 1 --min-free-gb 10
 
 清理范围白名单：Windows `%TEMP%`、`%LOCALAPPDATA%\Temp`、`C:\Windows\Temp`、INetCache；macOS
 `~/Library/Caches`、`~/Library/Logs`；Linux `~/.cache`；回收站按平台清空（Windows `Clear-RecycleBin` 全盘）。
+
+## 10. 0.6.1 补充：空单兜底与重试不再吞掉下一件（2026-11-30）
+
+- `want_next=true` 的空单响应带 `diagnostics`（见 `docs/TASK-DISPATCH.md` §11.2）；`next_source` 新增
+  `"reclaimed"`，表示这一件是从**离线节点**的队列里接管来的（`reclaimed_from` 是原节点）。
+- 同一提交重试时，若任务已被本人收尾（released/blocked/done），服务端仍会 claim 下一件，
+  不再返回 `already_settled` 的空 `next_task`。
+- 节点长时间离线不会再永久占住定向队列：心跳超过 10 分钟且任务闲置 3 分钟以上，会被在线节点接管。

@@ -126,6 +126,9 @@ HOME=$STATE "$BIN" submit --kind patch --title "<标题>" \
 - 交付物不得含密钥（AKIA/BEGIN PRIVATE KEY/ghp_/xox*），服务端会拒。
 - 多个文件：`deliver` 可重复 `--file`，也可先逐个 upload 再用多个 `--ref` submit。
 - 代码类交付必须带补丁 + 回执 + 结构化 checks（`tests.passed/failed` 或 `suites[]`），缺一 422。
+- 纯文档单用 `--kind doc`：只交正文，`fmt/clippy/tests` 写 `n/a`，不要编测试数字；
+  代码单确实无测试时用 `--checks '{"tests":{"applicable":false,"reason":"..."}}'` 显式声明。
+- 回执 `logs:` / `artifacts:` 写的路径必须随交付上传，否则 422 `receipt_path_missing`。
 
 【问题上报 — 发现问题就立 issue】
 干活时发现的问题，不要只写进回执里等它被埋掉，也不要默默绕过去：走中枢 issue 台账上报，管理侧会分诊、派单、跟踪到关闭。

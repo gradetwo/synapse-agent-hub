@@ -468,6 +468,7 @@ HOME="$STATE" "$BIN" deliver --file out/result.patch --file out/RECEIPT.md --tas
 - `base_sha` 必须 7-64 位小写 hex；非 git 环境显式 `--base-sha`；
 - `--checks` 是 JSON 字符串，zsh 里引用变量拼值用 `${VAR}` 花括号（避免 `$VAR:suffix` 被错误展开）；
 - 多文件：`deliver` 可重复 `--file`；代码类必须同时带补丁与回执，否则服务端 422。
+- 纯文档单用 `--kind doc`（`fmt/clippy/tests` 写 `n/a`，不编测试数字）；回执 `logs:`/`artifacts:` 的路径必须随包上传。
 
 ## 阶段 7：处理纪律
 

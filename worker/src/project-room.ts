@@ -18,6 +18,13 @@ const RETRY_BASE_MS = 15_000;                    // 15s 起指数退避，封顶
 const RETRY_MAX_MS = 5 * 60_000;
 const QUEUE_STALE_MS = 2 * 60 * 60_000;          // 排队超过 2h 进入管理告警
 const QUEUE_OFFLINE_STALE_MS = 60 * 60_000;      // 目标离线超过 1h 也进入告警
+// 认领瓶颈兜底：节点无心跳超过 10 分钟即视为离线，其派发队列里的任务可被在线节点接管；
+// 任务本身至少闲置 3 分钟再动，避免抢走刚刚下发、正在启动的任务。
+const RECLAIM_OFFLINE_MS = 10 * 60_000;
+const RECLAIM_MIN_IDLE_MS = 3 * 60_000;
+const RECLAIM_SCAN_MAX = 60;
+// 阻塞原因兜底：不能让 blocked 任务只有状态没有原因，否则节点/管理台都不知道卡在哪。
+const BLOCKED_REASON_FALLBACK = "未填写阻塞原因：release 时没有带 reason；可再次 release(state=blocked, reason=...) 补录，或由管理台补录后 reopen";
 // “最近异常”徽章只认近 30 分钟的客户端上报；更早的记录保留给诊断包，不再冒充当前异常。
 const CLIENT_ERROR_RECENT_MS = 30 * 60_000;
 
@@ -479,6 +486,90 @@ export class ProjectRoom implements DurableObject {
     return idx >= 0 ? idx + 1 : 0;
   }
 
+  /** 节点心跳年龄（毫秒）；没有记录或没上报过心跳都算 Infinity（离线）。 */
+  private async agentHbAge(agentId: string, now = Date.now()): Promise<number> {
+    if (!agentId) return Infinity;
+    const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
+    const hb = Number(rec?.last_hb_ms ?? 0);
+    return hb > 0 ? Math.max(0, now - hb) : Infinity;
+  }
+
+  /** 认领失败时的诊断数字：告诉节点/管理侧“空单”是没单、还是单都卡在别人队列里。 */
+  /** 最近一次 reclaim 没接管的原因，随空单响应返回，省得管理侧靠猜。 */
+  private reclaimSkip: string | null = null;
+
+  private async dispatchDiagnostics(agentId: string, now = Date.now()) {
+    this.reclaimSkip = null;                     // 每次诊断重新判定，不沿用上一单的结论
+    const tasks = await this.listRawTasks();
+    const mine = tasks.filter((t: any) => t && t.to === agentId && t.state === "open");
+    const publicOpen = tasks.filter((t: any) => t && !t.to && t.state === "open");
+    const others = tasks.filter((t: any) => t && t.to && t.to !== agentId && t.state === "open"
+      && ["queued", "notified"].includes(this.dispatchStateOf(t))).slice(0, RECLAIM_SCAN_MAX);
+    let offline = 0;
+    for (const t of others) if ((await this.agentHbAge(String(t.to), now)) >= RECLAIM_OFFLINE_MS) offline++;
+    return {
+      directed_queued: mine.filter((t: any) => this.dispatchStateOf(t) === "queued").length,
+      directed_notified: mine.filter((t: any) => this.dispatchStateOf(t) === "notified").length,
+      public_open: publicOpen.length,
+      retry_waiting: tasks.filter((t: any) => Number(t?.next_retry_at ?? 0) > now).length,
+      other_queues_queued: others.length,
+      other_queues_offline: offline,
+    };
+  }
+
+  /** 认领瓶颈兜底：请求方自己队列为空时，从“离线节点”的派发队列接管一件。
+   *  只接管 open 且仍在 queued/notified 的任务；活着的节点、刚下发的任务都不动。 */
+  private async reclaimStaleDispatch(project: string, agentId: string): Promise<any | null> {
+    const now = Date.now();
+    const tasks = await this.listRawTasks();
+    const mineInFlight = tasks.some((t: any) => t && t.to === agentId && !this.isTerminalDispatch(t)
+      && ["queued", "notified", "active"].includes(this.dispatchStateOf(t)));
+    if (mineInFlight) { this.reclaimSkip = "mine_in_flight"; return null; }
+    const candidates = tasks.filter((t: any) => {
+      if (!t || !t.to || t.to === agentId || t.state !== "open") return false;
+      if (!["queued", "notified"].includes(this.dispatchStateOf(t))) return false;
+      if (!this.retryReady(t, now)) return false;
+      return now - Number(t.updated_at ?? t.created_at ?? 0) > RECLAIM_MIN_IDLE_MS;
+    }).slice(0, RECLAIM_SCAN_MAX);
+    if (!candidates.length) { this.reclaimSkip = "no_candidate"; return null; }
+    const scored: { t: any; hbAge: number }[] = [];
+    for (const t of candidates) scored.push({ t, hbAge: await this.agentHbAge(String(t.to), now) });
+    const pick = scored.filter((x) => x.hbAge >= RECLAIM_OFFLINE_MS)
+      .sort((a, b) => this.compareQueue(a.t, b.t, now))[0];
+    if (!pick) { this.reclaimSkip = "all_targets_alive"; return null; }
+    this.reclaimSkip = null;
+    return this.reassignStaleDispatch(project, pick.t, agentId);
+  }
+
+  /** 把离线节点队列里的任务改派给在线节点：保留正文/优先级，重置派发状态并留痕。 */
+  private async reassignStaleDispatch(project: string, t: any, to: string): Promise<any> {
+    const now = Date.now();
+    const id = String(t.task_id ?? t.id ?? "");
+    const prevTo = String(t.to ?? "");
+    const count = Number(t.dispatch_count ?? 0) + 1;
+    const reason = `stale_queue_reclaim：${prevTo || "原节点"} 超过 ${Math.round(RECLAIM_OFFLINE_MS / 60000)} 分钟无心跳`;
+    const task = { ...t, to, state: "open", owner: null, lease_until: 0,
+                   dispatch_state: "notified", notified_at: now, next_retry_at: null,
+                   dispatch_count: count, updated_at: now,
+                   reassigned_at: now, reassigned_from: prevTo || null,
+                   reassign_reason: reason };
+    await this.st.put(`task:${id}`, task);
+    try {
+      if (prevTo && prevTo !== to) {
+        await this.append({ project, sender: "system", topic: "task", kind: "reassigned_away",
+          to: prevTo,
+          payload: { task_id: id, title: t.title ?? "", to, reason,
+                     message: "任务因原节点长时间无心跳，已改派给在线节点；旧节点恢复后不要再做这一单。" },
+          dedupe_key: `reclaim-away:${id}:${prevTo}:${now}` });
+      }
+      // 真正的“开工”事件在 claim 成功后补发（带 claim_id，客户端可按 claim_id 去重），
+      // 这里不再提前发 task，避免同一单同时收到 task + claimed 两条触发。
+    } catch (e: any) {
+      console.warn("reclaim event failed", id, e?.message ?? e);
+    }
+    return task;
+  }
+
   private async listRawTasks(): Promise<any[]> {
     const m = await this.st.list({ prefix: "task:" });
     return [...m.values()].map((v: any) => v).filter(Boolean);
@@ -604,7 +695,9 @@ export class ProjectRoom implements DurableObject {
       case "report":       return this.report(body);
       case "tasks/claim":  return this.claim(body);
       case "tasks/claim-next": return this.claimNext(body);
-      case "tasks/auto-next": return this.autoNext(body);
+      // autoNext 返回普通对象（不是 Response），必须包一层 json()：
+      // 之前直接 return 会让 DO 抛 "did not resolve to 'Response'"，整个 want_next 500。
+      case "tasks/auto-next": return json(await this.autoNext(body));
       case "tasks/release":return this.release(body);
       case "tasks/fail":   return this.failTask(body);
       case "tasks/admin-retry": return this.adminRetry(body);
@@ -1603,7 +1696,7 @@ export class ProjectRoom implements DurableObject {
         if (reason || unblockWhen) {
           await this.st.put(`task:${blockedTaskId}`, {
             ...t,
-            blocked_reason: reason || t.blocked_reason || "unspecified",
+            blocked_reason: reason || t.blocked_reason || BLOCKED_REASON_FALLBACK,
             blocked_by: t.blocked_by ?? b.agent_id,
             unblock_when: unblockWhen || t.unblock_when || null,
             ...(t.state === "blocked" ? { blocked_at: Number(t.blocked_at ?? 0) || Date.now() } : {}),
@@ -1803,12 +1896,45 @@ export class ProjectRoom implements DurableObject {
             "released_pending_collection"].includes(String(d?.error ?? "")))
         return json(d, r.status);
     }
+    // 自己的队列和公共池都空了：兜底从“离线节点”的队列里接管一件，避免
+    // 「16 件被领走 / 100 件 open 全卡在离线节点队列里」这种认领瓶颈。
+    const diag = await this.dispatchDiagnostics(agentId, now);
+    const reclaimed = diag.other_queues_offline > 0
+      ? await this.reclaimStaleDispatch(project, agentId) : null;
+    if (reclaimed) {
+      const rid = String(reclaimed.task_id ?? reclaimed.id ?? "");
+      const rr = await this.claim({ ...b, project, agent_id: agentId, task_id: rid });
+      const rd: any = await rr.json().catch(() => ({ error: "claim_bad_payload" }));
+      if (rr.ok) {
+        // 接管成功再发一次带指令的 task 事件：老客户端靠 kind=task 唤醒，
+        // dedupe 带 claim_id，重复请求不会二次开工。
+        try {
+          await this.append({ project, sender: "system", topic: "task", kind: "task", to: agentId,
+            payload: { task_id: rid, title: reclaimed.title ?? "", body: reclaimed.body ?? "",
+                       work_item: true, reassigned: true, reclaimed_from: reclaimed.reassigned_from ?? null,
+                       reason: reclaimed.reassign_reason ?? null,
+                       directive: taskDirective(reclaimed, project,
+                                                { source: "reclaim", claimId: rd.claim_id, leaseUntil: rd.lease_until }) },
+            dedupe_key: `task-reclaim:${rid}:${agentId}:${rd.claim_id ?? now}` });
+        } catch (e: any) {
+          console.warn("reclaim task event failed", rid, e?.message ?? e);
+        }
+        return json({ ...rd, next_source: "reclaimed",
+                      reclaimed_from: reclaimed.reassigned_from ?? null }, rr.status);
+      }
+      last = { status: rr.status, body: rd };
+    }
     return json({
       error: "no_task_available",
-      hint: "当前没有你已收到或可领取的任务。先 GET /p/{project}/tasks?mine=1 检查；公共池用 GET /p/{project}/tasks；若任务还在 queued，等它下发。",
+      hint: "当前没有你已收到或可领取的任务；服务端已尝试从离线节点队列接管，仍未拿到。"
+        + "先 GET /p/{project}/tasks?mine=1 核对名下任务，GET /p/{project}/tasks?state=blocked 看阻塞原因；"
+        + "没有单就先做自驱工作（排查/上报 issue），再 wait，不要空转刷接口。",
+      diagnostics: diag,
+      ...(this.reclaimSkip ? { reclaim_skipped: this.reclaimSkip } : {}),
       use: {
         mine: { method: "GET", path: `/p/${project}/tasks?mine=1` },
         public_pool: { method: "GET", path: `/p/${project}/tasks` },
+        blocked: { method: "GET", path: `/p/${project}/tasks?state=blocked` },
         inbox: { method: "GET", path: `/p/${project}/inbox?since=0` },
       },
       ...(last ? { last_error: last.body, last_status: last.status } : {}),
@@ -1940,6 +2066,8 @@ export class ProjectRoom implements DurableObject {
     const nextError = String(d?.error ?? "no_task_available");
     return { next_task: null, next_error: nextError,
              next_hint: d?.hint ?? null, next_status: r.status,
+             ...(d?.diagnostics ? { next_diagnostics: d.diagnostics } : {}),
+             ...(d?.reclaim_skipped ? { next_reclaim_skipped: d.reclaim_skipped } : {}),
              // 没领到也要给指令：告诉节点该等、该扩配额，还是该检查绑定，避免它自己猜。
              next_directive: continueDirective(null, project, nextError),
              ...(d?.active_tasks != null ? { active_tasks: d.active_tasks } : {}) };
@@ -1961,11 +2089,22 @@ export class ProjectRoom implements DurableObject {
     const t: any = await this.st.get(`task:${taskId}`);
     if (!t) return { attempted: true, auto_release: { state: "not_found" },
                      next_task: null, next_error: "task_not_found" };
+    // 已由本人收尾（release/blocked/done）后又重试同一请求：不能再走 release，
+    // 但也必须继续领下一件，否则「提交重试 → 永远空单」把节点的下一次唤醒吃掉。
+    const settledBySelf = !!agentId && t.released_by === agentId;
     if (t.state === "blocked") {
-      return { attempted: true, auto_release: { state: "blocked", already: true },
-               next_task: null, next_error: "task_blocked" };
+      if (!settledBySelf) {
+        return { attempted: true, auto_release: { state: "blocked", already: true },
+                 next_task: null, next_error: "task_blocked" };
+      }
+      const nextBlocked = await this.claimNextOutcome(project, agentId, [taskId], true);
+      return { attempted: true, auto_release: { state: "blocked", already: true }, ...nextBlocked };
     }
     if (t.state !== "claimed") {
+      if (settledBySelf) {
+        const nextSettled = await this.claimNextOutcome(project, agentId, [taskId], true);
+        return { attempted: true, auto_release: { state: t.state, already: true }, ...nextSettled };
+      }
       // 重复提交/重复 release 命中的是已经收尾的任务：不能再领一件，
       // 否则网络重试会在第一次已 release 之后又领走第二件。
       return { attempted: true, auto_release: { state: t.state, already: true },
@@ -2030,7 +2169,8 @@ export class ProjectRoom implements DurableObject {
         && !(sameReleased && t.state === "blocked" && want === "blocked")
         && !canReopenBlocked)
       return json({ error: "not_owner" }, 403);
-    const blockReason = String(b.reason ?? b.blocked_reason ?? "").trim().slice(0, 500);
+    const blockReason = String(b.reason ?? b.blocked_reason ?? "").trim().slice(0, 500)
+      || String(b.note ?? b.message ?? "").trim().slice(0, 500);
     const unblockWhen = String(b.unblock_when ?? b.unblockWhen ?? "").trim().slice(0, 500);
     if (t.state === want && !t.owner && t.released_by === b.agent_id) {
       // 首次 release 响应丢失后重试：状态已落库，但 report 可能还没写；这里补写同一条幂等 report。
@@ -2043,7 +2183,7 @@ export class ProjectRoom implements DurableObject {
             || (unblockWhen && unblockWhen !== String(t.unblock_when ?? "")));
       if (metadataChanged) {
         const next = { ...t,
-                       blocked_reason: blockReason || t.blocked_reason || "unspecified",
+                       blocked_reason: blockReason || t.blocked_reason || BLOCKED_REASON_FALLBACK,
                        blocked_by: t.blocked_by ?? b.agent_id,
                        unblock_when: unblockWhen || t.unblock_when || null,
                        updated_at: Date.now() };
@@ -2090,7 +2230,7 @@ export class ProjectRoom implements DurableObject {
                          // 离开 blocked 时必须清掉旧原因，避免管理台/agent 看到过期状态。
                          blocked_at: state === "blocked" ? now : 0,
                          blocked_reason: state === "blocked"
-                           ? (blockReason || String(t.blocked_reason ?? "").trim() || "unspecified")
+                           ? (blockReason || String(t.blocked_reason ?? "").trim() || BLOCKED_REASON_FALLBACK)
                            : "",
                          blocked_by: state === "blocked" ? (t.blocked_by ?? b.agent_id) : null,
                          unblock_when: state === "blocked"

@@ -209,6 +209,10 @@ if (location.search.includes("reset=1")) {
   .badge.claimed{color:var(--accent-text);border-color:var(--accent-border-soft);background:var(--surface-accent)}
   .badge.released{color:var(--warn-text);border-color:var(--warn-border);background:var(--surface-warn)}
   .badge.blocked{color:var(--bad-text);border-color:var(--bad-border);background:var(--surface-bad)}
+  /* 阻塞原因：任务行里直接可读，不再只藏在 tooltip 里 */
+  .blockedReason{color:var(--warn-text);border-left:2px solid var(--warn-border-strong);
+    padding-left:6px;margin-top:4px;font-size:11px;line-height:1.45;white-space:normal;
+    max-width:320px;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
   .badge.done{color:var(--ok-soft);border-color:var(--ok-border);background:var(--surface-ok)}
   .badge.failed{color:var(--bad-text);border-color:var(--bad-border);background:var(--surface-bad)}
   .badge.pending{color:var(--warn-text);border-color:var(--warn-border);background:var(--surface-warn)}
@@ -2661,11 +2665,10 @@ function taskRow(t, isAll) {
     ].filter(Boolean);
     stateBadge.title = bits.join("；");
     const hint = document.createElement("div");
-    hint.className = "scopeHint";
-    hint.style.marginTop = "3px";
-    hint.style.maxWidth = "240px";
-    hint.style.whiteSpace = "normal";
-    hint.textContent = bits.join(" · ");
+    hint.className = "blockedReason";
+    hint.title = bits.join(" · ");           // 悬停看全文，行内最多 4 行
+    hint.textContent = `阻塞原因：${reason && reason !== "unspecified" ? reason : "未填写（可让管理台补录或 re-release 带 reason）"}`
+      + (by ? ` · 发起 ${by}` : "") + (unblock ? ` · 解除：${unblock}` : "");
     cells[0].append(hint);
   }
   const pr = hasNum(t.priority) ? Math.max(0, Math.min(3, Number(t.priority))) : null;

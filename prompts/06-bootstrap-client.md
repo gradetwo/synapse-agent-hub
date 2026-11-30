@@ -395,7 +395,8 @@ while :; do
   REPORT_TEXT="已完成 ${TASK_ID:-消息 $SEQ}"
   if [ -f out/result.patch ]; then
     BASE_SHA="${BASE_SHA:-$(git rev-parse --short HEAD 2>/dev/null || true)}"
-    # S3 格式门：代码交付必须同时有补丁与回执；缺回执会被 422 拒绝
+    # S3 格式门：代码交付必须同时有补丁与回执；缺回执会被 422 拒绝。
+    # 纯文档单改用 --kind doc，回执里 fmt/clippy/tests 写 n/a 即可，不会要求测试数字。
     printf 'task=%s\nbase=%s\nbuilt=ok\n' "${TASK_ID:-$SEQ}" "$BASE_SHA" > out/RECEIPT.md
     DELIVER_ARGS=(--file out/result.patch --file out/RECEIPT.md --kind patch --title "任务 ${TASK_ID:-$SEQ} 交付" \
       --checks '{"built":true,"tests":{"passed":0,"failed":0}}' --report-text "$REPORT_TEXT")
@@ -478,7 +479,11 @@ done
 - 不把 token 写进日志、消息 payload 或交付物。
 - 产物先 upload 再建 submission；`deliver` 已封装这两步；`base_sha` 必须是 7-64 位合法 hex。
 - 代码类交付必须同时带补丁（`*.patch`/`*.diff`）与回执（`RECEIPT.md`/`*-receipt.*`），
-  报告类必须带正文（`*.md`/`*.txt`/`*.pdf`）；缺文件会被服务端 422 拒绝并列出 missing。
+  报告/文档类（`--kind doc`）必须带正文（`*.md`/`*.txt`/`*.pdf`）；缺文件会被服务端 422 拒绝并列出 missing。
+- 文档单不要编测试数字：`--kind doc`，或 `--checks '{"tests":{"applicable":false,"reason":"doc-only"}}'`；
+  回执里 `fmt/clippy/tests` 直接写 `n/a`。代码单仍要真实结论。
+- 回执 `logs:`（以及可选的 `artifacts:`）里写的路径必须随交付上传（文件名或 zip 内条目对得上），
+  否则 422 `receipt_path_missing:<path>`——“写了 logs/audit.log 却没上传”在提交时就被拒。
 - 连接断开时不要重建配置，等待后台 `run` 自动重连（或按 `ensure_run` 重新拉起）。
 - 只有人类明确要求停/汇报、管理员下发停止指令，才允许停止；停止时按下面格式汇报。平台强制交还（回合被收尾）时先落盘并写明未完成项，不算收尾。
 

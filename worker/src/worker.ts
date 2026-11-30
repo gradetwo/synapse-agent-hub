@@ -17,7 +17,7 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "directive-autostart-20261129";
+const BUILD_TAG = "claim-rescue-20261130";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
 const SDK_VERSION = "0.6.0";
 
@@ -387,7 +387,12 @@ export default {
     if (taskDetailRead)
       return getTaskForAgent(env, project, action.slice(6), auth.agentId!, auth.role === "admin");
     // 公共池只读发现：普通 agent 先看再 claim；接口只返回未指派 open 任务。
-    if (taskPoolRead) return listPublicTasks(env, project, url);
+    if (taskPoolRead) {
+      // 阻塞台账：节点和管理侧都要能一眼看到 63 件 blocked 卡在哪、谁发起、什么条件解除。
+      if (String(url.searchParams.get("state") ?? "").toLowerCase() === "blocked")
+        return listBlockedTasks(env, project, url);
+      return listPublicTasks(env, project, url);
+    }
     if (taskTimelineRead) {
       const id = action.slice("tasks/".length, -"/timeline".length);
       return getTaskTimelineForAgent(env, project, id, auth.agentId ?? "", auth.role === "admin");
@@ -2414,7 +2419,7 @@ async function admin(req: Request, env: Env, url: URL) {
       if (bind.error) return bind.error;
       const missing = deliveryFormatMissing(kind, norm.refs).concat(deliveryChecksMissing(kind, b.checks));
       if (missing.length) return deliveryFormatError(project, kind, missing);
-      const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha));
+      const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha), b.checks);
       if (contentMissing.length) return deliveryFormatError(project, kind, contentMissing);
       const taskId = bind.taskId;
       const crossTaskRevision = rev.crossTask === true;
@@ -2836,6 +2841,40 @@ async function listPublicTasks(env: Env, project: string, url: URL) {
   return json({ tasks, count: tasks.length, limit });
 }
 
+/** 项目级阻塞台账（只读）：任何项目 agent 都能看到 blocked 任务卡在哪、谁发起、什么条件解除。 */
+async function listBlockedTasks(env: Env, project: string, url: URL) {
+  const raw = Number(url.searchParams.get("limit") ?? 50);
+  const limit = Number.isFinite(raw) ? Math.max(1, Math.min(200, raw)) : 50;
+  const all = (await projectTasks(env, project)).filter((t: any) => t && t.state === "blocked");
+  const tasks = all
+    .sort((a: any, b: any) => Number(b.blocked_at ?? 0) - Number(a.blocked_at ?? 0))
+    .slice(0, limit)
+    .map((t: any) => {
+      const raw = String(t.blocked_reason ?? "").trim();
+      const reason = raw && raw !== "unspecified" ? raw : "";
+      return {
+        task_id: t.task_id ?? t.id ?? "",
+        title: t.title ?? "",
+        blocked_at: Number(t.blocked_at ?? 0),
+        blocked_for_ms: t.blocked_at ? Math.max(0, Date.now() - Number(t.blocked_at)) : 0,
+        blocked_reason: reason || "（未填写原因：旧版释放没带 reason，管理台可补录）",
+        blocked_by: t.blocked_by ?? t.released_by ?? null,
+        unblock_when: t.unblock_when ?? null,
+        to: t.to ?? null,
+        priority: Number(t.priority ?? 2),
+        attempts: Number(t.attempts ?? 0),
+        issue_id: t.issue_id ?? null,
+        updated_at: Number(t.updated_at ?? 0),
+      };
+    });
+  const byBy: Record<string, number> = {};
+  for (const t of tasks) {
+    const k = String(t.blocked_by ?? "unknown");
+    byBy[k] = (byBy[k] ?? 0) + 1;
+  }
+  return json({ tasks, count: tasks.length, total: all.length, limit, by_blocked_by: byBy });
+}
+
 /** 任务是否属于某个 agent：owner、定向 to，或由它 release 成 blocked/released。 */
 function taskBelongsToAgent(t: any, agentId: string): boolean {
   if (!t || !agentId) return false;
@@ -2882,7 +2921,13 @@ function agentTaskView(t: any, agentId: string) {
     merged_by: t.merged_by ?? null,
     merged_branch: t.merged_branch ?? null,
     blocked_at: t.blocked_at ?? 0,
-    blocked_reason: t.state === "blocked" ? (t.blocked_reason ?? "") : "",
+    blocked_for_ms: t.state === "blocked" && t.blocked_at
+      ? Math.max(0, Date.now() - Number(t.blocked_at)) : 0,
+    blocked_reason: t.state === "blocked"
+      ? (String(t.blocked_reason ?? "").trim() === "unspecified"
+          ? "（未填写原因：旧版释放只写了 unspecified，可让管理台补录）"
+          : String(t.blocked_reason ?? "").trim() || "（未填写原因：旧版释放没带 reason，可让管理台补录）")
+      : "",
     blocked_by: t.state === "blocked" ? (t.blocked_by ?? t.released_by ?? null) : null,
     unblock_when: t.state === "blocked" ? (t.unblock_when ?? null) : null,
     released_by: t.released_by ?? null,
@@ -2992,8 +3037,22 @@ function receiptTemplate(project: string, url: URL) {
     hint: "base_sha 用 7-64 位十六进制；留空则模板里用 <base_sha> 占位。",
   });
   const task = String(url.searchParams.get("task_id") ?? "").trim();
+  const kind = String(url.searchParams.get("kind") ?? "patch").trim().toLowerCase();
+  const docLike = isDocKind(kind);
   const b = base || "<base_sha>";
-  const template = [
+  const template = (docLike ? [
+    `base: ${b}`,
+    "branch: <branch>",
+    "commit: <commit>",
+    "doc: <正文相对路径，如 docs/xxx.md>",
+    "tests: n/a（文档单无需测试）",
+    "fmt: n/a",
+    "clippy: n/a",
+    "logs: <随包上传的日志/证据路径>",
+    "artifacts: <可选，本次交付包含的其它产物路径，逗号分隔>",
+    "",
+    `<!-- task_id: ${task || "<task_id>"} -->`,
+  ] : [
     `base: ${b}`,
     "branch: <branch>",
     "commit: <commit>",
@@ -3002,13 +3061,18 @@ function receiptTemplate(project: string, url: URL) {
     "clippy: pass",
     "tests: pass",
     "logs: <path>",
+    "artifacts: <可选，本次交付包含的其它产物路径，逗号分隔>",
     "",
     `<!-- task_id: ${task || "<task_id>"} -->`,
-  ].join("\n");
+  ]).join("\n");
   return json({
-    template, filename: "RECEIPT.md",
-    required_fields: ["base", "branch", "commit", "box", "fmt", "clippy", "tests", "logs"],
-    note: "把占位符替换成实际值；commit/base 用 7-64 位十六进制，base 必须等于提交的 base_sha；与 patch 一起放到 refs。",
+    template, filename: "RECEIPT.md", kind,
+    required_fields: docLike
+      ? ["base", "branch", "commit", "logs"]
+      : ["base", "branch", "commit", "box", "fmt", "clippy", "tests", "logs"],
+    note: docLike
+      ? "文档单：fmt/clippy/tests 写 n/a 即可，不会被要求填测试数字；logs/artifacts 里写的路径必须随交付上传（refs 文件名或 zip 内条目），否则提交会被 422。"
+      : "把占位符替换成实际值；commit/base 用 7-64 位十六进制，base 必须等于提交的 base_sha；与 patch 一起放到 refs。logs/artifacts 里写的路径必须随交付上传，否则提交会被 422。",
     use: {
       submit: { method: "POST", path: `/p/${project}/submissions` },
       skill: { method: "GET", path: "/skill#交付格式" },
@@ -3634,6 +3698,10 @@ async function resolveSubmissionTask(
  * S3：交付格式门。代码类必须同时有补丁与回执，报告类必须有正文；
  * 只按文件名判断，不读内容，避免 Worker 为校验再下载一遍大文件。
  */
+/** 文档/报告类交付：只要求正文，不要求补丁、不要求测试计数。 */
+const DOC_KINDS = new Set(["doc", "docs", "document", "report"]);
+const isDocKind = (v: unknown) => DOC_KINDS.has(String(v ?? "").trim().toLowerCase());
+
 function deliveryFormatMissing(kindRaw: unknown, refs: NormalizedRef[]): string[] {
   const kind = String(kindRaw ?? "patch").trim().toLowerCase();
   const base = (r: NormalizedRef) =>
@@ -3641,9 +3709,9 @@ function deliveryFormatMissing(kindRaw: unknown, refs: NormalizedRef[]): string[
   const names = refs.map(base).filter(Boolean);
   const has = (re: RegExp) => names.some((n) => re.test(n));
 
-  if (kind === "report") {
-    const body = has(/\.(md|markdown|txt|pdf|html|docx)$/i)
-      || names.some((n) => /report|报告/.test(n));
+  if (isDocKind(kind)) {
+    const body = has(/\.(md|markdown|txt|pdf|html|docx|zip)$/i)
+      || names.some((n) => /report|报告|doc|manual|说明/.test(n));
     return body ? [] : ["report_body"];
   }
   if (kind === "patch" || kind === "bundle") {
@@ -3751,11 +3819,25 @@ function parseReceiptFields(text: string): Record<string, string> {
 }
 
 /** 回执必填字段：base/branch/commit/box/fmt/clippy/tests/logs。 */
-function validateReceiptText(text: string, baseSha: string): string[] {
+function validateReceiptText(
+  text: string, baseSha: string, opts: { kind?: string; testsApplicable?: boolean } = {}
+): string[] {
   const fields = parseReceiptFields(text);
-  const required = ["base", "branch", "commit", "box", "fmt", "clippy", "tests", "logs"];
+  const docLike = isDocKind(opts.kind ?? "patch");
+  // 文档单只需要交付身份与日志路径；fmt/clippy/tests 允许写 n/a。
+  const required = docLike
+    ? ["base", "branch", "commit", "logs"]
+    : ["base", "branch", "commit", "box", "fmt", "clippy", "tests", "logs"];
   const issues: string[] = [];
   for (const key of required) if (!fields[key]) issues.push(`receipt_field_missing:${key}`);
+  const na = (v?: string) => !v || /^(n\/?a|none|no|not[ _-]?applicable|不适用|-|—)$/i.test(String(v).trim());
+  if (!docLike) {
+    for (const key of ["fmt", "clippy"]) {
+      if (na(fields[key])) issues.push(`receipt_field_not_applicable:${key}`);
+    }
+    if (na(fields.tests) && opts.testsApplicable !== false)
+      issues.push("receipt_field_not_applicable:tests");
+  }
   if (fields.commit && !/^[a-f0-9]{7,64}$/i.test(fields.commit)) issues.push("receipt_commit_invalid");
   if (fields.base && !/^[a-f0-9]{7,64}$/i.test(fields.base)) issues.push("receipt_base_invalid");
   if (fields.base && /^[a-f0-9]{7,64}$/i.test(fields.base)) {
@@ -3764,6 +3846,85 @@ function validateReceiptText(text: string, baseSha: string): string[] {
     if (!(rb.startsWith(sb) || sb.startsWith(rb))) issues.push("receipt_base_mismatch");
   }
   return issues;
+}
+
+/** 回执里可能声明产物路径的字段：logs 是模板必填，其余为可选扩展。 */
+const RECEIPT_PATH_FIELDS = ["logs", "artifacts", "files", "deliverables", "evidence"];
+
+/** 从回执里抽出“像路径”的声明值；占位符与 n/a 不算。 */
+function receiptDeclaredPaths(text: string): string[] {
+  const fields = parseReceiptFields(text);
+  const out = new Set<string>();
+  for (const key of RECEIPT_PATH_FIELDS) {
+    const v = fields[key];
+    if (!v) continue;
+    for (const tok of String(v).split(/[,;，；、\s]+/)) {
+      const p = tok.replace(/^[`'"]+|[`'"]+$/g, "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+      if (!p || /^<.*>$/.test(p)) continue;
+      if (/^(n\/?a|none|no|not[_-]?applicable|不适用|无|-|—)$/i.test(p)) continue;
+      if (!/[./]/.test(p) || p.length > 200) continue;   // 只校验像路径的值
+      // 绝对路径（/…、~/…、C:/…）是机器本地证据，不属于交付包内容，不强制上传；
+      // 只校验相对路径（如 logs/audit.log），避免把「本机日志」误判成缺件。
+      if (/^([/\\]|~[/\\]|[A-Za-z]:[/\\])/.test(p)) continue;
+      out.add(p);
+    }
+  }
+  return [...out].slice(0, 40);
+}
+
+/** 只读 zip 中央目录拿条目名：不解压、不引入依赖，只为核对“包内有没有这个文件”。 */
+function zipEntryNames(buf: Uint8Array): string[] {
+  try {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let eocd = -1;
+    for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 66_000); i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) return [];
+    const count = dv.getUint16(eocd + 10, true);
+    let off = dv.getUint32(eocd + 16, true);
+    const names: string[] = [];
+    const td = new TextDecoder("utf-8");
+    for (let i = 0; i < count && off + 46 <= buf.byteLength; i++) {
+      if (dv.getUint32(off, true) !== 0x02014b50) break;
+      const nlen = dv.getUint16(off + 28, true);
+      const elen = dv.getUint16(off + 30, true);
+      const clen = dv.getUint16(off + 32, true);
+      if (nlen > 0 && off + 46 + nlen <= buf.byteLength)
+        names.push(td.decode(buf.subarray(off + 46, off + 46 + nlen)).replace(/\\/g, "/"));
+      off += 46 + nlen + elen + clen;
+    }
+    return names;
+  } catch { return []; }
+}
+
+/** 回执声称的产物必须真的在交付包里：refs 文件名命中，或 zip 条目命中。 */
+async function receiptArtifactsMissing(
+  env: Env, project: string, refs: NormalizedRef[], receiptText: string
+): Promise<string[]> {
+  const declared = receiptDeclaredPaths(receiptText);
+  if (!declared.length) return [];
+  const names = refs.map((r) => String(r.name ?? "").replace(/\\/g, "/").replace(/^\.\//, ""))
+    .filter(Boolean);
+  const hit = (p: string) => names.some((n) => n === p || n.endsWith("/" + p));
+  const pending = declared.filter((p) => !hit(p));
+  if (!pending.length) return [];
+  const entries = new Set<string>();
+  for (const r of refs) {
+    if (!String(r.name ?? "").toLowerCase().endsWith(".zip")) continue;
+    try {
+      const obj = await env.BLOBS.get(`p/${project}/artifacts/${r.sha256}`);
+      if (!obj || Number(obj.size ?? 0) > PATCH_MAX_BYTES) continue;
+      const buf = new Uint8Array(await obj.arrayBuffer());
+      for (const e of zipEntryNames(buf)) entries.add(e.replace(/^\.\//, ""));
+    } catch { /* 读不到 zip 时交给下面的缺失判定 */ }
+  }
+  const missing: string[] = [];
+  for (const p of pending) {
+    if ([...entries].some((e) => e === p || e.endsWith("/" + p))) continue;
+    missing.push(`receipt_path_missing:${p}`);
+  }
+  return missing;
 }
 
 /** S2：base 提交在远端仓库是否存在。配置 GITHUB_REPO 时启用；限流/网络不明时不误杀交付。 */
@@ -4394,13 +4555,18 @@ async function recordSubmissionApply(
 
 /** S2：读补丁/回执正文做交付门；不合格直接 422，不先收下再由管理侧拒。 */
 async function deliveryFormatContentMissing(
-  env: Env, project: string, kindRaw: unknown, refs: NormalizedRef[], baseSha: string
+  env: Env, project: string, kindRaw: unknown, refs: NormalizedRef[], baseSha: string,
+  checksRaw?: unknown
 ): Promise<string[]> {
   const kind = String(kindRaw ?? "patch").trim().toLowerCase();
-  if (kind !== "patch" && kind !== "bundle") return [];
+  const docLike = isDocKind(kind);
+  if (!docLike && kind !== "patch" && kind !== "bundle") return [];
+  const c: any = checksRaw && typeof checksRaw === "object" ? checksRaw : {};
+  const testsApplicable = !(c?.applicable === false
+    || (c?.tests && typeof c.tests === "object" && c.tests.applicable === false));
   const pick = (re: RegExp, fallback?: (n: string) => boolean) =>
     refs.find((r) => re.test(refBaseName(r)) || (fallback ? fallback(refBaseName(r)) : false));
-  const patchRef = pick(/\.(patch|diff)$/i, (n) => /patch|diff/.test(n));
+  const patchRef = docLike ? undefined : pick(/\.(patch|diff)$/i, (n) => /patch|diff/.test(n));
   const receiptRef = pick(/(^|[-_.])(receipt|回执)([-_.]|$)/i,
                           (n) => n.startsWith("receipt") || n.startsWith("回执"));
   const issues: string[] = [];
@@ -4415,8 +4581,8 @@ async function deliveryFormatContentMissing(
       return null;
     }
   };
-  if (!patchRef) issues.push("patch_file");
-  if (!receiptRef) issues.push("receipt_file");
+  if (!docLike && !patchRef) issues.push("patch_file");
+  if (!docLike && !receiptRef) issues.push("receipt_file");
   const patchText = patchRef ? await read(patchRef, "patch") : null;
   if (patchText) {
     const bad = validatePatchText(patchText);
@@ -4425,16 +4591,29 @@ async function deliveryFormatContentMissing(
     if (exists === false) issues.push("base_sha_not_remote");
   }
   const receiptText = receiptRef ? await read(receiptRef, "receipt") : null;
-  if (receiptText) issues.push(...validateReceiptText(receiptText, baseSha));
+  if (receiptText) {
+    issues.push(...validateReceiptText(receiptText, baseSha, { kind, testsApplicable }));
+    // 回执声称的产物路径（logs:/artifacts:）必须真的在交付包里，缺 logs/audit.log 这类
+    // 在提交时就被 422 拦住，不能等管理侧事后点名。
+    issues.push(...await receiptArtifactsMissing(env, project, refs, receiptText));
+  }
   return [...new Set(issues)];
 }
 
 /** R2：代码类交付的自测计数必须结构化，不能只写 built=true。 */
 function deliveryChecksMissing(kindRaw: unknown, checksRaw: unknown): string[] {
   const kind = String(kindRaw ?? "patch").trim().toLowerCase();
+  if (isDocKind(kind)) return [];                 // 文档单不该被逼填测试数字
   if (kind !== "patch" && kind !== "bundle") return [];
   const c: any = checksRaw && typeof checksRaw === "object" ? checksRaw : {};
   const nums = (o: any) => Number.isFinite(Number(o?.passed)) && Number.isFinite(Number(o?.failed));
+  // 不适用也要能明说：tests:{applicable:false,reason} / tests:"n/a" / applicable:false
+  const na = (v: any) => /^(n\/?a|none|no|not[ _-]?applicable|不适用|-|—)$/i.test(String(v ?? "").trim());
+  if (c.applicable === false) return [];
+  if (c.tests && typeof c.tests === "object" && c.tests.applicable === false) return [];
+  if (c.tests && typeof c.tests === "object" && na(c.tests.status)) return [];
+  if (na(c.tests)) return [];
+  if (Array.isArray(c.suites) && c.suites.length === 0 && c.tests?.applicable === false) return [];
   if (nums(c.tests) || nums(c)) return [];
   const suites = c.suites;
   if (Array.isArray(suites) && suites.length > 0
@@ -4448,7 +4627,7 @@ function deliveryFormatError(project: string, kind: string, missing: string[]) {
     patch_file: "*.patch 或 *.diff（代码补丁）",
     receipt_file: "RECEIPT.md 或 *-receipt.*（执行回执）",
     report_body: "*.md / *.txt / *.pdf（报告正文）",
-    checks_tests: 'checks 里带 {"tests":{"passed":N,"failed":M}} 或 suites[]',
+    checks_tests: 'checks 里带 {"tests":{"passed":N,"failed":M}} 或 suites[]；文档单用 kind=doc，或声明 {"tests":{"applicable":false,"reason":"..."}}',
     patch_content_invalid: "合法 unified diff：文件头、@@ hunk 头、hunk 行数完整",
     patch_header_missing: "补丁需含 diff --git 或 ---/+++ 文件头",
     patch_file_header_missing: "补丁需至少一个文件头",
@@ -4463,6 +4642,8 @@ function deliveryFormatError(project: string, kind: string, missing: string[]) {
     receipt_base_invalid: "receipt.base 只能是 7–64 位十六进制，行尾不要写注解；注解另起一行用 # 开头",
     receipt_base_mismatch: "receipt.base 必须与提交的 base_sha 一致",
     base_sha_not_remote: "base_sha 必须存在于配置的远端仓库（可通过 GITHUB_REPO 配置）",
+    receipt_path_missing: "回执 logs/artifacts 里的相对路径必须随交付上传（refs 文件名或 zip 内条目能对上）；机器本地证据请写绝对路径或说明，别写相对路径",
+    receipt_field_not_applicable: "代码交付的 fmt/clippy/tests 必须是真实结论；文档单请用 kind=doc，或在 checks 里声明 tests:{applicable:false}",
   };
   const codeOf = (m: string) => m.split(":")[0];
   return json({ error: "delivery_format_incomplete", kind,
@@ -4470,6 +4651,8 @@ function deliveryFormatError(project: string, kind: string, missing: string[]) {
                 retryable: false,
                 example: { kind: "patch", refs: ["<sha256>:patch.diff", "<sha256>:RECEIPT.md"],
                            checks: { tests: { passed: 0, failed: 0 } } },
+                doc_example: { kind: "doc", refs: ["<sha256>:docs/xxx.md", "<sha256>:RECEIPT.md"],
+                               checks: { tests: { applicable: false, reason: "doc-only" } } },
                 hint: "按 required 逐项补齐后重新提交；这是格式门，原样重试不会通过。",
                 use: {
                   receipt_template: { method: "GET", path: `/p/${project}/receipt-template` },
@@ -4631,11 +4814,12 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
   if (bind.error) return bind.error;
   const missing = deliveryFormatMissing(kind, norm.refs).concat(deliveryChecksMissing(kind, b.checks));
   if (missing.length) return deliveryFormatError(project, kind, missing);
-  const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha));
+  const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha), b.checks);
   if (contentMissing.length) return deliveryFormatError(project, kind, contentMissing);
   const taskId = bind.taskId;
   const crossTaskRevision = rev.crossTask === true;
   const now = Date.now();
+  const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
   const res = await env.DB.prepare(
     `INSERT OR IGNORE INTO submissions
      (project, submission_id, agent_id, task_id, task_assignee, overtake, overtake_reason,
@@ -4660,12 +4844,26 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
       hint: "这个 submission_id 已撤回归档，重试不能复活它；换新 ID 重新交付，或先 GET submissions 查看状态。",
       use: { method: "POST", path: `/p/${project}/submissions`, body_template: { submission_id: "sub-<new-id>" } },
     });
+    // 幂等重试也要把 want_next 走完：否则网络重试会让「交完领下一件」静默失效。
+    const retryTaskId = String(old?.task_id ?? taskId ?? "");
+    const report2 = await inlineReportAfterSubmission(stub, project, agentId, sid, retryTaskId,
+                                                      String(b.title ?? ""), b.report);
+    const auto2 = await autoNextAfterSubmission(stub, project, agentId, sid, retryTaskId,
+                                                b.want_next === true);
     return json({ submission_id: sid, state: old?.state ?? "delivered", review_state: old?.review_state ?? "pending",
-                  deduped: true, seq: null, task_id: old?.task_id ?? taskId,
+                  deduped: true, seq: null, task_id: retryTaskId,
                   task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, auto_bound: bind.autoBound,
                   revision_of: rev.row?.submission_id ?? null,
                   revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
-                  next: submissionNext(project, sid, old?.task_id ?? taskId, old?.state ?? "delivered") });
+                  report: report2?.report_id ? { report_id: report2.report_id, seq: report2.seq ?? null } : null,
+                  report_error: report2?.error ?? null,
+                  want_next: b.want_next === true, auto_release: auto2.auto_release ?? null,
+                  next_task: auto2.next_task ?? null,
+                  next_directive: auto2.next_directive ?? continueDirective(auto2.next_task ?? null, project, auto2.next_error ?? null),
+                  claim_id: auto2.claim_id ?? null,
+                  claim_expires_at: auto2.claim_expires_at ?? null,
+                  next_error: auto2.next_error ?? null, next_source: auto2.next_source ?? null,
+                  next: submissionNext(project, sid, retryTaskId, old?.state ?? "delivered") });
   }
 
   if (rev.row?.submission_id) {
@@ -4674,7 +4872,6 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
         WHERE project = ? AND submission_id = ? AND superseded_by IS NULL`
     ).bind(sid, project, rev.row.submission_id).run();
   }
-  const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
   const seqRes = await stub.fetch(new Request("https://do/publish", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ project, sender: agentId, topic: "artifact", kind,
@@ -4687,12 +4884,26 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
                            dedupe_key: `sub:${sid}` }),
   }));
   const seq = await seqRes.json<any>().catch(() => ({}));
+  // want_next 在 agent 通道此前被漏掉（只有 /x/admin 通道实现），
+  // 结果节点交付后永远拿不到下一件 —— ISS-MX1KUATV-9B0035 的直接原因。
+  const report = await inlineReportAfterSubmission(stub, project, agentId, sid, taskId,
+                                                   String(b.title ?? ""), b.report);
+  const auto = await autoNextAfterSubmission(stub, project, agentId, sid, taskId,
+                                             b.want_next === true);
   return json({ submission_id: sid, state: "delivered", review_state: "pending", task_id: taskId,
                 task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, auto_bound: bind.autoBound,
                 revision_of: rev.row?.submission_id ?? null,
                 revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
                 base_sha: b.base_sha,
                 apply_state: "unknown", seq: seq.seq ?? null,
+                report: report?.report_id ? { report_id: report.report_id, seq: report.seq ?? null } : null,
+                report_error: report?.error ?? null,
+                want_next: b.want_next === true, auto_release: auto.auto_release ?? null,
+                next_task: auto.next_task ?? null,
+                next_directive: auto.next_directive ?? continueDirective(auto.next_task ?? null, project, auto.next_error ?? null),
+                claim_id: auto.claim_id ?? null,
+                claim_expires_at: auto.claim_expires_at ?? null,
+                next_error: auto.next_error ?? null, next_source: auto.next_source ?? null,
                 next: submissionNext(project, sid, taskId, "delivered") });
 }
 

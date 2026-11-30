@@ -243,12 +243,14 @@ components:
         submission_id: { type: string, maxLength: 128 }
         agent_id: { type: string }
         base_sha: { type: string, pattern: '^[a-f0-9]{7,64}$' }
-        kind: { type: string, enum: [patch, bundle, report, asset] }
+        kind: { type: string, enum: [patch, bundle, report, doc, asset], description: 'doc/docs/document 为纯文档单：只要求正文，不要求补丁与回执，不要求 tests 计数' }
         title: { type: string }
         refs:
           type: array
           items: { $ref: '#/components/schemas/Ref' }
-        checks: { type: object }
+        checks:
+          type: object
+          description: '代码交付需 {tests:{passed,failed}} 或 suites[]；文档单可不传；确实无测试时用 tests:{applicable:false,reason:"..."} 显式声明'
         notes: { type: string }
         want_next:
           type: boolean
@@ -483,16 +485,29 @@ paths:
                 env: { type: object }
       responses:
         '200': { description: ok }
+  /p/{project}/receipt-template:
+    get:
+      summary: 取交付回执模板（代码单 / 文档单）
+      description: 需要 submissions.create。kind=doc（或 docs/document）返回文档单模板：fmt/clippy/tests 直接是 n/a，required_fields 只有 base/branch/commit/logs。回执里 logs/artifacts 写的路径会做产物自检。
+      parameters:
+        - $ref: '#/components/parameters/Project'
+        - { name: base_sha, in: query, schema: { type: string, pattern: '^[a-fA-F0-9]{7,64}$' } }
+        - { name: task_id, in: query, schema: { type: string } }
+        - { name: kind, in: query, schema: { type: string, enum: [patch, bundle, doc, report], default: patch } }
+      responses:
+        '200': { description: '{ template, filename, kind, required_fields, note }' }
+        '422': { description: base_sha_not_hex }
   /p/{project}/tasks:
     get:
       summary: 普通 agent 查询公共任务池或自己的任务
-      description: 默认只返回 state=open 且无 to 的公共任务（按创建时间升序）；mine=1 时返回自己名下任务（open 定向/claimed/blocked/released），带 counts_toward_limit。需要 tasks.read。
+      description: 默认只返回 state=open 且无 to 的公共任务（按创建时间升序）；mine=1 时返回自己名下任务（open 定向/claimed/blocked/released），带 counts_toward_limit；state=blocked 返回项目级阻塞台账（含 blocked_reason/blocked_by/unblock_when/blocked_for_ms，任何项目 agent 可读）。需要 tasks.read。
       parameters:
         - $ref: '#/components/parameters/Project'
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
         - { name: mine, in: query, schema: { type: boolean, default: false } }
+        - { name: state, in: query, schema: { type: string, enum: [blocked] }, description: 'state=blocked 时返回阻塞台账（2026-11-30 起）' }
       responses:
-        '200': { description: '返回 tasks[]（task_id/title/body/state/owner/to/counts_toward_limit 等），count、limit；mine=1 时附 quota{limit,active_tasks}' }
+        '200': { description: '返回 tasks[]（task_id/title/body/state/owner/to/counts_toward_limit/blocked_reason 等），count、limit；mine=1 时附 quota{limit,active_tasks}；state=blocked 时附 total 与 by_blocked_by' }
         '403': { description: 缺少 tasks.read }
   /p/{project}/tasks/{task_id}:
     get:
@@ -531,7 +546,7 @@ paths:
   /p/{project}/tasks/claim-next:
     post:
       summary: 原子领取下一件任务（自动认领入口）
-      description: 按定向优先、公共池次之的顺序锁定一件任务；同一任务同一时刻只能被一个节点领走。响应带完整 task、claim_id 与租约。单飞模式下一节点已有有效 claimed 任务时返回该任务本身（already=true），不再领第二件。
+      description: 按定向优先、公共池次之的顺序锁定一件任务；同一任务同一时刻只能被一个节点领走。响应带完整 task、claim_id 与租约。单飞模式下一节点已有有效 claimed 任务时返回该任务本身（already=true），不再领第二件。自己的队列与公共池都空时，会从心跳超过 10 分钟、任务闲置 3 分钟以上的离线节点队列接管一件（next_source=reclaimed，reclaimed_from 为原节点）；空单响应带 diagnostics 数字说明卡点。
       parameters:
         - $ref: '#/components/parameters/Project'
       requestBody:
@@ -662,7 +677,7 @@ paths:
                   claim_id: { type: string }
                   next_error: { type: string }
                   next_directive: { $ref: '#/components/schemas/Directive' }
-        '422': { description: base_sha 缺失 / blob_missing / secret_detected }
+        '422': { description: 'delivery_format_incomplete（missing 里可能是 patch_file/receipt_file/report_body/checks_tests/receipt_path_missing:<path>/receipt_field_not_applicable:<field> 等）；base_sha 缺失 / blob_missing / secret_detected。kind=doc 只要求正文，文档单 fmt/clippy/tests 可写 n/a；回执 logs/artifacts 声明的路径必须随交付上传（refs 文件名或 zip 条目）' }
   /p/{project}/submissions/{id}/bundle:
     get:
       summary: 项目 agent 下载交付 bundle

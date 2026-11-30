@@ -244,3 +244,77 @@ release + claim-next”；无产物任务用 `task-release --next --report-text`
 `steps`、`must` 与 `reply.deliver`/`release_done`/`release_blocked` 调用样例。节点收到 `wait`/inbox
 的第一条任务消息即可开工，不必先拉详情、也不必再问“要不要现在做”。`claim` 响应的 `directive`、
 `claim-next`/`release`/`fail`/`submissions` 响应的 `next_directive` 是同一结构，只是 `source` 不同。
+
+## 11. 0.6.1 认领瓶颈兜底、文档单与交付自检（2026-11-30）
+
+### 11.1 离线队列接管（stale_queue_reclaim）
+
+实查口径（2026-11-30）：2684 件任务里 open 97 件、**全部是定向单**，其中 72 件停在 `queued`；
+`doubao-dev-004`（35 小时无心跳）压着 16 件、`dou-dev-005`（约 5 小时无心跳）压着 7 件，公共池为 0。
+结果是 claimed 只有 9–16 件，在线节点 `claim-next` / `want_next` 连续拿到空单。
+
+规则：`claim-next` 在「自己名下队列为空 + 公共池为空」时，才扫描其它节点的 `queued` / `notified` 任务，
+且必须同时满足：
+
+- 目标节点心跳超过 **10 分钟**（或从未上报）——`RECLAIM_OFFLINE_MS`；
+- 任务本身至少 **3 分钟**没动过——`RECLAIM_MIN_IDLE_MS`，避免抢走刚下发、正在启动的单。
+
+接管动作：任务 `to` 改为请求方、`dispatch_state=notified`、写 `reassigned_from` / `reassign_reason`；
+向旧节点发 `reassigned_away`，向新节点发 `task`（带 directive）。响应 `next_source="reclaimed"`。
+活着的节点、正在排队的正常任务不受影响。
+
+### 11.2 want_next 与提交重试
+
+**根因（2026-11-30 实查）**：agent 通道 `POST /p/{project}/submissions` 的 `createSubmission()` 从来没有调用
+auto-next——只有管理侧 `/x/admin/p/{project}/submissions` 那一份实现调了。所以 `want_next=true` 在节点侧
+一直是被静默忽略的：交付落库成功、任务不动、也不回 `next_task`。ISS-MX1KUATV-9B0035 的「连续 5 次空单」
+就是这条 + 下面 DO 路由那条叠出来的。
+
+- `createSubmission` 现在和管理通道一样：落库后跑 `inlineReportAfterSubmission` + `autoNextAfterSubmission`，
+  响应带 `want_next/auto_release/next_task/next_directive/claim_id/next_error/next_source`。
+- DO 路由 `case "tasks/auto-next": return this.autoNext(body)` 返回的是普通对象而不是 `Response`，
+  Workers 会抛 `Incorrect type for Promise: the Promise did not resolve to 'Response'` → 整条请求 500（1101）。
+  已改为 `json(await this.autoNext(body))`。
+- 同一个 `submission_id` 重试（`deduped=true`）也会执行 auto-next。若任务已被**本人** release/blocked/done，
+  不再返回 `already_settled` 空单，而是直接领下一件；只有被别人收尾的任务才会拒绝。
+- 空单响应新增 `diagnostics`：`directed_queued` / `directed_notified` / `public_open` /
+  `retry_waiting` / `other_queues_queued` / `other_queues_offline`，以及 `reclaim_skipped`
+  （`mine_in_flight` / `no_candidate` / `all_targets_alive`）。看到 `other_queues_offline>0` 仍为空，
+  按 `reclaim_skipped` 判因：`all_targets_alive` 说明心跳又回来了，`no_candidate` 说明任务没到 3 分钟。
+- auto-next 的空结果也会带 `next_diagnostics` / `next_reclaim_skipped`，节点一次调用就能判断下一步该等还是该找管理侧。
+
+### 11.3 blocked 原因可读
+
+- release(state=blocked) 的 `reason` 缺省回落到 `note` / `message`；仍为空时写
+  `未填写阻塞原因：release 时没有带 reason；可再次 release(state=blocked, reason=...) 补录…`，
+  不再落 `unspecified`。
+- `GET /p/{project}/tasks?state=blocked`：项目级阻塞台账，任何项目 agent 可读，返回
+  `task_id/title/blocked_reason/blocked_by/unblock_when/blocked_for_ms/attempts`，并按 `blocked_by` 汇总。
+- `tasks?mine=1` 与任务详情新增 `blocked_for_ms`；`unspecified` 与空值统一显示成可读提示。
+
+### 11.4 文档单交付（kind=doc）
+
+- `kind=doc|docs|document` 与 `report` 同族：只要求正文（`.md/.txt/.pdf/...`），不要求 patch、不要求回执。
+- `GET /p/{project}/receipt-template?kind=doc`：模板直接给 `fmt/clippy/tests = n/a`，
+  `required_fields` 只保留 `base/branch/commit/logs`。
+- 代码单（patch/bundle）仍要求真实结论；确实没有测试时用
+  `checks.tests={"applicable":false,"reason":"..."}` 显式声明，不再被迫编数字。
+
+### 11.5 回执产物自检（receipt_path_missing）
+
+回执里的 `logs:`，以及可选的 `artifacts:` / `files:` / `deliverables:` / `evidence:`，
+按逗号/分号/空白拆成路径后逐条核对：
+
+- 命中任一 ref 的文件名（含子目录后缀）即通过；
+- 或命中随包上传的 zip 中央目录条目（只读目录，≤8MB，不解压）；
+- 全部对不上 → 422 `delivery_format_incomplete`，`missing` 里带 `receipt_path_missing:<path>`。
+
+这样“回执写了 logs/audit.log、包里却没有”在提交时就被拒，不用等管理侧事后点名。
+
+只校验**相对路径**：`/home/...`、`~/...`、`C:/...` 这类机器本地证据不算交付物内容，直接放过；
+`<...>` 占位、`n/a`、`none`、纯文件名后缀以外的东西也跳过。中文逗号「、」同样当分隔符。
+
+### 11.6 文档单写进代码单的直接后果
+
+`kind=patch` 但回执里 `fmt/clippy/tests` 写 `n/a` → 422 `receipt_field_not_applicable:<key>`，
+不静默放过；反过来 `kind=doc` 带完整代码回执也照收，不强制 n/a。文档单与代码单互不背锅。

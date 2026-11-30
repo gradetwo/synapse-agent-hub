@@ -279,6 +279,7 @@ Get-Content .\patch.diff -Raw | & $BIN win-send --stdin
 ```
 
 `base_sha` 必须 7-64 位合法 hex；代码类交付必须同时带补丁与回执，否则服务端 422；token 不进产物。
+纯文档单用 `--kind doc`（`fmt/clippy/tests` 写 `n/a`，不编测试数字）；回执 `logs:`/`artifacts:` 的路径必须随包上传，缺了会 422 `receipt_path_missing`。
 
 ## 处理纪律
 
