@@ -3691,6 +3691,47 @@ export class ProjectRoom implements DurableObject {
     return { released };
   }
 
+  /** 节点自报 idle、active_task_id 为空，却还挂着 claim —— 典型是客户端重启/丢上下文。
+   *  这种 claim 的租约靠心跳一直续，永远等不到过期，窗口节点却因此少一个槽位。
+   *  处理成「重新下发」而不是收回公共池：任务仍归原节点，只是让它重新 claim 一遍。 */
+  private async releaseOrphanClaims(now: number) {
+    const minMs = Math.max(60_000, Number((this.env as any).ORPHAN_IDLE_MS ?? 30 * 60_000));
+    const tasks = await this.listRawTasks();
+    let released = 0;
+    for (const t of tasks) {
+      if (!t || t.state !== "claimed" || !t.owner) continue;
+      if (Number(t.pending_submissions ?? 0) > 0) continue;
+      if (now - Number(t.claimed_at ?? t.updated_at ?? now) < minMs) continue;
+      const rec: any = await this.st.get(`agent:${t.owner}`).catch(() => null);
+      const hb = Number(rec?.last_hb_ms ?? 0);
+      if (!hb || now - hb > RECLAIM_OFFLINE_MS) continue;      // 离线归 releaseDeadOwnerClaims 管
+      const s: any = rec?.surface ?? {};
+      if (String(s.state ?? "") !== "idle" || s.active_task_id) continue;
+      if (!["window", "tmux"].includes(String(s.kind ?? ""))) continue;   // 只信交互节点的自报
+      const claimKey = String(t.claim_id ?? "");
+      if (claimKey && String(t.orphan_released_claim ?? "") === claimKey) continue;  // 同一 claim 只重发一次
+      const id = String(t.task_id ?? t.id ?? "");
+      const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
+        dispatch_state: "notified", notified_at: now,
+        orphan_released_at: now, orphan_released_claim: claimKey,
+        release_reason: "owner_idle_no_active：节点自报 idle 且 active_task_id 为空，claim 未在执行，已重新下发" };
+      await this.st.put(`task:${id}`, draft);
+      try {
+        await this.append({ project: String((t as any).project ?? this.projectName()),
+          sender: "system", topic: "task", kind: "task", to: String(t.owner),
+          payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
+                     redispatch: true, reason: "orphan_claim",
+                     message: "你名下这单在服务端是 claimed，但你的 surface 自报 idle、没有 active_task_id，"
+                       + "已重新下发；请重新 claim 后继续，或 release(state=open)。",
+                     directive: taskDirective(t, String((t as any).project ?? this.projectName()),
+                                              { source: "redispatch" }) },
+          dedupe_key: `orphan:${id}:${claimKey}:${now}` });
+      } catch (e: any) { console.warn("orphan redispatch failed", e?.message ?? e); }
+      released++;
+    }
+    return { released };
+  }
+
   /** 活着但长时间不动的 claimed 任务：只提醒，不自动收回（可能真在跑长任务）。
    *  4 小时起每 2 小时提醒一次，最多 3 次，并给管理侧一条 alert。 */
   private async pingStalledClaims(now: number) {
@@ -3820,6 +3861,10 @@ export class ProjectRoom implements DurableObject {
       console.warn("dead owner release failed", e?.message ?? e);
       return { released: 0 };
     });
+    const orphan = await this.releaseOrphanClaims(now).catch((e: any) => {
+      console.warn("orphan claim release failed", e?.message ?? e);
+      return { released: 0 };
+    });
     const stalled = await this.pingStalledClaims(now).catch(() => ({ pinged: 0 }));
     const balance = await this.rebalanceOfflineQueues(now).catch((e: any) => {
       console.warn("rebalance failed", e?.message ?? e);
@@ -3830,7 +3875,7 @@ export class ProjectRoom implements DurableObject {
     // 兜底：alarm 没触发时，每分钟 cron 也把 webhook 重试队列推一遍。
     const webhook = await this.flushWebhooks();
     const retry = await this.processRetries();
-    return json({ ok: true, reclaimed, dead_owner: deadOwner, stalled,
+    return json({ ok: true, reclaimed, dead_owner: deadOwner, orphan, stalled,
                   rebalanced: balance, webhook, retry, ...idle });
   }
 }

@@ -350,3 +350,27 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 
 `kind=patch` 但回执里 `fmt/clippy/tests` 写 `n/a` → 422 `receipt_field_not_applicable:<key>`，
 不静默放过；反过来 `kind=doc` 带完整代码回执也照收，不强制 n/a。文档单与代码单互不背锅。
+
+### 11.9 孤儿 claim：节点自报 idle 却还挂着 claim（2026-11-30 追加）
+
+实查又发现第三种僵尸，比 A/B 更隐蔽：**owner 心跳正常、surface 明确自报 `state=idle`、
+`active_task_id` 为空，但 hub 里这单还是 claimed**。典型来源是客户端重启/换了进程，旧 claim 没释放；
+心跳仍在续租，于是永远等不到过期，窗口节点平白少一个槽位。
+（T-FIX-1124 挂 31h、T-FIX-1022 挂 21h，对应节点都是 idle。）
+
+`cron/tick` 新增 `releaseOrphanClaims`：
+
+- 只认交互节点（`surface.kind` 为 `window`/`tmux`）的自报，headless 节点不回写 `active_task_id`，不参与；
+- claimed 超过 30 分钟（`ORPHAN_IDLE_MS` 可覆盖）、无待取交付、owner 心跳 <10 分钟、
+  `surface.state=idle` 且 `active_task_id` 为空；
+- **不收回公共池**，只把任务退回 `open` 并保留 `to`，写 `release_reason=owner_idle_no_active：...`，
+  立刻给原节点重发 `task` 事件（`redispatch=true, reason=orphan_claim`），让它重新 claim；
+- 同一个 `claim_id` 只重发一次（`orphan_released_claim` 去重），避免节点一直 idle 时每分钟刷事件。
+
+这样处理不改变任务归属，只是把「节点已经不干了但占着坑」的状态纠正回来；节点要么重新 claim 继续干，
+要么显式 `release(state=open)`。tick 返回体带 `orphan:{released}`。
+
+**部署注意（踩过的坑）**：Durable Object 的代码更新默认是 deferred 策略，活跃实例最多可以继续跑旧代码
+5 分钟（Cloudflare 2026-10-30 变更）；本项目每分钟 cron 都会唤醒 DO，所以部署后短时间内
+`/ver` 已经是新 build、DO 里还是旧逻辑。验证新逻辑必须看**新字段/新行为**（如 `orphan`），
+或者用 `wrangler versions deploy <VERSION>@100% --durable-objects-code-update-mode immediate` 立刻生效。
