@@ -122,7 +122,7 @@ Invoke-RestMethod -Uri "$ENDPOINT/p/<PROJECT>/wsstat" -Headers @{ Authorization 
    配置落在 `~/.synapse-agent/config.json` 的 `window_conversation` 字段。
 3. 优先级：命令行 `--conversation` / `--window-conversation` > `config.json` 的 `window_conversation` > 环境变量 `SYNAPSE_WINDOW_CONVERSATION`。
 
-`run --window 1` 和 `win-send` 在注入前都会先确认当前活动会话标题包含该标记。若当前不是目标会话，客户端会从左侧会话列表查找 name 含标记、class 含 `conversation-item` 的项，点击切换，并等活动 Document 标题变成目标会话后才继续；找不到或切换失败时返回错误、保留 WAL、不 ACK，**绝不把消息投进主对话或其它会话**。
+`run --window 1` 和 `win-send` 在注入前都会先确认当前活动会话标题包含该标记。若当前不是目标会话，豆包会从左侧会话列表查找 name 含标记、class 含 `conversation-item` 的项并点击切换；WorkBuddy 新 Electron 不暴露该项，会改用顶部横幅判定 + 左侧 30% 几何兜底。切换后都要等活动标题变成目标会话才继续；找不到或切换失败时返回错误、保留 WAL、不 ACK，**绝不把消息投进主对话或其它会话**。
 
 因此每次重命名会话后必须同步改 `window_conversation`；换会话执行时先把标记设好并 `win-config --conversation` 写一次。`init` 会重写 `config.json`；用 `install.ps1` 重装会保留并恢复旧设置，直接执行 `init` 则要重新执行这条设置。
 
@@ -135,7 +135,7 @@ Invoke-RestMethod -Uri "$ENDPOINT/p/<PROJECT>/wsstat" -Headers @{ Authorization 
 & $BIN wait             # 或只处理一条：输出一行消息 JSON 并自动 ack；wait 不投窗口
 ```
 
-`run` 不带 `--window 1` 时只收件/ACK，不会进窗口；这是新版默认，避免普通 `win-config` 用户误注入。`--window 1` 会先把目标会话切到 `window_conversation`（例如 `◆dou-win-133`），再把发给本 agent 的定向消息和 `to=null` 的项目广播（`task_notice` 除外）格式化成 `[Synapse #seq] 标题/正文`，粘贴进 `window_app` 并自动回车。会话切换失败或窗口没开、切走、输入框暂时找不到时，消息留在本地 WAL、不 ACK，主线程每 5 秒重试；恢复后补发，不要手动清游标或重装。
+`run` 不带 `--window 1` 时只收件/ACK，不会进窗口；这是新版默认，避免普通 `win-config` 用户误注入。`--window 1` 会先把目标会话切到 `window_conversation`（例如 `◆dou-win-133`），再把发给本 agent 的定向消息和 `to=null` 的项目广播（`task_notice` 除外）格式化成 `[Synapse #seq] 标题/正文`，粘贴进 `window_app` 并自动回车。会话切换失败或窗口没开、切走、输入框暂时找不到时，消息留在本地 WAL、不 ACK，按 5s→10s→…→300s 指数退避重试；同一条消息连续失败 8 次会停住（保留 WAL、不 ACK），先用 `win-probe` 体检，修好窗口后执行 `retry-reset --seq <n>` 或修好窗口等下一轮恢复；不要手动清游标或重装。
 
 如果本机没有可投窗口、或不想自动回车，不要加 `--window 1`；用 `win-send --enter 0` 手动填入。config 的 `window_forward:true` 等价，但官方安装脚本重装时会重写 config（只保留并恢复 `window_app` / `window_conversation`，不保留 `window_forward`），所以常驻启动脚本里写 `--window 1` 最稳：
 

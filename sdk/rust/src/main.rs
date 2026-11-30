@@ -123,7 +123,228 @@ fn delivery_health_payload() -> Value {
         "last_ok_ms": last_ok,
         "last_error": last_error,
         "consecutive_failures": fails,
+        "retry_tracked": SURFACE_RETRY_TRACKED.load(Ordering::Relaxed),
+        "retry_halted": SURFACE_RETRY_HALTED.load(Ordering::Relaxed),
     })
+}
+
+/// 最近一次投递失败的原始原因（投递函数只回 bool，原因在全局错误槽里）。
+fn current_delivery_error() -> String {
+    DELIVERY_LAST_ERROR.get_or_init(|| Mutex::new(String::new()))
+        .lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+// 投递失败重试预算：见 ISS-MWTYXE8O-22919B / ISS-MX06WY95-496959。
+//
+// 旧行为：投递失败后每条空闲轮询都重试一次（实测约 5 秒一轮），既没有退避也没有上限。
+// 一次 composer 失焦就足以让同一条任务正文在失败循环里被反复粘贴、长期送不到，
+// 只能靠外部看门狗置 window-mode.off 才停下。
+//
+// 新行为：按 seq 记账。失败后 5s → 10s → 20s … 指数退避（上限 300s）；
+// 连续失败到 SURFACE_RETRY_MAX_ATTEMPTS 后停住（halted）：保留 WAL、不 ACK、
+// 响亮写日志和 status/心跳状态，等人工 `retry-reset` 或修好窗口后恢复。
+// 成功一条即清掉该 seq 的账，正常投递不受影响。
+const SURFACE_RETRY_BASE_MS: u64 = 5_000;
+const SURFACE_RETRY_MAX_DELAY_MS: u64 = 300_000;
+const SURFACE_RETRY_MAX_ATTEMPTS: u32 = 8;
+const SURFACE_RETRY_FILE: &str = "surface-retry.json";
+
+static SURFACE_RETRY_HALTED: AtomicU64 = AtomicU64::new(0);
+static SURFACE_RETRY_TRACKED: AtomicU64 = AtomicU64::new(0);
+
+/// 日志里只放一行短错误：投递错误常带整段 UIA 信息，刷屏会把关键行挤掉。
+fn short_err(s: &str) -> String {
+    let line = s.lines().next().unwrap_or("").trim();
+    line.chars().take(200).collect()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SurfaceRetryEntry {
+    attempts: u32,
+    next_at_ms: u64,
+    halted: bool,
+    last_error: String,
+    halted_at_ms: u64,
+}
+
+/// 一条消息（按 seq）的投递重试预算。落盘在状态目录，重启后仍然有效——
+/// “停住等人工”不能因为进程重启就静默变成“再试一次”。
+#[derive(Debug, Default)]
+struct SurfaceRetryBook {
+    dir: PathBuf,
+    entries: HashMap<u64, SurfaceRetryEntry>,
+    /// halted 只响亮提示一次，避免每个轮询 tick 都刷一遍同样的日志。
+    announced: HashMap<u64, bool>,
+}
+
+impl SurfaceRetryBook {
+    fn parse_entries(v: &Value) -> HashMap<u64, SurfaceRetryEntry> {
+        let mut out = HashMap::new();
+        if let Some(map) = v["entries"].as_object() {
+            for (k, e) in map {
+                let Ok(seq) = k.parse::<u64>() else { continue };
+                out.insert(seq, SurfaceRetryEntry {
+                    attempts: e["attempts"].as_u64().unwrap_or(0) as u32,
+                    next_at_ms: e["next_at_ms"].as_u64().unwrap_or(0),
+                    halted: e["halted"].as_bool().unwrap_or(false),
+                    last_error: e["last_error"].as_str().unwrap_or("").to_string(),
+                    halted_at_ms: e["halted_at_ms"].as_u64().unwrap_or(0),
+                });
+            }
+        }
+        out
+    }
+
+    fn load(dir: &Path) -> Self {
+        let mut book = SurfaceRetryBook {
+            dir: dir.to_path_buf(), entries: HashMap::new(), announced: HashMap::new(),
+        };
+        let path = dir.join(SURFACE_RETRY_FILE);
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                book.entries = Self::parse_entries(&v);
+            } else {
+                eprintln!("[retry] {} 解析失败，按无记录处理", path.display());
+            }
+        }
+        for (seq, e) in book.entries.clone() {
+            if e.halted {
+                eprintln!("[retry] seq={seq} 上次已停住（连续 {} 次失败）：{}；WAL 保留、未 ACK，\
+需人工 `synapse-agent retry-reset --seq {seq}` 或修好窗口后重试",
+                          e.attempts, short_err(&e.last_error));
+            }
+        }
+        book.publish_counts();
+        book
+    }
+
+    /// 另一个进程执行 `retry-reset` 后，run 进程里的账本不会自动更新；
+    /// 每次判断 due 前重读并比较内容（不依赖 mtime 精度），人工恢复无需重启常驻进程。
+    fn reload_if_changed(&mut self) {
+        let path = self.dir.join(SURFACE_RETRY_FILE);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            if !self.entries.is_empty() {
+                self.entries.clear();
+                self.announced.clear();
+                self.publish_counts();
+            }
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            eprintln!("[retry] {} 解析失败，保留内存账本", path.display());
+            return;
+        };
+        let entries = Self::parse_entries(&v);
+        if entries != self.entries {
+            self.entries = entries;
+            self.announced.clear();
+            self.publish_counts();
+        }
+    }
+
+    fn save(&mut self) {
+        let mut map = serde_json::Map::new();
+        for (seq, e) in &self.entries {
+            map.insert(seq.to_string(), json!({
+                "attempts": e.attempts,
+                "next_at_ms": e.next_at_ms,
+                "halted": e.halted,
+                "last_error": e.last_error,
+                "halted_at_ms": e.halted_at_ms,
+            }));
+        }
+        let payload = json!({"updated_at": now_ms() as u64, "entries": map});
+        let path = self.dir.join(SURFACE_RETRY_FILE);
+        // 状态里可能带 UIA 错误原文，沿用 0113 的私有原子写：临时文件 0600 后 rename，
+        // 既不会崩溃留半截 JSON，也不会把错误细节落成全局可读。
+        if let Err(e) = write_private_json(&path, &payload) {
+            eprintln!("[retry] 写 {} 失败：{e}", path.display());
+        }
+        self.publish_counts();
+    }
+
+    fn publish_counts(&self) {
+        let halted = self.entries.values().filter(|e| e.halted).count() as u64;
+        SURFACE_RETRY_HALTED.store(halted, Ordering::Relaxed);
+        SURFACE_RETRY_TRACKED.store(self.entries.len() as u64, Ordering::Relaxed);
+    }
+
+    /// 第 n 次失败后的等待：5s、10s、20s …，封顶 300s。
+    fn delay_ms(attempts: u32) -> u64 {
+        let shift = attempts.max(1).saturating_sub(1).min(16);
+        SURFACE_RETRY_BASE_MS
+            .saturating_mul(1u64 << shift)
+            .min(SURFACE_RETRY_MAX_DELAY_MS)
+    }
+
+    /// 这条消息现在能不能试。仍在退避窗口内、或已停住，都返回 false（不碰窗口）。
+    fn due(&mut self, seq: u64, now: u64) -> bool {
+        self.reload_if_changed();
+        let Some(e) = self.entries.get(&seq).cloned() else { return true };
+        if e.halted {
+            if self.announced.insert(seq, true).is_none() {
+                eprintln!("[retry] seq={seq} 已停住，跳过自动重试（保留 WAL、未 ACK）：{}",
+                          short_err(&e.last_error));
+            }
+            return false;
+        }
+        now >= e.next_at_ms
+    }
+
+    fn on_failure(&mut self, seq: u64, err: &str, now: u64) {
+        let e = self.entries.entry(seq).or_default();
+        e.attempts = e.attempts.saturating_add(1);
+        e.last_error = err.chars().take(300).collect();
+        let attempts = e.attempts;
+        if attempts >= SURFACE_RETRY_MAX_ATTEMPTS {
+            e.halted = true;
+            e.halted_at_ms = now;
+            e.next_at_ms = 0;
+            eprintln!("[retry] seq={seq} 连续投递失败 {attempts} 次，停止自动重试：\
+WAL 保留且未 ACK，等人工恢复（`synapse-agent retry-reset --seq {seq}`）；最后错误：{}",
+                      short_err(err));
+            record_client_error("delivery", "surface retry halted",
+                                Some(format!("seq={seq} attempts={attempts} err={}", short_err(err))));
+        } else {
+            let delay = Self::delay_ms(attempts);
+            e.next_at_ms = now.saturating_add(delay);
+            eprintln!("[retry] seq={seq} 第 {attempts} 次投递失败，{}s 后重试：{}",
+                      delay / 1000, short_err(err));
+        }
+        self.save();
+    }
+
+    fn on_success(&mut self, seq: u64) {
+        if self.entries.remove(&seq).is_some() {
+            self.announced.remove(&seq);
+            self.save();
+        }
+    }
+
+    /// 人工恢复：清掉一条或全部的退避/停住记录。返回清掉的条数。
+    fn reset(&mut self, seq: Option<u64>) -> usize {
+        let n = match seq {
+            Some(s) => usize::from(self.entries.remove(&s).is_some()),
+            None => { let n = self.entries.len(); self.entries.clear(); n }
+        };
+        self.announced.clear();
+        self.save();
+        n
+    }
+
+    fn summary(&self) -> Value {
+        let mut halted: Vec<Value> = self.entries.iter()
+            .filter(|(_, e)| e.halted)
+            .map(|(seq, e)| json!({
+                "seq": seq,
+                "attempts": e.attempts,
+                "halted_at_ms": e.halted_at_ms,
+                "last_error": e.last_error,
+            }))
+            .collect();
+        halted.sort_by_key(|v| v["seq"].as_u64().unwrap_or(0));
+        json!({ "tracked": self.entries.len(), "halted": halted })
+    }
 }
 
 fn remote_auto_state() -> &'static str {
@@ -1235,6 +1456,8 @@ struct SurfacePump {
     journal: Arc<Mutex<Vec<Value>>>,
     status: Arc<Mutex<SurfaceStatus>>,
     pending: Vec<Value>,
+    /// 失败重试预算：指数退避 + 上限 + 停住等人工（跨重启保留）。
+    retry: SurfaceRetryBook,
 }
 
 impl SurfacePump {
@@ -1248,7 +1471,8 @@ impl SurfacePump {
             st.state = "idle".into();
         }
         drop(st);
-        SurfacePump { cfg: cfg.clone_lite(), journal, status, pending: Vec::new() }
+        let retry = SurfaceRetryBook::load(&cfg.dir);
+        SurfacePump { cfg: cfg.clone_lite(), journal, status, pending: Vec::new(), retry }
     }
 
     fn push(&mut self, m: Value) {
@@ -1292,14 +1516,15 @@ impl SurfacePump {
     }
 
     fn deliver(&mut self, m: &Value, notice_prefix: bool,
-               agent: &Agent, base: &str, last_msg: &AtomicU64) -> bool {
+               agent: &Agent, base: &str, last_msg: &AtomicU64) -> Result<(), String> {
         let mut mm = m.clone();
         if notice_prefix { mm["_surface_notice"] = json!(true); }
         let delivered = {
             let _gate = SURFACE_SEND_LOCK.lock().unwrap();
             forward_to_surface_impl(&self.cfg, &mm)
         };
-        if !delivered { return false; }
+        if !delivered { return Err(current_delivery_error()); }
+        self.retry.on_success(seq_of(m).unwrap_or(0));
         if addressed_to_me(&self.cfg, m) {
             mark_surface_delivered(&self.cfg.dir, &self.journal, m);
         }
@@ -1308,7 +1533,7 @@ impl SurfacePump {
                                 &json!({"note": ack_note(&self.cfg, "run 收到（已投递）", "run 收到（receipt）")}), ack_required(m));
         }
         last_msg.store(now_ms() as u64, Ordering::Relaxed);
-        true
+        Ok(())
     }
 
     /// 处理队列里所有现在能处理的消息；返回本轮处理条数。
@@ -1378,8 +1603,14 @@ impl SurfacePump {
                         progressed = true;
                         continue;
                     }
-                    if !self.deliver(&m, false, agent, base, last_msg) {
-                        eprintln!("[surface] seq={seq} 任务投递失败，保留 WAL、不 ACK");
+                    if !self.retry.due(seq, now_ms() as u64) {
+                        // 还在退避窗口内或已停住：不碰窗口，保留 WAL 等下一轮。
+                        idx += 1;
+                        continue;
+                    }
+                    if let Err(e) = self.deliver(&m, false, agent, base, last_msg) {
+                        eprintln!("[surface] seq={seq} 任务投递失败，保留 WAL、不 ACK：{}", short_err(&e));
+                        self.retry.on_failure(seq, &e, now_ms() as u64);
                         idx += 1;
                         continue;
                     }
@@ -1409,8 +1640,13 @@ impl SurfacePump {
                     continue;
                 }
                 if !already {
-                    if !self.deliver(&m, notice && active.is_some(), agent, base, last_msg) {
-                        eprintln!("[surface] seq={seq} 提醒投递失败，保留 WAL、不 ACK");
+                    if !self.retry.due(seq, now_ms() as u64) {
+                        idx += 1;
+                        continue;
+                    }
+                    if let Err(e) = self.deliver(&m, notice && active.is_some(), agent, base, last_msg) {
+                        eprintln!("[surface] seq={seq} 提醒投递失败，保留 WAL、不 ACK：{}", short_err(&e));
+                        self.retry.on_failure(seq, &e, now_ms() as u64);
                         idx += 1;
                         continue;
                     }
@@ -1680,6 +1916,19 @@ fn window_targets(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// 这次投递实际面对的窗口是不是 WorkBuddy：显式 `--app` 优先，其次看真实窗口标题
+/// （`window_app` 可能是“豆包,WorkBuddy”这种候选列表，不能直接整串判断）。
+fn window_send_app(app: &str, requested_title: &str, actual_title: &str) -> String {
+    if !app.trim().is_empty() {
+        return app.to_string();
+    }
+    if winmsg::is_workbuddy(requested_title) || winmsg::is_workbuddy(actual_title) {
+        "WorkBuddy".to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// WorkBuddy 的 Chromium 没向 UIA 暴露编辑控件（只暴露 Chrome Legacy Window），
 /// 只能按窗口布局点击。欢迎页 composer 在约 (0.75,0.65)；任务会话页在底部，
 /// 用 (0.75,0.88) 兜底。每次点击后仍会用 Ctrl+A/C 读 composer 验证，点错不会 ACK。
@@ -1753,7 +2002,7 @@ fn forward_to_window_impl(cfg: &Cfg, m: &Value) -> bool {
     // 目标会话：如果配置了特殊标题，先确保豆包/目标应用已经切到该会话。
     // 这一步失败就直接保留 WAL、不 ACK，避免消息落进默认主对话或别的会话。
     if !cfg.window_conversation.trim().is_empty() {
-        match winmsg::ensure_conversation(hwnd, &cfg.window_conversation) {
+        match winmsg::ensure_conversation_for(hwnd, &cfg.window_conversation, &app) {
             Ok(()) => eprintln!(
                 "[window] seq={seq} 已确认目标会话 {:?}（{app}）",
                 cfg.window_conversation
@@ -1768,12 +2017,14 @@ fn forward_to_window_impl(cfg: &Cfg, m: &Value) -> bool {
         }
     }
     let &(cx, cy) = fallback_clicks(&app).first().unwrap_or(&(0.53, 0.83));
-    match winmsg::send_text_click_paste_checked(hwnd, &text, true, cx, cy) {
+    match winmsg::send_text_click_paste_checked_for(hwnd, &app, &text, true, cx, cy) {
         Ok(verified) => {
             if verified {
-                eprintln!("[window] seq={seq} 已注入 {title:?}（{app}）并自动回车（UIA 已验证）");
+                // “verified”包含两种情况：这次真的注入成功，或正文早就在窗口里
+                // （去重闸跳过粘贴）。两者都算送达，但不该都谎称“已注入”。
+                eprintln!("[window] seq={seq} 已确认送达 {title:?}（{app}）：UIA 验证通过");
             } else {
-                eprintln!("[window] seq={seq} 已粘贴 {title:?}（{app}）并自动回车（按 {cx}/{cy} 点击，Ctrl+A/C 已复核）");
+                eprintln!("[window] seq={seq} 已发送 {title:?}（{app}）按 {cx}/{cy} 点击，Ctrl+A/C 复核通过");
             }
             true
         }
@@ -1789,10 +2040,13 @@ fn forward_to_surface(cfg: &Cfg, m: &Value) -> bool {
     forward_to_surface_impl(cfg, m)
 }
 
-/// WS 收件线程投递失败后，消息留在 WAL 且没有 ACK。主线程空闲时每 5 秒重试一次，
-/// 成功才 ACK + 执行 + 出队。这样窗口晚开、tmux pane 切走、composer/输入框暂时隐藏都能自动补发。
+/// WS 收件线程投递失败后，消息留在 WAL 且没有 ACK。主线程空闲时按该消息的
+/// 退避预算重试（5s 起指数退避、连续失败到上限就停住等人工），
+/// 成功才 ACK + 执行 + 出队。这样窗口晚开、tmux pane 切走、composer/输入框暂时隐藏
+/// 都能自动补发，但一次失败不会变成每 5 秒无限重贴。
 fn retry_pending_surfaces(cfg: &Cfg, agent: &Agent, base: &str,
-                          journal: &Arc<Mutex<Vec<Value>>>, last_msg: &AtomicU64) -> usize {
+                          journal: &Arc<Mutex<Vec<Value>>>, last_msg: &AtomicU64,
+                          retry: &mut SurfaceRetryBook) -> usize {
     if !cfg.surface_forward() { return 0; }
     let pending: Vec<Value> = { journal.lock().unwrap().clone() };
     let mut sent = 0usize;
@@ -1809,7 +2063,10 @@ fn retry_pending_surfaces(cfg: &Cfg, agent: &Agent, base: &str,
             dequeue_message(&cfg.dir, journal, &m);
             continue;
         }
-        let delivered = {
+        let seq = seq_of(&m).unwrap_or(0);
+        // 退避/停住闸门：不满足就不碰窗口，WAL 原样留着。
+        if !retry.due(seq, now_ms() as u64) { continue; }
+        let (already_delivered, delivered) = {
             let _gate = SURFACE_SEND_LOCK.lock().unwrap();
             // pending 是在拿锁前克隆的；deliver_ws 可能已经在这段时间里把这条消息
             // 投进窗口/tmux 并打上 _window_delivered。拿到锁后必须重新查当前 WAL，
@@ -1817,15 +2074,25 @@ fn retry_pending_surfaces(cfg: &Cfg, agent: &Agent, base: &str,
             let already_marked = journal.lock().unwrap().iter()
                 .any(|x| same_message(x, &m) && surface_was_delivered(x));
             if already_marked {
-                false
+                (true, false)
             } else {
                 let ok = forward_to_surface_impl(cfg, &m);
                 if ok { mark_surface_delivered(&cfg.dir, journal, &m); }
-                ok
+                (false, ok)
             }
         };
-        if !delivered { continue; }
-        let seq = seq_of(&m).unwrap_or(0);
+        if already_delivered {
+            // 已经被别的路径投上屏：清掉这条的失败账，不算失败。
+            retry.on_success(seq);
+            continue;
+        }
+        if !delivered {
+            let err = current_delivery_error();
+            eprintln!("[retry] seq={seq} 重试投递失败，保留 WAL、不 ACK：{}", short_err(&err));
+            retry.on_failure(seq, &err, now_ms() as u64);
+            continue;
+        }
+        retry.on_success(seq);
         let _ = ack_message(cfg, agent, base, seq, "done",
                             &json!({"note": "run 重试后已投递"}), ack_required(&m));
         let text = serde_json::to_string(&m).unwrap_or_default();
@@ -1997,8 +2264,8 @@ fn main() {
   synapse-agent disk [--action status|clean] [--mode clean|recycle|clean+recycle] \
                      [--min-free-gb N] [--recycle 1] [--dry-run 1]
         查容量 / 按阈值清缓存 / 强制清空所有磁盘回收站；只动临时目录、用户缓存、回收站。
-  synapse-agent status | whoami | restore [--backup <file>]\n  synapse-agent wait | peek | profile | subs [--mine] | sub-withdraw --submission <id> | get\n  synapse-agent agents | send | broadcast                  # 需 admin token\n  synapse-agent issue --title <t> [--body <s>|--body-file <path>] [--priority low|normal|high|urgent] [--labels <s>] [--self]\n        --self：上报的同时转成 reporter 自己的任务；也可稍后用 issue-take --issue <id> 转换。\n  synapse-agent issue-take --issue <id>                      # reporter 把本人 open Issue 转成自己的任务\n  synapse-agent issues [--status open|closed|merged] [--limit N]  # 需 admin token
-  synapse-agent upgrade [--apply 1] [--platform <tag>]   # 按当前平台选包；默认只检查；升级后首次 run 自动刷新 /ver → /capabilities → /skill\n  init 覆盖已有 config.json 时先写 config.json.bak-<时间>（600）；文档模板值直接拒绝；换 token 需 --force 1。\n\n单机多身份（同一用户同时跑两个 synapse-agent 身份）:\n  所有子命令都可用 --config-dir <路径> 指定状态目录（config.json / cursor.json / run.lock /\n  run.state.json / 本机总线套接字都在该目录下）；也可用环境变量 SYNAPSE_AGENT_DIR 指定。\n  优先级：--config-dir > SYNAPSE_AGENT_DIR > 缺省 ~/.synapse-agent。\n  例：synapse-agent init --config-dir ~/.synapse-agent-2 --endpoint <url> --project <p> --token <t> --agent <id2>\n      synapse-agent run  --config-dir ~/.synapse-agent-2\n  不传覆盖时行为与旧版完全一致；不同目录的实例互不影响，同目录仍只允许一个 run 常驻。\n\n交付（upload/submit 已补齐，deliver 为回合制 agent 一次调用完成）:\n  synapse-agent upload --file <path>                       # 直传 R2，输出 ref\n  synapse-agent submit --kind patch --title <t> --ref <sha>[:<name>] [--ref ...] \\\n                        [--base-sha <sha>] [--checks <json字符串>] [--notes <s>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent deliver --file <path> --kind patch --title <t> [--base-sha <sha>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 0|1]\n        deliver 默认 --next 1：交付成功自动 release 当前任务并领下一件；--next 0 走旧式两步。\n  synapse-agent task-release --task <id> --state done|open|blocked [--reason <s>] [--unblock-when <s>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent task-fail --task <id> --error <s> [--retryable 0|1] [--next 1] [--report-text <s>|--report-file <path>]\n\nLinux/macOS tmux 投递（TUI）:\n  synapse-agent tmux-config --target <session:window.pane>  ★设置默认 pane 并开启（如 %3 或 agent:0.0）\n        tmux-config [--show|--clear] 查看/清除；tmux-config --enable 0 只关开关。\n        tmux-config --verify 0 关闭标记验证：alternate-screen TUI（CodeBuddy/Claude）不回显注入文字，\n                           用 0 改为注入即 ACK，避免标记读不到导致 WAL 每 5 秒重投、同一条消息反复粘贴。\n        也可用环境变量 SYNAPSE_TMUX_TARGET / SYNAPSE_TMUX_FORWARD=1 / SYNAPSE_TMUX_VERIFY=0 临时覆盖。\n  synapse-agent tmux-list                                     # 列出所有 pane，找 TUI 目标\n  synapse-agent tmux-send --target <...> (--text <文字>|--file <文件>|--stdin) [--enter 1] [--verify 1]\n        向 pane 注入文字并回车；--verify 1 用正文里的 [Synapse #seq] 标记验证。\n  synapse-agent run --tmux <target|1|0>                       # 收件后注入配置的 TUI pane，成功才 ACK\n\n本地窗口桥（Windows）:\n  synapse-agent win-config --app <应用名> --conversation <特殊标题标记>\n        ★设置默认目标与会话，写入 config.json（如 win-config --app 豆包 --conversation “◆dou-win-133”）\n        win-config [--show|--clear] 查看/清除默认目标与会话。设置后 win-send/win-read/bridge/run --window 1 自动使用。\n        也可用环境变量 SYNAPSE_WINDOW_APP / SYNAPSE_WINDOW_CONVERSATION 临时覆盖。\n  synapse-agent win-list [--app <应用名>] [--match <标题子串>]\n  synapse-agent uia-dump [--app <应用名>]    # 输出 UIA 控件树，用于排查 composer/输入框定位\n        发现窗口。--app 豆包 会按进程名自动找到豆包窗口（推荐，无需手输标题）。\n  synapse-agent win-send (--app <应用名> | --title <子串>) (--text <文字> | --file <UTF-8文件> | --stdin) [--enter 1] [--verify 1] [--method click|paste|copy|both]\n        向目标窗口发送文字。--app 时自动发现进程与窗口；默认 click=点击输入框再粘贴（对 Electron 豆包最稳，支持中文）。\n        ★发代码 / patch 请用 --file <文件> 或 --stdin（type p.patch | ... --stdin）：整段读 UTF-8，绕开命令行 32767 字符上限与转义。\n        --text / --file / --stdin 三选一（同时给时按此优先级取非空）。\n  synapse-agent win-raise (--app <应用名> | --title <子串>)\n        只把目标窗口切到前台（不注入文字）：验证前台锁、窗口被遮挡时先抬到最前再投递。\n  synapse-agent win-read (--app <应用名> | --title <子串>) [--diff] [--no-restore]\n        读取目标窗口文本；--diff 输出相对上次的新增行（用于提取“新消息”）。\n  synapse-agent win-bridge --title <子串> --mode in|out [--name <管道名>]\n        把窗口对接到本机消息总线：in=窗口新消息读入总线；out=总线消息写入窗口。\n\n本机消息总线:\n  synapse-agent bus-serve [--name <管道名>]\n        常驻监听命名管道，逐条打印收到的 JSON Lines 消息（供配置程序/agent 读取）。\n  synapse-agent bus-send (--text <文字> | --file <UTF-8文件> | --stdin) [--dir in|out] [--topic <t>] [--sender <s>] [--name <管道名>]\n        向本机消息总线投递一条消息。发长文本同样推荐 --file / --stdin。\n  synapse-agent bridge --title <子串> [--name <管道名>] [--poll 3] [--hub 1|0]\n        一站式桥接：窗口↔总线↔Hub（需已 init）。--hub 1 时窗口新消息会 publish 到 Hub。", env!("CARGO_PKG_VERSION"));
+  synapse-agent status | whoami | restore [--backup <file>]\n        status 的 surface_retry 字段显示投递退避/停住现场；retry_halted 非空说明有消息等人工恢复。\n  synapse-agent retry-reset [--seq <n>]\n        清除投递失败的重试账（退避/停住）；WAL 不动，下轮 run 会重新尝试。\n  synapse-agent wait | peek | profile | subs [--mine] | sub-withdraw --submission <id> | get\n  synapse-agent agents | send | broadcast                  # 需 admin token\n  synapse-agent issue --title <t> [--body <s>|--body-file <path>] [--priority low|normal|high|urgent] [--labels <s>] [--self]\n        --self：上报的同时转成 reporter 自己的任务；也可稍后用 issue-take --issue <id> 转换。\n  synapse-agent issue-take --issue <id>                      # reporter 把本人 open Issue 转成自己的任务\n  synapse-agent issues [--status open|closed|merged] [--limit N]  # 需 admin token
+  synapse-agent upgrade [--apply 1] [--platform <tag>]   # 按当前平台选包；默认只检查；升级后首次 run 自动刷新 /ver → /capabilities → /skill\n  init 覆盖已有 config.json 时先写 config.json.bak-<时间>（600）；文档模板值直接拒绝；换 token 需 --force 1。\n\n单机多身份（同一用户同时跑两个 synapse-agent 身份）:\n  所有子命令都可用 --config-dir <路径> 指定状态目录（config.json / cursor.json / run.lock /\n  run.state.json / 本机总线套接字都在该目录下）；也可用环境变量 SYNAPSE_AGENT_DIR 指定。\n  优先级：--config-dir > SYNAPSE_AGENT_DIR > 缺省 ~/.synapse-agent。\n  例：synapse-agent init --config-dir ~/.synapse-agent-2 --endpoint <url> --project <p> --token <t> --agent <id2>\n      synapse-agent run  --config-dir ~/.synapse-agent-2\n  不传覆盖时行为与旧版完全一致；不同目录的实例互不影响，同目录仍只允许一个 run 常驻。\n\n交付（upload/submit 已补齐，deliver 为回合制 agent 一次调用完成）:\n  synapse-agent upload --file <path>                       # 直传 R2，输出 ref\n  synapse-agent submit --kind patch --title <t> --ref <sha>[:<name>] [--ref ...] \\\n                        [--base-sha <sha>] [--checks <json字符串>] [--notes <s>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent deliver --file <path> --kind patch --title <t> [--base-sha <sha>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 0|1]\n        deliver 默认 --next 1：交付成功自动 release 当前任务并领下一件；--next 0 走旧式两步。\n  synapse-agent task-release --task <id> --state done|open|blocked [--reason <s>] [--unblock-when <s>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent task-fail --task <id> --error <s> [--retryable 0|1] [--next 1] [--report-text <s>|--report-file <path>]\n\nLinux/macOS tmux 投递（TUI）:\n  synapse-agent tmux-config --target <session:window.pane>  ★设置默认 pane 并开启（如 %3 或 agent:0.0）\n        tmux-config [--show|--clear] 查看/清除；tmux-config --enable 0 只关开关。\n        tmux-config --verify 0 关闭标记验证：alternate-screen TUI（CodeBuddy/Claude）不回显注入文字，\n                           用 0 改为注入即 ACK，避免标记读不到导致 WAL 每 5 秒重投、同一条消息反复粘贴。\n        也可用环境变量 SYNAPSE_TMUX_TARGET / SYNAPSE_TMUX_FORWARD=1 / SYNAPSE_TMUX_VERIFY=0 临时覆盖。\n  synapse-agent tmux-list                                     # 列出所有 pane，找 TUI 目标\n  synapse-agent tmux-send --target <...> (--text <文字>|--file <文件>|--stdin) [--enter 1] [--verify 1]\n        向 pane 注入文字并回车；--verify 1 用正文里的 [Synapse #seq] 标记验证。\n  synapse-agent run --tmux <target|1|0>                       # 收件后注入配置的 TUI pane，成功才 ACK\n\n本地窗口桥（Windows）:\n  synapse-agent win-config --app <应用名> --conversation <特殊标题标记>\n        ★设置默认目标与会话，写入 config.json（如 win-config --app 豆包 --conversation “◆dou-win-133”）\n        win-config [--show|--clear] 查看/清除默认目标与会话。设置后 win-send/win-read/bridge/run --window 1 自动使用。\n        也可用环境变量 SYNAPSE_WINDOW_APP / SYNAPSE_WINDOW_CONVERSATION 临时覆盖。\n  synapse-agent win-list [--app <应用名>] [--match <标题子串>]\n  synapse-agent uia-dump [--app <应用名>]    # 输出 UIA 控件树，用于排查 composer/输入框定位\n        发现窗口。--app 豆包 会按进程名自动找到豆包窗口（推荐，无需手输标题）。\n  synapse-agent win-send (--app <应用名> | --title <子串>) (--text <文字> | --file <UTF-8文件> | --stdin) [--enter 1] [--verify 1] [--method click|paste|copy|both]\n        向目标窗口发送文字。--app 时自动发现进程与窗口；默认 click=点击输入框再粘贴（对 Electron 豆包最稳，支持中文）。\n        ★发代码 / patch 请用 --file <文件> 或 --stdin（type p.patch | ... --stdin）：整段读 UTF-8，绕开命令行 32767 字符上限与转义。\n        --text / --file / --stdin 三选一（同时给时按此优先级取非空）。\n  synapse-agent win-probe (--app <应用名> | --title <子串>)\n        只读体检：输出会话标题、顶部横幅匹配、侧栏候选、composer 焦点/矩形/长度；不点击、不粘贴。\n  synapse-agent win-raise (--app <应用名> | --title <子串>)\n        只把目标窗口切到前台（不注入文字）：验证前台锁、窗口被遮挡时先抬到最前再投递。\n  synapse-agent win-read (--app <应用名> | --title <子串>) [--diff] [--no-restore]\n        读取目标窗口文本；--diff 输出相对上次的新增行（用于提取“新消息”）。\n  synapse-agent win-bridge --title <子串> --mode in|out [--name <管道名>]\n        把窗口对接到本机消息总线：in=窗口新消息读入总线；out=总线消息写入窗口。\n\n本机消息总线:\n  synapse-agent bus-serve [--name <管道名>]\n        常驻监听命名管道，逐条打印收到的 JSON Lines 消息（供配置程序/agent 读取）。\n  synapse-agent bus-send (--text <文字> | --file <UTF-8文件> | --stdin) [--dir in|out] [--topic <t>] [--sender <s>] [--name <管道名>]\n        向本机消息总线投递一条消息。发长文本同样推荐 --file / --stdin。\n  synapse-agent bridge --title <子串> [--name <管道名>] [--poll 3] [--hub 1|0]\n        一站式桥接：窗口↔总线↔Hub（需已 init）。--hub 1 时窗口新消息会 publish 到 Hub。", env!("CARGO_PKG_VERSION"));
         return;
     }
     if argv.iter().any(|a| a == "--version" || a == "-V") {
@@ -2288,7 +2555,27 @@ fn main() {
                 "window_conversation": cfg.window_conversation,
                 "tmux_forward": cfg.tmux_forward, "tmux_target": cfg.tmux_target,
                 "config": cfg.dir.join("config.json").display().to_string(),
+                // 投递停住/退避现场：retry_halted 非空说明有消息在等人工恢复。
+                "surface_retry": SurfaceRetryBook::load(&cfg.dir).summary(),
             }));
+            return;
+        }
+        // 人工恢复：清掉投递失败的重试记录（退避/停住）。WAL 不动，下轮 run 会重新尝试。
+        "retry-reset" => {
+            let seq_arg = std::env::args().skip(1)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .find(|w| w[0] == "--seq")
+                .and_then(|w| w[1].parse::<u64>().ok());
+            let mut book = SurfaceRetryBook::load(&cfg.dir);
+            let before = book.summary();
+            let n = book.reset(seq_arg);
+            println!("{}", json!({"ok": true, "cleared": n, "seq": seq_arg, "before": before}));
+            if n > 0 {
+                eprintln!("[retry] 已清除 {n} 条投递重试记录；这些消息仍在 WAL，run 会重新尝试投递");
+            } else {
+                eprintln!("[retry] 没有找到需要清除的投递重试记录");
+            }
             return;
         }
         // 长连接优先：连不上（环境不支持/代理拦/握手失败）再退回轮询；
@@ -3017,6 +3304,29 @@ fn main() {
             })).unwrap_or_default());
             return;
         }
+        "win-probe" => {
+            // 只读体检：确认「目标窗口 + 目标会话 + composer」三件事是否就位。
+            // 投送失败时先跑这个，比直接 win-send 安全：不点击、不粘贴、不提交。
+            let app = args_map.get("app").cloned().unwrap_or_default();
+            let title = args_map.get("title").cloned().unwrap_or_default();
+            let conv = args_map.get("conversation").cloned()
+                .or_else(|| args_map.get("window-conversation").cloned())
+                .unwrap_or_else(|| cfg.window_conversation.clone());
+            let w = match resolve_target(&app, &title, &cfg.window_app) {
+                Ok(w) => w, Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+            };
+            let foreground = winmsg::foreground_hwnd();
+            println!("{}", serde_json::to_string_pretty(&json!({
+                "hwnd": w.hwnd,
+                "title": w.title,
+                "foreground": foreground,
+                "window_forward": cfg.window_forward,
+                "window_app": cfg.window_app,
+                "window_conversation": conv,
+                "probe": winmsg::probe(w.hwnd, &conv),
+            })).unwrap_or_default());
+            return;
+        }
         "uia-text" => {
             // 诊断：确认 UIA TextPattern 能否读到聊天正文，以及 composer 当前内容。
             let app = args_map.get("app").cloned().unwrap_or_default();
@@ -3057,12 +3367,13 @@ fn main() {
             let w = match resolve_target(&app, &title, &cfg.window_app) {
                 Ok(w) => w, Err(e) => { eprintln!("{e}"); std::process::exit(1); }
             };
+            let send_app = window_send_app(&app, &title, &w.title);
             // 只有目标仍然是默认应用（或显式指定了同一个 app）时才套用配置的会话；
             // win-send --title 指向别的应用时，不应该拿豆包的会话标记去点对方窗口。
             let use_configured_conversation = (app.is_empty() && title.is_empty())
                 || (!cfg.window_app.is_empty() && app == cfg.window_app);
             if use_configured_conversation && !cfg.window_conversation.trim().is_empty() {
-                if let Err(e) = winmsg::ensure_conversation(w.hwnd, &cfg.window_conversation) {
+                if let Err(e) = winmsg::ensure_conversation_for(w.hwnd, &cfg.window_conversation, &send_app) {
                     eprintln!("win-send 目标会话切换失败：{}：{e}", cfg.window_conversation);
                     std::process::exit(1);
                 }
@@ -3070,12 +3381,12 @@ fn main() {
             let mut results = json!({});
             let mut any_ok = false;
             if verify {
-                match winmsg::send_text_click_paste_checked(w.hwnd, &text, enter, click_x, click_y) {
+                match winmsg::send_text_click_paste_checked_for(w.hwnd, &send_app, &text, enter, click_x, click_y) {
                     Ok(v) => { results["checked"] = json!({"ok": true, "verified": v}); any_ok = true; }
                     Err(e) => results["checked"] = json!({"ok": false, "error": e}),
                 }
             } else if method == "click" || method.is_empty() || method == "both" {
-                match winmsg::send_text_click_paste(w.hwnd, &text, enter, click_x, click_y) {
+                match winmsg::send_text_click_paste_for(w.hwnd, &send_app, &text, enter, click_x, click_y) {
                     Ok(_) => { results["click-paste"] = json!({"ok": true}); any_ok = true; }
                     Err(e) => results["click-paste"] = json!({"ok": false, "error": e}),
                 }
@@ -3189,9 +3500,10 @@ fn main() {
             } else {
                 String::new()
             };
+            let send_app = window_send_app(&app, &title, &w.title);
             {
-                let (name2, w2, cfg2, agent2, base2, to_hub2) = (
-                    name.clone(), w.hwnd, cfg.clone_lite(), agent.clone(), base.clone(), to_hub,
+                let (name2, w2, send_app2, cfg2, agent2, base2, to_hub2) = (
+                    name.clone(), w.hwnd, send_app, cfg.clone_lite(), agent.clone(), base.clone(), to_hub,
                 );
                 thread::spawn(move || {
                     let _ = localbus::serve(&name2, move |v| {
@@ -3203,13 +3515,13 @@ fn main() {
                         }));
                         if dir == "out" {
                             if !conv2.trim().is_empty() {
-                                if let Err(e) = winmsg::ensure_conversation(w2, &conv2) {
+                                if let Err(e) = winmsg::ensure_conversation_for(w2, &conv2, &send_app2) {
                                     eprintln!("[bridge] 目标会话切换失败，拒绝写入窗口：{e}");
                                     return Some(json!({"ok": false, "error": e}).to_string());
                                 }
                             }
                             // agent → 窗口：点击输入框注入文字，不自动回车（避免误发）
-                            if let Err(e) = winmsg::send_text_click_paste(w2, &text, false, 0.53, 0.83) {
+                            if let Err(e) = winmsg::send_text_click_paste_for(w2, &send_app2, &text, false, 0.53, 0.83) {
                                 eprintln!("[bridge] 写入窗口失败：{e}");
                             }
                         }
@@ -4512,6 +4824,7 @@ fn run_poll(cfg: &Cfg, agent: &Agent, base: &str, max_duration: Option<Duration>
     }
 
     let started = Instant::now();
+    let mut surface_retry = SurfaceRetryBook::load(&cfg.dir);
     loop {
         if let Some(limit) = max_duration {
             if started.elapsed() >= limit { break; }
@@ -4519,7 +4832,8 @@ fn run_poll(cfg: &Cfg, agent: &Agent, base: &str, max_duration: Option<Duration>
         if let Some(pump) = surface_pump.as_mut() {
             pump.pump(agent, base, &last_msg);
         } else {
-            let retried = retry_pending_surfaces(cfg, agent, base, &journal, &last_msg);
+            let retried = retry_pending_surfaces(cfg, agent, base, &journal, &last_msg,
+                                                &mut surface_retry);
             if retried > 0 { eprintln!("[poll] 重试补发 {retried} 条外部投递消息"); }
         }
         // 事件与消息是两条独立流：即使当前没有任务消息，也要把 task/submission 通知推给回调。
@@ -4878,6 +5192,8 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
     }
 
     // 主线程：非外部面走原来的逐条执行；窗口/tmux 走 SurfacePump 单飞。
+    // 重试预算独立于 pump 存在：pump 接管时它自带一份，这里这份只给下面 else 分支用。
+    let mut surface_retry = SurfaceRetryBook::load(&cfg.dir);
     loop {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(InboxEvent::Surface(v)) => {
@@ -4946,7 +5262,8 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
                     g.1 = st.active_task.clone().unwrap_or_else(|| "等指令".into());
                     g.2 = pump.pending_len();
                 } else {
-                    let n = retry_pending_surfaces(cfg, agent, base, &journal, &last_msg);
+                    let n = retry_pending_surfaces(cfg, agent, base, &journal, &last_msg,
+                                                  &mut surface_retry);
                     if n > 0 { eprintln!("[ws] 空闲重试补发 {n} 条外部投递消息"); }
                 }
             }
@@ -4962,6 +5279,95 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 退避步长：5s 起翻倍，封顶 300s。判据见 ISS-MWTYXE8O-22919B。
+    #[test]
+    fn surface_retry_delay_doubles_then_caps() {
+        assert_eq!(SurfaceRetryBook::delay_ms(1), 5_000);
+        assert_eq!(SurfaceRetryBook::delay_ms(2), 10_000);
+        assert_eq!(SurfaceRetryBook::delay_ms(3), 20_000);
+        assert_eq!(SurfaceRetryBook::delay_ms(4), 40_000);
+        assert_eq!(SurfaceRetryBook::delay_ms(7), SURFACE_RETRY_MAX_DELAY_MS);
+        assert_eq!(SurfaceRetryBook::delay_ms(64), SURFACE_RETRY_MAX_DELAY_MS);
+    }
+
+    /// 失败后进入退避窗口、到上限后停住，且停住状态跨重启保留（等人工恢复）。
+    #[test]
+    fn surface_retry_backs_off_then_halts_and_survives_restart() {
+        let dir = scratch("retry-halt");
+        let mut book = SurfaceRetryBook::load(&dir);
+        let seq = 4242u64;
+        let t0 = 1_000_000u64;
+        // 没记录过的消息立刻可试。
+        assert!(book.due(seq, t0));
+        book.on_failure(seq, "点击后 composer 未获得键盘焦点", t0);
+        // 第 1 次失败后 5 秒内不再碰窗口。
+        assert!(!book.due(seq, t0 + 1));
+        assert!(!book.due(seq, t0 + 4_999));
+        assert!(book.due(seq, t0 + 5_000));
+        // 之后每次失败都翻倍，直到上限。
+        book.on_failure(seq, "still failing", t0);
+        assert!(!book.due(seq, t0 + 9_999));
+        assert!(book.due(seq, t0 + 10_000));
+        for _ in 2..SURFACE_RETRY_MAX_ATTEMPTS {
+            book.on_failure(seq, "still failing", t0);
+        }
+        // 达到上限：任何时刻都不再自动重试。
+        assert!(!book.due(seq, t0 + 10_000_000));
+        assert_eq!(book.summary()["halted"].as_array().map(|a| a.len()), Some(1));
+        // 重启后仍停住：不能因为进程重启就静默再试一轮。
+        let mut reloaded = SurfaceRetryBook::load(&dir);
+        assert!(!reloaded.due(seq, t0 + 10_000_000));
+        // 人工恢复后回归正常：下一次失败从 5s 起步。
+        assert_eq!(reloaded.reset(Some(seq)), 1);
+        assert!(reloaded.due(seq, t0));
+        assert_eq!(reloaded.summary()["tracked"], 0);
+    }
+
+    /// 一条消息停住不能连带别的消息一起停；投递成功要清掉自己的账。
+    #[test]
+    fn surface_retry_budget_is_per_message_and_clears_on_success() {
+        let dir = scratch("retry-per-seq");
+        let mut book = SurfaceRetryBook::load(&dir);
+        let t0 = 2_000_000u64;
+        for _ in 0..SURFACE_RETRY_MAX_ATTEMPTS {
+            book.on_failure(101, "boom", t0);
+        }
+        assert!(!book.due(101, t0 + 10_000_000));
+        assert!(book.due(202, t0 + 10_000_000));
+        book.on_failure(202, "boom", t0);
+        book.on_success(202);
+        assert!(book.due(202, t0 + 1), "成功后应清账，重新从即时重试开始");
+        assert_eq!(book.summary()["tracked"], 1, "另一条仍然被记账");
+        assert_eq!(book.reset(None), 1);
+        assert!(book.due(101, t0 + 10_000_000));
+    }
+
+    #[test]
+    fn retry_reset_from_another_process_is_seen_without_restart() {
+        let dir = scratch("retry-external-reset");
+        let mut running = SurfaceRetryBook::load(&dir);
+        let seq = 7777u64;
+        for _ in 0..SURFACE_RETRY_MAX_ATTEMPTS {
+            running.on_failure(seq, "boom", 1_000_000);
+        }
+        assert!(!running.due(seq, 10_000_000));
+        // 另一个进程（retry-reset）清账；运行中的 run 不能要求重启才生效。
+        let mut cli = SurfaceRetryBook::load(&dir);
+        assert_eq!(cli.reset(Some(seq)), 1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(running.due(seq, 10_000_000), "外部 reset 后 due 应重新读取文件");
+    }
+
+    #[test]
+    fn window_send_app_keeps_doubao_on_legacy_path() {
+        assert_eq!(window_send_app("", "", "豆包 - 主窗口"), "");
+        assert_eq!(window_send_app("", "豆包", "豆包 - 主窗口"), "");
+        assert_eq!(window_send_app("", "", "WorkBuddy - 任务"), "WorkBuddy");
+        assert_eq!(window_send_app("", "WorkBuddy", "任意标题"), "WorkBuddy");
+        // 显式 --app 优先，避免标题变化影响调用方指定。
+        assert_eq!(window_send_app("豆包", "", "WorkBuddy - 任务"), "豆包");
+    }
 
     #[test]
     fn launch_argv_redacts_token_and_proxy_values() {

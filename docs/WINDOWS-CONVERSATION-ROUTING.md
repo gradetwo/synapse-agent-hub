@@ -31,7 +31,7 @@
 5. 点击后最多等 2 秒，重新读活动会话标题；仍未匹配则返回错误；
 6. 调用方保留 WAL、不 ACK，等待下一次重试；**绝不把消息投进错误会话**。
 
-`win-send` 复用同一套 `ensure_conversation`，所以手工注入也不会落进错误会话。
+`win-send` 也走同一套分派：豆包复用本文的 `ensure_conversation`，WorkBuddy 走上面的顶部横幅 + 几何兜底；手工注入同样不会落进错误会话。
 
 ## 配置
 
@@ -63,6 +63,18 @@
 ```
 
 测试中的 `DOC` 从 `dou-dev-005 - 豆包` 变为 `◆dou-win-133 - 豆包`；探针文字只填入 composer，未回车，随后清空。
+
+## WorkBuddy 特例（不影响豆包）
+
+同一套 binary 也支持 WorkBuddy 窗口，但 WorkBuddy 的新 Electron 构建不暴露 `conversation-item`，且顶部区域会混入消息正文。仅在目标应用是 WorkBuddy 时启用：
+
+1. `header_shows()`：只在窗口顶部 130px 高的横幅区域找标题，避免把正文误判成会话名；
+2. `find_conversation_item()`：先按 `conversation-item` 严格查找，再按“名字命中 + 左侧 30% + 高 18..80 + 最小面积”几何兜底；
+3. `plan_paste()`：正文已有标记则判已投递，标记只在输入框则只提交，绝不再粘一遍；
+4. 点击后确认 composer 真拿到焦点才粘贴；
+5. 失败按 seq 做 5s→300s 指数退避，8 次后停住，`retry-reset` 人工恢复。
+
+豆包（`window_app=豆包` 或应用名不含 WorkBuddy）继续走本文前面的旧路径，不受上述几何/焦点判据影响。
 
 ## 限制
 

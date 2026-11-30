@@ -41,6 +41,7 @@ mod sys {
     pub const VK_C: u8 = 0x43;
     pub const VK_V: u8 = 0x56;
     pub const VK_RETURN: u8 = 0x0D;
+    pub const VK_RIGHT: u8 = 0x27;
     pub const KEYEVENTF_KEYUP: DWORD = 0x0002;
     pub const VK_MENU: u8 = 0x12;
     pub const MAPVK_VK_TO_VSC: c_uint = 0;
@@ -166,7 +167,9 @@ mod uia {
         TreeScope_Descendants, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
         UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_PaneControlTypeId,
         UIA_TextControlTypeId, UIA_TextPatternId, UIA_ValuePatternId, IUIAutomationTextPattern,
+        IUIAutomationSelectionItemPattern, UIA_SelectionItemPatternId,
     };
+    use windows::core::Interface;
 
     /// 找 composer 控件本身，供“取矩形”和“读输入框内容”共用同一套评分，
     /// 避免两次查找选中不同控件（一次点击搜索框、一次读正文）。
@@ -487,6 +490,264 @@ mod uia {
         }
     }
 
+    /// 在左侧会话列表里找名字含 `want` 的会话项，返回 (x, y, name, how)。
+    ///
+    /// 两趟查找：
+    ///   1) 严格趟：Hyperlink 且 class 含 `conversation-item`（老版 WorkBuddy 的写法）；
+    ///   2) 宽松趟：名字含 `want` 且矩形落在窗口左侧 30% 内、高度 18..80 —— 新版
+    ///      Electron 侧栏不把会话项暴露成 conversation-item，只按名字找会落空，
+    ///      结果是“人在别的会话时永远切不回来、投递必然失败”。
+    ///
+    /// 只做查找、不点击：`ensure_conversation` 用它决定点哪儿，`win-probe` 用它
+    /// 单独验证“这条会话现在点得到吗”，避免为了确认配置而真的点一下。
+    pub fn find_conversation_item(
+        hwnd: usize,
+        want: &str,
+    ) -> Result<Option<(i32, i32, String, &'static str)>, String> {
+        let want = want.trim();
+        if want.is_empty() {
+            return Ok(None);
+        }
+        let mut wr = super::sys::RECT::default();
+        unsafe { super::sys::GetWindowRect(hwnd as super::sys::HWND, &mut wr) };
+        let sidebar_right = wr.left + ((wr.right - wr.left) as f32 * 0.30) as i32;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("创建 UIAutomation 失败：{e}"))?;
+            let root = automation
+                .ElementFromHandle(HWND(hwnd as *mut core::ffi::c_void))
+                .map_err(|e| format!("取窗口 UIA 根失败：{e}"))?;
+            let condition = automation
+                .CreateTrueCondition()
+                .map_err(|e| format!("创建 UIA 条件失败：{e}"))?;
+            let elements = root
+                .FindAll(TreeScope_Descendants, &condition)
+                .map_err(|e| format!("枚举 UIA 控件失败：{e}"))?;
+            let count = elements
+                .Length()
+                .map_err(|e| format!("读取 UIA 控件数失败：{e}"))?;
+
+            // 紧凑趟：只要名字命中就在候选里，最后按“面积最小”取，尽量点到文字/条目本身
+            // 而不是包住整个侧栏的容器（点容器中心会落到列表中间的空白处）。
+            let mut loose: Option<(i64, i32, i32, String)> = None;
+            for i in 0..count {
+                let Ok(el) = elements.GetElement(i) else {
+                    continue;
+                };
+                let name = el.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+                if !name.contains(want) {
+                    continue;
+                }
+                if el
+                    .CurrentIsOffscreen()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Ok(r) = el.CurrentBoundingRectangle() else {
+                    continue;
+                };
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                if w < 80 || !(18..=80).contains(&h) || w > 420 {
+                    continue;
+                }
+                let class = el
+                    .CurrentClassName()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let strict = el.CurrentControlType().ok() == Some(UIA_HyperlinkControlTypeId)
+                    && class.contains("conversation-item");
+                let in_sidebar = r.right <= sidebar_right + 8;
+                if !strict && !in_sidebar {
+                    continue;
+                }
+                let mut p = POINT::default();
+                let point = el
+                    .GetClickablePoint(&mut p)
+                    .ok()
+                    .map(|_| (p.x, p.y))
+                    .unwrap_or(((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+                if strict {
+                    return Ok(Some((point.0, point.1, name, "conversation-item")));
+                }
+                let area = (w as i64) * (h as i64);
+                if loose.as_ref().map(|(a, _, _, _)| area < *a).unwrap_or(true) {
+                    loose = Some((area, point.0, point.1, name));
+                }
+            }
+            Ok(loose.map(|(_, x, y, name)| (x, y, name, "sidebar-name")))
+        }
+    }
+
+    /// 当前会话是不是 `want`：认“标题文本出现在窗口顶部横幅里”这件事。
+    ///
+    /// 不用 `current_conversation_title` 的启发式——它靠“离窗口中心最近”挑文本，
+    /// 会话一滚动就会挑到消息气泡（实测把 assistant 的正文当成了会话名），
+    /// 于是“明明在目标会话里”被判成不在，接着去点侧栏、点完又验证不通过，投递直接失败。
+    /// 顶部横幅的坐标范围很窄（窗口顶 + 130 像素内），不会被正文挤占。
+    fn header_shows(hwnd: usize, want: &str) -> bool {
+        let want = want.trim();
+        if want.is_empty() {
+            return true;
+        }
+        let mut wr = super::sys::RECT::default();
+        unsafe { super::sys::GetWindowRect(hwnd as super::sys::HWND, &mut wr) };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(automation) =
+                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            else {
+                return false;
+            };
+            let Ok(root) = automation.ElementFromHandle(HWND(hwnd as *mut core::ffi::c_void))
+            else {
+                return false;
+            };
+            let Ok(condition) = automation.CreateTrueCondition() else {
+                return false;
+            };
+            let Ok(elements) = root.FindAll(TreeScope_Descendants, &condition) else {
+                return false;
+            };
+            let Ok(count) = elements.Length() else {
+                return false;
+            };
+            for i in 0..count {
+                let Ok(el) = elements.GetElement(i) else {
+                    continue;
+                };
+                let name = el.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+                if !name.contains(want) {
+                    continue;
+                }
+                let Ok(r) = el.CurrentBoundingRectangle() else {
+                    continue;
+                };
+                let h = r.bottom - r.top;
+                let w = r.right - r.left;
+                if !(14..=45).contains(&h) || !(40..=600).contains(&w) {
+                    continue;
+                }
+                if r.top < wr.top + 10 || r.bottom > wr.top + 130 {
+                    continue;
+                }
+                if r.left < wr.left + 80 {
+                    continue;
+                }
+                return true;
+            }
+            false
+        }
+    }
+
+    /// 诊断用：列出名字含 `want`、落在左侧栏里的候选控件，附带控件类型与选中态。
+    fn conversation_candidates(hwnd: usize, want: &str) -> Vec<serde_json::Value> {
+        use serde_json::json;
+        let want = want.trim();
+        if want.is_empty() {
+            return Vec::new();
+        }
+        let mut wr = super::sys::RECT::default();
+        unsafe { super::sys::GetWindowRect(hwnd as super::sys::HWND, &mut wr) };
+        let sidebar_right = wr.left + ((wr.right - wr.left) as f32 * 0.30) as i32;
+        let mut out = Vec::new();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(automation) =
+                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            else {
+                return out;
+            };
+            let Ok(root) = automation.ElementFromHandle(HWND(hwnd as *mut core::ffi::c_void))
+            else {
+                return out;
+            };
+            let Ok(condition) = automation.CreateTrueCondition() else {
+                return out;
+            };
+            let Ok(elements) = root.FindAll(TreeScope_Descendants, &condition) else {
+                return out;
+            };
+            let Ok(count) = elements.Length() else {
+                return out;
+            };
+            for i in 0..count {
+                let Ok(el) = elements.GetElement(i) else {
+                    continue;
+                };
+                let name = el.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+                if !name.contains(want) {
+                    continue;
+                }
+                let Ok(r) = el.CurrentBoundingRectangle() else {
+                    continue;
+                };
+                if r.right > sidebar_right + 8 || r.bottom - r.top < 18 {
+                    continue;
+                }
+                let selected = el
+                    .GetCurrentPattern(UIA_SelectionItemPatternId)
+                    .ok()
+                    .and_then(|p| p.cast::<IUIAutomationSelectionItemPattern>().ok())
+                    .and_then(|p| p.CurrentIsSelected().ok().map(|b| b.as_bool()));
+                out.push(json!({
+                    "name": name,
+                    "type": format!("{:?}", el.CurrentControlType().ok()),
+                    "class": el.CurrentClassName().map(|s| s.to_string()).unwrap_or_default(),
+                    "rect": [r.left, r.top, r.right, r.bottom],
+                    "selected": selected,
+                }));
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// 只读体检：目标窗口现在能不能接收投递。
+    ///
+    /// 返回会话标题、会话列表命中情况、composer 是否存在/有焦点/在哪儿，
+    /// 全部走 UIA 读，不点鼠标、不碰剪贴板，因此可以随时跑。
+    pub fn probe(hwnd: usize, want: &str) -> serde_json::Value {
+        use serde_json::{json, Value};
+        let conversation_title = current_conversation_title(hwnd).unwrap_or_default();
+        let item = find_conversation_item(hwnd, want);
+        let (composer, rect) = match find_composer(hwnd) {
+            Some((_, r)) => (true, json!([r.0, r.1, r.2, r.3])),
+            None => (false, Value::Null),
+        };
+        let focused = if composer {
+            input_has_focus(hwnd)
+        } else {
+            false
+        };
+        let composer_len = if composer {
+            composer_text(hwnd).map(|t| t.chars().count()).unwrap_or(0)
+        } else {
+            0
+        };
+        json!({
+            "conversation_title": conversation_title,
+            "conversation_want": want.trim(),
+            "conversation_matched": !want.trim().is_empty() && conversation_title.contains(want.trim()),
+            "header_match": header_shows(hwnd, want),
+            "conversation_item": match &item {
+                Ok(Some((x, y, name, how))) => json!({"name": name, "click": [x, y], "via": how}),
+                Ok(None) => Value::Null,
+                Err(e) => json!({"error": e}),
+            },
+            "conversation_candidates": conversation_candidates(hwnd, want),
+            "composer": composer,
+            "composer_focused": focused,
+            "composer_rect": rect,
+            "composer_text_len": composer_len,
+        })
+    }
+
     /// 确保目标会话是当前活动会话：
     /// 1) 已匹配则直接返回；
     /// 2) 未匹配时在左侧会话列表找 name 含 `want` 的 Hyperlink（class 含 conversation-item），
@@ -569,11 +830,91 @@ mod uia {
         Err(format!("点击会话后仍未匹配目标标题：当前={current:?} 目标={want:?}"))
     }
 
+    /// 确保目标会话是当前活动会话：
+    /// 1) 已匹配则直接返回；
+    /// 2) 未匹配时在左侧会话列表找 name 含 `want` 的 Hyperlink（class 含 conversation-item），
+    ///    点击它并等标题变化；
+    /// 3) 找不到/切换失败时返回错误，由调用方保留 WAL、不 ACK，绝不能把消息投进错误会话。
+    pub fn ensure_conversation_workbuddy(hwnd: usize, want: &str) -> Result<(), String> {
+        let want = want.trim();
+        if want.is_empty() {
+            return Ok(());
+        }
+        super::activate_window(hwnd)?;
+        if header_shows(hwnd, want) {
+            eprintln!("[conversation] 顶部横幅已是目标会话：{want:?}");
+            return Ok(());
+        }
+        eprintln!("[conversation] 顶部横幅未显示 {want:?}，准备从会话列表切换");
+
+        let click_pos = find_conversation_item(hwnd, want)?;
+
+        let Some((x, y, name, how)) = click_pos else {
+            return Err(format!("会话列表中没有找到包含 {want:?} 的会话项"));
+        };
+        eprintln!("[conversation] 点击会话 {name:?} @({x},{y})（{how}）");
+        unsafe {
+            let h = hwnd as super::sys::HWND;
+            let pt = super::sys::POINT { x: x as c_long, y: y as c_long };
+            let hit = super::sys::WindowFromPoint(pt);
+            if hit.is_null() || super::sys::GetAncestor(hit, super::sys::GA_ROOT) != h {
+                return Err(format!("会话列表点击坐标被其它窗口遮挡（hit hwnd={:#x}）", hit as usize));
+            }
+            super::sys::SetCursorPos(x, y);
+            super::sys::Sleep(80);
+            super::sys::mouse_event(super::sys::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+            super::sys::Sleep(50);
+            super::sys::mouse_event(super::sys::MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+        }
+
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if header_shows(hwnd, want) {
+                eprintln!("[conversation] 已切换到目标会话：{want:?}");
+                return Ok(());
+            }
+        }
+        let current = current_conversation_title(hwnd).unwrap_or_else(|| "<unknown>".into());
+        Err(format!("点击会话后顶部横幅仍未显示目标：当前读到={current:?} 目标={want:?}"))
+    }
+
     /// 当前键盘焦点是否已经在 composer 上。Electron 应用（WorkBuddy）打开欢迎页时
     /// 会自动聚焦输入框，此时再按 UIA 矩形点一次反而可能点到建议按钮，必须先读焦点。
     pub(super) fn input_has_focus(hwnd: usize) -> bool {
         let Some((el, _)) = find_composer(hwnd) else { return false };
         unsafe { el.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false) }
+    }
+
+    /// 焦点元素本身看起来就是输入区（Edit/Document/Group，矩形在目标窗口内、够高）。
+    ///
+    /// composer 的树查找（FindAll + TrueCondition）在 Chromium 大页面上偶尔会慢到
+    /// 拿不到结果，而 `GetFocusedElement` 仍然能直接给出真正的输入控件。
+    /// 点击后用它做“焦点是否真的进了 composer”的兜底确认（ISS-MWTYXE8O-22919B）。
+    pub(super) fn focused_is_composer(hwnd: usize) -> bool {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let automation: IUIAutomation =
+                match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+                    Ok(a) => a,
+                    Err(_) => return false,
+                };
+            let Ok(el) = automation.GetFocusedElement() else { return false };
+            let Ok(ct) = el.CurrentControlType() else { return false };
+            if ct != UIA_EditControlTypeId
+                && ct != UIA_DocumentControlTypeId
+                && ct != UIA_GroupControlTypeId
+            {
+                return false;
+            }
+            let Ok(r) = el.CurrentBoundingRectangle() else { return false };
+            if r.right - r.left < 40 || r.bottom - r.top < 12 { return false; }
+            // 焦点控件必须落在目标窗口里，否则焦点其实在别的应用上。
+            let mut wr = super::sys::RECT::default();
+            super::sys::GetWindowRect(hwnd as super::sys::HWND, &mut wr);
+            let cx = (r.left + r.right) / 2;
+            let cy = (r.top + r.bottom) / 2;
+            cx > wr.left && cx < wr.right && cy > wr.top && cy < wr.bottom
+        }
     }
 }
 
@@ -934,10 +1275,46 @@ pub fn activate_window(_hwnd: usize) -> Result<(), String> {
     Err("窗口桥仅在 Windows 上可用".into())
 }
 
-/// 确保目标会话是当前活动会话。Windows 上用 UIA 读标题并点击左侧会话项；
-/// 非 Windows 直接返回不支持。
+/// 目标窗口是不是 WorkBuddy（含大小写、`WorkBuddy.exe` 这类写法）。
+pub fn is_workbuddy(app: &str) -> bool {
+    app.to_ascii_lowercase().contains("workbuddy")
+}
+
+/// 确保目标会话是当前活动会话。豆包等窗口沿用原来的标题启发式 + 严格
+/// `conversation-item` 查找；WorkBuddy 才走顶部横幅 + 几何兜底的新路径。
 pub fn ensure_conversation(hwnd: usize, want: &str) -> Result<(), String> {
     uia::ensure_conversation(hwnd, want)
+}
+
+/// WorkBuddy 专用：顶部横幅判定 + 侧栏几何兜底。
+#[cfg(windows)]
+pub fn ensure_conversation_workbuddy(hwnd: usize, want: &str) -> Result<(), String> {
+    uia::ensure_conversation_workbuddy(hwnd, want)
+}
+
+#[cfg(not(windows))]
+pub fn ensure_conversation_workbuddy(_hwnd: usize, _want: &str) -> Result<(), String> {
+    Err("窗口桥仅在 Windows 上可用".into())
+}
+
+/// 按目标应用选择会话识别策略；`app` 为空或豆包时保持旧行为。
+pub fn ensure_conversation_for(hwnd: usize, want: &str, app: &str) -> Result<(), String> {
+    if is_workbuddy(app) {
+        ensure_conversation_workbuddy(hwnd, want)
+    } else {
+        ensure_conversation(hwnd, want)
+    }
+}
+
+/// 只读体检：会话标题、会话列表命中、composer 是否就位。不点击、不粘贴。
+#[cfg(windows)]
+pub fn probe(hwnd: usize, want: &str) -> Value {
+    uia::probe(hwnd, want)
+}
+
+#[cfg(not(windows))]
+pub fn probe(_hwnd: usize, _want: &str) -> Value {
+    json!({"error": "窗口桥仅在 Windows 上可用"})
 }
 
 /// 写文本到系统剪贴板（Unicode）。调用方负责先 OpenClipboard。
@@ -1162,17 +1539,60 @@ fn click_composer_once(hwnd: usize, click_x_ratio: f64, click_y_ratio: f64) -> R
     Ok(())
 }
 
-/// 增强发送：激活 → 点击窗口底部输入框区域取得键盘焦点 → 剪贴板粘贴 → 可选回车。
-/// 对豆包等 Electron 聊天窗口最稳：先点击确保焦点落在输入框，再粘贴。
-///
-/// 点击后前台偶尔会被其它窗口瞬时抢走（真机实测 `win-send` 一次就失败，
-/// 重新激活后同一命令成功）。这里对“激活+点击+前台校验”最多重试 3 次；
-/// 只有 3 次都失败才返回错误，避免因为一次前台抖动丢掉整条补投。
+/// 轮询确认 composer 真的拿到了键盘焦点。
+/// 先问“当前焦点元素是不是输入控件”（便宜、不遍历树），再退到 composer 元素自己的
+/// 焦点标志（需要树查找，慢一些）。任一成立就算就绪。
 #[cfg(windows)]
-pub fn send_text_click_paste(
-    hwnd: usize, text: &str, press_enter: bool, click_x_ratio: f64, click_y_ratio: f64,
+fn wait_composer_focus(hwnd: usize, timeout_ms: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        if uia::focused_is_composer(hwnd) || uia::input_has_focus(hwnd) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+}
+
+/// 点击 composer 并确认焦点就绪后才返回 Ok。焦点没拿到就报错、**不粘贴**。
+///
+/// 这是 ISS-MWTYXE8O-22919B 的核心修复点之一：旧实现在点击动作成功（鼠标落点对、
+/// 前台仍是目标窗口）后就直接粘贴，实际上 composer 并没有拿到焦点，文字落空、
+/// 校验失败，5 秒后再来一遍，同一条正文被反复粘贴。
+#[cfg(windows)]
+fn click_composer_until_ready(
+    hwnd: usize, click_x_ratio: f64, click_y_ratio: f64,
 ) -> Result<(), String> {
-    let text = &crate::ops::strip_control_chars(text);
+    let mut last_err = String::new();
+    for attempt in 1..=3 {
+        match click_composer_once(hwnd, click_x_ratio, click_y_ratio) {
+            Ok(()) => {
+                if wait_composer_focus(hwnd, 700) {
+                    return Ok(());
+                }
+                last_err = "点击后 composer 未获得键盘焦点".to_string();
+            }
+            Err(e) => last_err = e,
+        }
+        if attempt < 3 {
+            eprintln!("[winmsg] composer 第 {attempt} 次点击未就绪：{last_err}");
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+    if !last_err.is_empty() {
+        return Err(format!("{last_err}（点击重试 3 次仍失败）"));
+    }
+    Ok(())
+}
+
+/// 点击 composer 的旧路径：只校验点击动作/前台，不额外确认键盘焦点。
+/// 豆包窗口沿用这一路径，避免新增的焦点判定改变既有行为。
+#[cfg(windows)]
+fn click_composer_legacy(
+    hwnd: usize, click_x_ratio: f64, click_y_ratio: f64,
+) -> Result<(), String> {
     let mut last_err = String::new();
     for attempt in 1..=3 {
         match click_composer_once(hwnd, click_x_ratio, click_y_ratio) {
@@ -1192,7 +1612,23 @@ pub fn send_text_click_paste(
     if !last_err.is_empty() {
         return Err(format!("{last_err}（点击重试 3 次仍失败）"));
     }
-    // 点击已经拿到焦点，接着粘贴前把窗口压在其它窗口之上，避免中途被遮挡抢走。
+    Ok(())
+}
+
+/// 增强发送：激活 → 点击窗口底部输入框区域取得键盘焦点 → 剪贴板粘贴 → 可选回车。
+/// `workbuddy=true` 时点击后必须确认 composer 真的拿到焦点才粘贴；豆包走旧路径。
+#[cfg(windows)]
+fn send_text_click_paste_impl(
+    hwnd: usize, text: &str, press_enter: bool, click_x_ratio: f64, click_y_ratio: f64,
+    workbuddy: bool,
+) -> Result<(), String> {
+    let text = &crate::ops::strip_control_chars(text);
+    if workbuddy {
+        click_composer_until_ready(hwnd, click_x_ratio, click_y_ratio)?;
+    } else {
+        click_composer_legacy(hwnd, click_x_ratio, click_y_ratio)?;
+    }
+    // 焦点已确认/点击已成功，粘贴前把窗口压在其它窗口之上，避免中途被遮挡抢走。
     let _top = TopmostGuard::hold(hwnd);
     unsafe {
         let h = hwnd as sys::HWND;
@@ -1213,6 +1649,30 @@ pub fn send_text_click_paste(
     Ok(())
 }
 
+/// 通用入口：默认保持豆包旧行为。
+#[cfg(windows)]
+pub fn send_text_click_paste(
+    hwnd: usize, text: &str, press_enter: bool, click_x_ratio: f64, click_y_ratio: f64,
+) -> Result<(), String> {
+    send_text_click_paste_impl(hwnd, text, press_enter, click_x_ratio, click_y_ratio, false)
+}
+
+/// WorkBuddy 专用入口：点击后确认 composer 焦点。
+#[cfg(windows)]
+pub fn send_text_click_paste_workbuddy(
+    hwnd: usize, text: &str, press_enter: bool, click_x_ratio: f64, click_y_ratio: f64,
+) -> Result<(), String> {
+    send_text_click_paste_impl(hwnd, text, press_enter, click_x_ratio, click_y_ratio, true)
+}
+
+/// 按目标应用选择点击粘贴策略；`app` 为空或豆包时保持旧行为。
+#[cfg(windows)]
+pub fn send_text_click_paste_for(
+    hwnd: usize, app: &str, text: &str, press_enter: bool, click_x_ratio: f64, click_y_ratio: f64,
+) -> Result<(), String> {
+    send_text_click_paste_impl(hwnd, text, press_enter, click_x_ratio, click_y_ratio, is_workbuddy(app))
+}
+
 #[cfg(not(windows))]
 pub fn send_text_click_paste(
     _hwnd: usize, _text: &str, _press_enter: bool, _click_x_ratio: f64, _click_y_ratio: f64,
@@ -1220,13 +1680,54 @@ pub fn send_text_click_paste(
     Err("窗口桥仅在 Windows 上可用".into())
 }
 
+#[cfg(not(windows))]
+pub fn send_text_click_paste_workbuddy(
+    _hwnd: usize, _text: &str, _press_enter: bool, _click_x_ratio: f64, _click_y_ratio: f64,
+) -> Result<(), String> {
+    Err("窗口桥仅在 Windows 上可用".into())
+}
+
+#[cfg(not(windows))]
+pub fn send_text_click_paste_for(
+    _hwnd: usize, _app: &str, _text: &str, _press_enter: bool, _click_x_ratio: f64, _click_y_ratio: f64,
+) -> Result<(), String> {
+    Err("窗口桥仅在 Windows 上可用".into())
+}
+
+/// 粘贴决策。把“要不要再贴一次”的判断抽成纯函数，便于判据覆盖（ISS-MWTYXE8O-22919B）：
+/// * `AlreadyDelivered`：聊天正文里已经有这条（正文计数 > 输入区计数），绝不再贴；
+/// * `SubmitDraft`：正文里没有、输入区里正好有（上一轮贴成功但没提交），只提交不再贴；
+/// * `Paste`：确实没进过，正常粘贴。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PastePlan {
+    AlreadyDelivered,
+    SubmitDraft,
+    Paste,
+}
+
+/// `composer_len` 是输入区内容长度：容器级 doc_editor 会把整段聊天正文算进来，
+/// 那种超长“输入区”不是草稿，按 Paste 处理由粘贴后校验裁决，不能当成草稿直接回车。
+pub(crate) fn plan_paste(doc_count: usize, composer_count: usize, composer_len: usize) -> PastePlan {
+    if doc_count > composer_count {
+        PastePlan::AlreadyDelivered
+    } else if doc_count == 0 && composer_count > 0 && composer_len < 4000 {
+        PastePlan::SubmitDraft
+    } else {
+        PastePlan::Paste
+    }
+}
+
 /// 发送并验证：先粘贴不回车，读 composer 的 ValuePattern，确认文本真的进了输入框，
 /// 再按回车，并确认输入框被清空。返回 `true` 表示 ValuePattern 验证通过；
 /// `false` 表示控件不支持 ValuePattern、只能确认粘贴动作已执行（日志会明确写“未验证”），
 /// 不会把“只点了鼠标”冒充成已送达。
+///
+/// `workbuddy=true` 才启用“正文已上屏/草稿只提交”判决和焦点确认；
+/// 豆包仍走原来的计数闸 + 旧点击路径，避免 WorkBuddy 的几何/焦点假设改变豆包投递。
 #[cfg(windows)]
-pub fn send_text_click_paste_checked(
+fn send_text_click_paste_checked_impl(
     hwnd: usize, text: &str, press_enter: bool, click_x_ratio: f64, click_y_ratio: f64,
+    workbuddy: bool,
 ) -> Result<bool, String> {
     // 去重标记取消息头部的方括号标签（如 [Synapse #551]），不要取前 24 个字符：
     // format_hub_message 会在标签后换行/拼接标题，按 24 字符截取会跨行，UIA 正文里
@@ -1250,10 +1751,25 @@ pub fn send_text_click_paste_checked(
     // 正文次数 > 容器次数，说明至少有一条已经在聊天记录里，属于重复投递。
     let composer_count = composer_now.matches(&marker).count()
         .max(value_now.matches(&marker).count());
-    let doc_before = uia::document_text(hwnd);
+    let doc_before = uia::document_text(hwnd).or_else(|| {
+        if workbuddy {
+            // UIA 读不到正文（记事本、部分 Electron 页面）时退到“全选复制”读窗口文本。
+            // 少了这一层，“这条是不是已经上屏”永远判不出来，重试就会把同一条再贴一遍。
+            read_window_text_for(hwnd, true, workbuddy).ok()
+        } else {
+            None
+        }
+    });
     let doc_before_count = doc_before.as_deref()
         .map(|d| d.matches(&marker).count()).unwrap_or(0);
-    if doc_before_count > composer_count {
+    let plan = if workbuddy {
+        plan_paste(doc_before_count, composer_count, composer_now.chars().count())
+    } else if doc_before_count > composer_count {
+        PastePlan::AlreadyDelivered
+    } else {
+        PastePlan::Paste
+    };
+    if plan == PastePlan::AlreadyDelivered {
         eprintln!("[winmsg] 正文已含 {marker:?}（document={doc_before_count} > composer={composer_count}），判定已投递，跳过重复粘贴");
         return Ok(true);
     }
@@ -1265,13 +1781,23 @@ pub fn send_text_click_paste_checked(
     let already_focused = uia::input_has_focus(hwnd);
     eprintln!("[winmsg] composer 读取方式：value_pattern={} uia_text={} focused={}",
               had_value.is_some(), direct_text, already_focused);
-    if already_focused {
+
+    // WorkBuddy：正文已经在输入框里（上一轮粘贴成功，但没提交/没回车）时只提交，
+    // 不再贴一遍；豆包不会进入这个分支（plan 只可能是 AlreadyDelivered/Paste）。
+    if plan == PastePlan::SubmitDraft {
+        eprintln!("[winmsg] 正文已在 composer（{marker:?}），跳过重复粘贴，直接提交");
+    } else if already_focused {
         // WorkBuddy 欢迎页会自己把光标放进 composer；UIA 的矩形在部分 Electron
         // 页面是旧布局坐标，再点一次可能点到上方建议按钮，所以有焦点就直接粘贴。
         eprintln!("[winmsg] composer 已有键盘焦点，跳过点击，直接粘贴");
         send_text_paste(hwnd, text, false)?;
+    } else if workbuddy {
+        // WorkBuddy：点击后必须确认 composer 真的拿到焦点，确认不了就不贴。
+        click_composer_until_ready(hwnd, click_x_ratio, click_y_ratio)?;
+        send_text_paste(hwnd, text, false)?;
     } else {
-        send_text_click_paste(hwnd, text, false, click_x_ratio, click_y_ratio)?;
+        // 豆包：沿用原来“点击 + 粘贴 + TopmostGuard”一体化路径，不额外读焦点。
+        send_text_click_paste_impl(hwnd, text, false, click_x_ratio, click_y_ratio, false)?;
     }
     let mut entered = false;
     if had_value.is_some() {
@@ -1295,7 +1821,7 @@ pub fn send_text_click_paste_checked(
         // 如果点击落到了聊天正文，读到的正文不含本条 seq 标记，验证会失败，
         // 不会再把“只点了鼠标”当成已投递。
         for _ in 0..20 {
-            if read_window_text(hwnd, true).map(|t| t.contains(&marker)).unwrap_or(false) {
+            if read_window_text_for(hwnd, true, workbuddy).map(|t| t.contains(&marker)).unwrap_or(false) {
                 entered = true;
                 break;
             }
@@ -1316,7 +1842,13 @@ pub fn send_text_click_paste_checked(
                 return Ok(true);
             }
         }
-        return Err("粘贴后输入框没有出现预期文本：点击没有把焦点送进 composer".into());
+        // WorkBuddy 走到这里说明焦点已确认、粘贴也执行了，但回读不到标记；
+        // 豆包则可能是点击没把焦点送进 composer。错误文案分开，避免排障查错方向。
+        return if workbuddy {
+            Err("粘贴后输入框没有出现预期文本（焦点已确认、粘贴已执行，但回读不到标记）".into())
+        } else {
+            Err("粘贴后输入框没有出现预期文本：点击没有把焦点送进 composer".into())
+        };
     }
     if !press_enter {
         return Ok(had_value.is_some() || direct_text);
@@ -1359,7 +1891,7 @@ pub fn send_text_click_paste_checked(
         }
     } else {
         for _ in 0..20 {
-            if read_window_text(hwnd, true).map(|t| !t.contains(&marker)).unwrap_or(false) {
+            if read_window_text_for(hwnd, true, workbuddy).map(|t| !t.contains(&marker)).unwrap_or(false) {
                 cleared = true;
                 break;
             }
@@ -1372,9 +1904,47 @@ pub fn send_text_click_paste_checked(
     Ok(true)
 }
 
+/// 通用入口：默认保持豆包旧行为。
+#[cfg(windows)]
+pub fn send_text_click_paste_checked(
+    hwnd: usize, text: &str, press_enter: bool, click_x_ratio: f64, click_y_ratio: f64,
+) -> Result<bool, String> {
+    send_text_click_paste_checked_impl(hwnd, text, press_enter, click_x_ratio, click_y_ratio, false)
+}
+
+/// WorkBuddy 专用入口：去重/草稿判决 + 焦点确认。
+#[cfg(windows)]
+pub fn send_text_click_paste_checked_workbuddy(
+    hwnd: usize, text: &str, press_enter: bool, click_x_ratio: f64, click_y_ratio: f64,
+) -> Result<bool, String> {
+    send_text_click_paste_checked_impl(hwnd, text, press_enter, click_x_ratio, click_y_ratio, true)
+}
+
+/// 按目标应用选择发送策略；`app` 为空或豆包时保持旧行为。
+#[cfg(windows)]
+pub fn send_text_click_paste_checked_for(
+    hwnd: usize, app: &str, text: &str, press_enter: bool, click_x_ratio: f64, click_y_ratio: f64,
+) -> Result<bool, String> {
+    send_text_click_paste_checked_impl(hwnd, text, press_enter, click_x_ratio, click_y_ratio, is_workbuddy(app))
+}
+
 #[cfg(not(windows))]
 pub fn send_text_click_paste_checked(
     _hwnd: usize, _text: &str, _press_enter: bool, _click_x_ratio: f64, _click_y_ratio: f64,
+) -> Result<bool, String> {
+    Err("窗口桥仅在 Windows 上可用".into())
+}
+
+#[cfg(not(windows))]
+pub fn send_text_click_paste_checked_workbuddy(
+    _hwnd: usize, _text: &str, _press_enter: bool, _click_x_ratio: f64, _click_y_ratio: f64,
+) -> Result<bool, String> {
+    Err("窗口桥仅在 Windows 上可用".into())
+}
+
+#[cfg(not(windows))]
+pub fn send_text_click_paste_checked_for(
+    _hwnd: usize, _app: &str, _text: &str, _press_enter: bool, _click_x_ratio: f64, _click_y_ratio: f64,
 ) -> Result<bool, String> {
     Err("窗口桥仅在 Windows 上可用".into())
 }
@@ -1453,7 +2023,7 @@ unsafe fn set_clipboard_raw_text(text: &str) {
 /// 抓取目标窗口的全文：激活 → 保存剪贴板 → Ctrl+A/Ctrl+C → 读剪贴板 → 还原剪贴板。
 /// 尽力而为：部分自绘/非文本窗口会失败或返回空。
 #[cfg(windows)]
-pub fn read_window_text(hwnd: usize, restore_clipboard: bool) -> Result<String, String> {
+fn read_window_text_impl(hwnd: usize, restore_clipboard: bool, strict: bool) -> Result<String, String> {
     activate_window(hwnd)?;
     unsafe {
         let h = hwnd as sys::HWND;
@@ -1473,7 +2043,21 @@ pub fn read_window_text(hwnd: usize, restore_clipboard: bool) -> Result<String, 
         key(sys::VK_C, true);
         key(sys::VK_CONTROL, true);
         sys::Sleep(180);
+        // 剪贴板序号没变说明 Ctrl+C 根本没发生（焦点不在正文、或窗口没接键盘）。
+        // 这时剪贴板里很可能还是我们刚粘贴进去的正文，原样返回就会把“没送达”
+        // 读成“已上屏”——这正是 ISS-MWTYXE8O-22919B 里要杜绝的假成功。
+        if strict && sys::GetClipboardSequenceNumber() == seq_before {
+            return Err("目标窗口没有响应复制（Ctrl+A/C 未产生新的剪贴板内容），读不到正文".into());
+        }
         let grabbed = get_clipboard_text();
+        if strict {
+            // Ctrl+A 把整段正文留在“全选”状态；调用方紧接着按回车时，选中状态下回车
+            // 会把正文替换成一个换行——消息看上去“发送成功”其实被删了（假成功）。
+            // 复制完把插入点折叠到选区末尾（右键一次即取消选中并定位到末尾）。
+            key(sys::VK_RIGHT, false);
+            key(sys::VK_RIGHT, true);
+            sys::Sleep(60);
+        }
         if restore_clipboard && sys::GetClipboardSequenceNumber() != seq_before {
             if let Some(s) = saved {
                 set_clipboard_raw_text(&s);
@@ -1483,8 +2067,34 @@ pub fn read_window_text(hwnd: usize, restore_clipboard: bool) -> Result<String, 
     }
 }
 
+/// 通用读取：默认保持豆包旧行为（不额外校验剪贴板序号、不移动插入点）。
+#[cfg(windows)]
+pub fn read_window_text(hwnd: usize, restore_clipboard: bool) -> Result<String, String> {
+    read_window_text_impl(hwnd, restore_clipboard, false)
+}
+
+/// WorkBuddy 专用：剪贴板没变化就判定读取失败，并把插入点折叠到选区末尾。
+#[cfg(windows)]
+pub fn read_window_text_workbuddy(hwnd: usize, restore_clipboard: bool) -> Result<String, String> {
+    read_window_text_impl(hwnd, restore_clipboard, true)
+}
+
+#[cfg(windows)]
+fn read_window_text_for(hwnd: usize, restore_clipboard: bool, workbuddy: bool) -> Result<String, String> {
+    if workbuddy {
+        read_window_text_workbuddy(hwnd, restore_clipboard)
+    } else {
+        read_window_text(hwnd, restore_clipboard)
+    }
+}
+
 #[cfg(not(windows))]
 pub fn read_window_text(_hwnd: usize, _restore_clipboard: bool) -> Result<String, String> {
+    Err("窗口桥仅在 Windows 上可用".into())
+}
+
+#[cfg(not(windows))]
+pub fn read_window_text_workbuddy(_hwnd: usize, _restore_clipboard: bool) -> Result<String, String> {
     Err("窗口桥仅在 Windows 上可用".into())
 }
 
@@ -1519,7 +2129,7 @@ pub fn send_to_window(
 ) -> Result<(String, String), String> {
     let w = resolve_window(app, title_contains)?;
     let used = if method == "click" || method.is_empty() {
-        send_text_click_paste(w.hwnd, text, press_enter, click_x, click_y)?;
+        send_text_click_paste_for(w.hwnd, app, text, press_enter, click_x, click_y)?;
         "click-paste"
     } else if method == "copy" {
         send_text_copydata(w.hwnd, text, 2000).map(|_| ())?;
@@ -1541,4 +2151,49 @@ pub fn op_result(op: &str, ok: bool, extra: Value) -> Value {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 防重复粘贴判据（ISS-MWTYXE8O-22919B）：正文已有这条就绝不再贴。
+    #[test]
+    fn paste_plan_skips_when_already_on_screen() {
+        assert_eq!(plan_paste(1, 0, 0), PastePlan::AlreadyDelivered);
+        assert_eq!(plan_paste(2, 1, 120), PastePlan::AlreadyDelivered);
+    }
+
+    /// 正文已在输入框、但还没提交：只提交，不再贴一遍（否则草稿里会出现两份）。
+    #[test]
+    fn paste_plan_submits_draft_without_repasting() {
+        assert_eq!(plan_paste(0, 1, 80), PastePlan::SubmitDraft);
+        assert_eq!(plan_paste(0, 3, 3999), PastePlan::SubmitDraft);
+    }
+
+    /// 计数相同（容器把聊天正文也算进输入区）或输入区超长时不能判成草稿，
+    /// 否则会在空输入框上回车，把“没送到”变成假成功。
+    #[test]
+    fn paste_plan_does_not_treat_container_text_as_draft() {
+        assert_eq!(plan_paste(2, 2, 900), PastePlan::Paste);
+        assert_eq!(plan_paste(0, 1, 5000), PastePlan::Paste);
+    }
+
+    /// 什么都没进过就是正常粘贴。
+    #[test]
+    fn paste_plan_pastes_when_absent() {
+        assert_eq!(plan_paste(0, 0, 0), PastePlan::Paste);
+    }
+
+    /// 只有 WorkBuddy 走新路径；豆包必须继续走旧路径。
+    #[test]
+    fn only_workbuddy_uses_new_window_path() {
+        assert!(is_workbuddy("WorkBuddy"));
+        assert!(is_workbuddy("workbuddy.exe"));
+        assert!(!is_workbuddy("豆包"));
+        assert!(!is_workbuddy("Doubao"));
+        assert!(!is_workbuddy(""));
+        // 列表串只作为兜底判断；实际投递前 window_targets 会拆成单个 app。
+        assert!(is_workbuddy("豆包,WorkBuddy"));
+    }
 }

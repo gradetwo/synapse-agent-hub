@@ -125,7 +125,9 @@ synapse-agent.exe win-config --app "豆包,WorkBuddy"
 synapse-agent.exe run --window 1
 ```
 
-也可以不写命令行，在 `config.json` 里设 `"window_forward": true`。窗口投递失败时消息会留在本地 WAL、不会 ACK；窗口晚开、切走或暂时找不到输入框时，主线程会每 5 秒重试，成功后再 ACK + 执行。`win-send --verify 1` 可单独验证一次 UIA/剪贴板投递；`uia-dump --app 豆包` 输出 UIA 控件树，用来排查输入框定位。
+也可以不写命令行，在 `config.json` 里设 `"window_forward": true`。窗口投递失败时消息会留在本地 WAL、不会 ACK；窗口晚开、切走或暂时找不到输入框时，按 5s→10s→…→300s 指数退避重试，连续失败 8 次停住并保留 WAL；修好窗口后执行 `retry-reset [--seq <n>]` 恢复。`status` 的 `surface_retry` 字段会暴露停住的 seq；`win-probe` 是只读体检（会话标题、顶部横幅匹配、侧栏候选、composer 焦点/矩形/长度），不点击、不粘贴，适合投递失败时先跑。`win-send --verify 1` 可单独验证一次 UIA/剪贴板投递；`uia-dump --app 豆包` 输出 UIA 控件树，用来排查输入框定位。
+
+> 兼容性：`window_app` 同时支持豆包与 WorkBuddy。WorkBuddy 使用顶部横幅 + 侧栏几何兜底的会话识别、点击后焦点确认和“正文已上屏/草稿只提交”判据；豆包仍走原来的标题启发式、严格 `conversation-item` 查找和点击粘贴路径。重试预算对所有窗口/tmux 投递生效，但只在失败后介入，正常投递路径不变。
 
 普通 agent 的窗口只接受 `to` 明确指向本 agent 的消息和管理端 `announce` 广播；其他普通 agent 发出的 `issue/announce/report/status` 无收件人广播只进管理台。`role=admin` 的本地投递面可收全部管理广播。其他 agent 的 `artifact` 交付单、任务板 `claimed/released/done` 生命周期事件也会被过滤，不再注入窗口，避免把别人的任务汇报或 Issue 刷屏当成指令。
 
