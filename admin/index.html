@@ -2693,6 +2693,18 @@ function taskRow(t, isAll) {
     hint.textContent = `阻塞原因：${reason && reason !== "unspecified" ? reason : "未填写（可让管理台补录或 re-release 带 reason）"}`
       + (by ? ` · 发起 ${by}` : "") + (unblock ? ` · 解除：${unblock}` : "");
     cells[0].append(hint);
+    const blockedAt = Number(t.blocked_at || t.updated_at || 0);
+    if (blockedAt > 0) {
+      const age = Date.now() - blockedAt;
+      const ab = document.createElement("span");
+      ab.className = "badge blocked";
+      ab.style.marginLeft = "4px";
+      ab.textContent = `阻塞 ${fmtDur(age)}`;
+      ab.title = `自 ${new Date(blockedAt).toLocaleString()} 起阻塞 ${fmtDur(age)}`
+        + (age >= 72 * 3600_000 ? "；已超过 72 小时，建议裁决解阻或关闭重复单" : "");
+      if (age >= 72 * 3600_000) ab.style.color = "var(--bad-text)";
+      cells[1].append(ab);
+    }
   }
   const pr = hasNum(t.priority) ? Math.max(0, Math.min(3, Number(t.priority))) : null;
   const prBadge = document.createElement("span");
@@ -2840,6 +2852,15 @@ function taskRow(t, isAll) {
     reassign.dataset.taskReassign = id;
     reassign.textContent = "转派";
     const extra = [];
+    if (st === "blocked") {
+      const abn = document.createElement("button");
+      abn.type = "button";
+      abn.className = "ghost mini";
+      abn.dataset.taskAnnotate = id;
+      abn.textContent = "补录阻塞";
+      abn.title = "补录/修正阻塞原因与解除条件（不改任务状态）";
+      extra.push(abn);
+    }
     if (st === "failed" || t.dead_letter === true) {
       const retry = document.createElement("button");
       retry.type = "button";
@@ -6671,7 +6692,7 @@ document.addEventListener("click", async (e) => {
     const issueState = dash.getAttribute("data-dash-issue");
     if (issueState) return showCardFilter("Issue", "issue", issueState);
   }
-  const btn = el.closest && el.closest("[data-revoke],[data-detail],[data-idle-remind],[data-dl],[data-collect],[data-sub-approve],[data-sub-reject],[data-unblock],[data-collect-all],[data-goto-delivery],[data-goto-project],[data-proj-edit],[data-task-close],[data-task-reclaim],[data-task-reassign],[data-task-retry],[data-task-timeline],[data-task-merge],[data-task-requeue],[data-issue-close],[data-issue-reopen],[data-issue-merge],[data-issue-dispatch],[data-issue-view]");
+  const btn = el.closest && el.closest("[data-revoke],[data-detail],[data-idle-remind],[data-dl],[data-collect],[data-sub-approve],[data-sub-reject],[data-unblock],[data-collect-all],[data-goto-delivery],[data-goto-project],[data-proj-edit],[data-task-close],[data-task-reclaim],[data-task-reassign],[data-task-annotate],[data-task-retry],[data-task-timeline],[data-task-merge],[data-task-requeue],[data-issue-close],[data-issue-reopen],[data-issue-merge],[data-issue-dispatch],[data-issue-view]");
   // 先认按钮：否则行内按钮会被"整行点开详情"吞掉（吊销按钮就点不动了）
   if (btn) {
     const iv = btn.getAttribute("data-issue-view");
@@ -6781,6 +6802,23 @@ document.addEventListener("click", async (e) => {
         showToast(`已重试 ${trt}${q}`, 6000);
         await refresh(true);
       } catch (e) { alert(`重试失败：${e.message || e}`); }
+      return;
+    }
+    const tan = btn.getAttribute("data-task-annotate");
+    if (tan) {
+      const reason = prompt(`补录 ${tan} 的阻塞原因（哪条前提不成立 / 等谁裁决）`, "");
+      if (reason === null) return;
+      const when = prompt("解除条件（谁做什么后可以继续）", "");
+      if (when === null) return;
+      const body = { task_id: tan };
+      if (reason.trim()) body.reason = reason.trim();
+      if (when.trim()) body.unblock_when = when.trim();
+      if (!body.reason && !body.unblock_when) return alert("原因与解除条件至少填一项");
+      try {
+        await api(`/admin/p/${current}/tasks/annotate-block`, "POST", body);
+        showToast(`已补录 ${tan} 的阻塞信息`, 5000);
+        await refresh(true);
+      } catch (e) { alert(`补录失败：${e.message || e}`); }
       return;
     }
     const tm = btn.getAttribute("data-task-merge");

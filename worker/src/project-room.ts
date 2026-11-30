@@ -24,6 +24,9 @@ const RECLAIM_OFFLINE_MS = 10 * 60_000;
 const RECLAIM_MIN_IDLE_MS = 3 * 60_000;
 /** 幽灵忙碌的观测期：正常交卷后 active 还会指向 done 任务几秒，过了这个窗口才告警。 */
 const GHOST_NOTICE_MS = 60_000;
+/** 阻塞老化：超过 72 小时仍无进展就要提醒管理侧裁决；同一任务每 7 天只提醒一次。 */
+const BLOCKED_STALE_MS = 72 * 3600_000;
+const BLOCKED_ALERT_EVERY_MS = 7 * 86400_000;
 const RECLAIM_SCAN_MAX = 60;
 // 阻塞原因兜底：不能让 blocked 任务只有状态没有原因，否则节点/管理台都不知道卡在哪。
 const BLOCKED_REASON_FALLBACK = "未填写阻塞原因：release 时没有带 reason；可再次 release(state=blocked, reason=...) 补录，或由管理台补录后 reopen";
@@ -732,6 +735,8 @@ export class ProjectRoom implements DurableObject {
       case "tasks/admin-reclaim": return this.adminReclaim(body);
       case "tasks/admin-reassign": return this.adminReassign(body);
       case "tasks/revive-for-submit": return this.reviveForSubmit(body);
+      case "tasks/blocked-aging": return this.blockedAgingList();
+      case "tasks/annotate-block": return this.annotateBlocked(body);
       case "broadcast":    return this.broadcast(body);
       case "agent/list":   return this.agents();
       case "agent/get":    return this.getAgent(new URL(req.url));
@@ -3977,6 +3982,100 @@ export class ProjectRoom implements DurableObject {
     return { released };
   }
 
+  /** 阻塞台账：把 blocked 任务按阻塞时长排序，标出缺原因/缺解除条件的条目。
+   *  不改状态——是否解阻是管理侧裁决；这里只负责老化统计、告警与补录入口。 */
+  private async blockedAgingRows(now: number) {
+    const tasks = (await this.listRawTasks()).filter((t: any) => t && t.state === "blocked");
+    return tasks.map((t: any) => {
+      const since = Number(t.blocked_at ?? 0) || Number(t.updated_at ?? t.created_at ?? now);
+      const reason = String(t.blocked_reason ?? "").trim();
+      const unblock = String(t.unblock_when ?? "").trim();
+      return {
+        task_id: String(t.task_id ?? t.id ?? ""),
+        title: String(t.title ?? ""),
+        blocked_for_ms: Math.max(0, now - since),
+        blocked_at: since || null,
+        blocked_by: t.blocked_by ?? t.released_by ?? null,
+        blocked_reason: reason || null,
+        unblock_when: unblock || null,
+        // release 不带 reason 时服务端会写一条固定的占位文案，它等于“没写”，不能算已补录。
+        reason_missing: !reason || reason === "unspecified" || reason.startsWith("未填写阻塞原因"),
+        unblock_missing: !unblock,
+      };
+    }).sort((a: any, b: any) => b.blocked_for_ms - a.blocked_for_ms);
+  }
+
+  /** cron/tick：阻塞老化汇总 + 对「超 72 小时且缺原因/解除条件」的任务周期告警。 */
+  private async blockedAging(now: number) {
+    const rows = await this.blockedAgingRows(now);
+    const stale = rows.filter((r: any) => r.blocked_for_ms >= BLOCKED_STALE_MS);
+    const missingReason = rows.filter((r: any) => r.reason_missing);
+    const missingUnblock = rows.filter((r: any) => r.unblock_missing);
+    const bucket = Math.floor(now / BLOCKED_ALERT_EVERY_MS);
+    let alerted = 0;
+    for (const r of stale.filter((x: any) => x.reason_missing || x.unblock_missing)) {
+      const dedupe = `blocked-aging:${r.task_id}:${bucket}`;
+      if (await this.st.get(`dedupe:system:${dedupe}`).catch(() => null)) continue;
+      await this.append({ project: this.projectName(), sender: "system", topic: "alert",
+        kind: "blocked_aging", to: "admin",
+        payload: { task_id: r.task_id, title: r.title, blocked_for_ms: r.blocked_for_ms,
+                   blocked_by: r.blocked_by, blocked_reason: r.blocked_reason,
+                   unblock_when: r.unblock_when, reason_missing: r.reason_missing,
+                   unblock_missing: r.unblock_missing,
+                   message: "阻塞超过 72 小时且缺少原因/解除条件：请裁决解阻、关闭重复单，或补录原因与解除条件。" },
+        dedupe_key: dedupe }).catch(() => {});
+      alerted++;
+    }
+    return { total: rows.length, stale: stale.length,
+             missing_reason: missingReason.length, missing_unblock: missingUnblock.length,
+             oldest_ms: rows.length ? rows[0].blocked_for_ms : 0,
+             alerted, top: rows.slice(0, 5) };
+  }
+
+  /** 管理端：完整阻塞老化清单（含 topN 之外的所有条目）。 */
+  private async blockedAgingList() {
+    const now = Date.now();
+    const rows = await this.blockedAgingRows(now);
+    return json({ ok: true, total: rows.length,
+                  stale: rows.filter((r: any) => r.blocked_for_ms >= BLOCKED_STALE_MS).length,
+                  missing_reason: rows.filter((r: any) => r.reason_missing).length,
+                  missing_unblock: rows.filter((r: any) => r.unblock_missing).length,
+                  oldest_ms: rows.length ? rows[0].blocked_for_ms : 0, tasks: rows });
+  }
+
+  /** 管理端：补录阻塞原因/解除条件（只改元数据，不动状态与 owner）。 */
+  private async annotateBlocked(b: any) {
+    if (b?.sender !== "admin") return json({ error: "admin_only" }, 403);
+    const id = this.taskIdOf(b);
+    if (!id) return json({ error: "task_id_required" }, 422);
+    const t: any = await this.st.get(`task:${id}`);
+    if (!t) return json({ error: "not_found", task_id: id }, 404);
+    if (t.state !== "blocked")
+      return json({ error: "not_blocked", state: t.state,
+                    hint: "只有 blocked 任务需要补录阻塞原因；其它状态请用 release/reassign。" }, 409);
+    const hasReason = b?.reason !== undefined;
+    const hasUnblock = b?.unblock_when !== undefined;
+    if (!hasReason && !hasUnblock)
+      return json({ error: "nothing_to_update", hint: "至少提供 reason 或 unblock_when 之一。" }, 422);
+    const reason = hasReason ? String(b.reason ?? "").trim().slice(0, 500) : null;
+    const unblock = hasUnblock ? String(b.unblock_when ?? "").trim().slice(0, 300) : null;
+    if (hasReason && reason === "" && hasUnblock && unblock === "")
+      return json({ error: "nothing_to_update", hint: "reason 与 unblock_when 不能同时清空。" }, 422);
+    const now = Date.now();
+    const task: any = { ...t, updated_at: now,
+                        blocked_by: t.blocked_by ?? "admin",
+                        blocked_at: Number(t.blocked_at ?? 0) || now };
+    if (hasReason) task.blocked_reason = reason;
+    if (hasUnblock) task.unblock_when = unblock;
+    await this.st.put(`task:${id}`, task);
+    await this.append({ project: String(b.project ?? t.project ?? this.projectName()),
+      sender: "admin", topic: "task", kind: "blocked_annotated",
+      payload: { task_id: id, blocked_reason: task.blocked_reason ?? null,
+                 unblock_when: task.unblock_when ?? null, blocked_by: task.blocked_by },
+      dedupe_key: `blocked-annotate:${id}:${now}` }).catch(() => {});
+    return json({ ok: true, task });
+  }
+
   /** 活着但长时间不动的 claimed 任务：只提醒，不自动收回（可能真在跑长任务）。
    *  4 小时起每 2 小时提醒一次，最多 3 次，并给管理侧一条 alert。 */
   private async pingStalledClaims(now: number) {
@@ -4126,6 +4225,10 @@ export class ProjectRoom implements DurableObject {
       console.warn("stuck failover failed", e?.message ?? e);
       return { moved: 0, skipped: "error" };
     });
+    const blocked = await this.blockedAging(now).catch((e: any) => {
+      console.warn("blocked aging failed", e?.message ?? e);
+      return { total: 0, stale: 0, missing_reason: 0, missing_unblock: 0, oldest_ms: 0, alerted: 0, top: [] };
+    });
     const stalled = await this.pingStalledClaims(now).catch(() => ({ pinged: 0 }));
     const balance = await this.rebalanceOfflineQueues(now).catch((e: any) => {
       console.warn("rebalance failed", e?.message ?? e);
@@ -4138,7 +4241,12 @@ export class ProjectRoom implements DurableObject {
     const retry = await this.processRetries();
     return json({ ok: true, reclaimed, dead_owner: deadOwner, orphan,
                   ghost: { agents: ghostFlag.agents, released: ghost.released },
-                  stuck: { agents: stuckFlag.stuck, failover }, stalled,
+                  stuck: { agents: stuckFlag.stuck, failover },
+                  blocked: { total: blocked.total, stale: blocked.stale,
+                             missing_reason: blocked.missing_reason,
+                             missing_unblock: blocked.missing_unblock,
+                             oldest_ms: blocked.oldest_ms, alerted: blocked.alerted },
+                  stalled,
                   rebalanced: balance, webhook, retry, ...idle });
   }
 }

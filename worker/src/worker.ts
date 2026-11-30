@@ -17,7 +17,7 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "ghost-busy-20261130";
+const BUILD_TAG = "blocked-aging-20261130";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
 const SDK_VERSION = "0.6.1";
 
@@ -1983,6 +1983,19 @@ async function admin(req: Request, env: Env, url: URL) {
         if (warning) d.warning = warning;
       }
       return Response.json(d, { status: r.status });
+    }
+    // 阻塞老化清单与补录：只读 + 元数据修补，不触发任务状态迁移。
+    if (action === "tasks/blocked-aging" && req.method === "GET")
+      return stub.fetch(new Request("https://do/tasks/blocked-aging"));
+    if (action === "tasks/annotate-block" && req.method === "POST") {
+      const b: any = await req.json().catch(() => ({}));
+      if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required");
+      const dr = await stub.fetch(new Request("https://do/tasks/annotate-block", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...b, project, sender: "admin" }),
+      }));
+      const d: any = await dr.json().catch(() => ({}));
+      return Response.json(d, { status: dr.status });
     }
     if (action === "tasks" && req.method === "GET") {
       const r = await stub.fetch(new Request("https://do/tasks/list"));

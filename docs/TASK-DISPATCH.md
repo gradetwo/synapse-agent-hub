@@ -445,3 +445,23 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 公共池认领不再出现「claimed 但 dispatch 已关闭」的矛盾状态。
 
 管理台：agent 行在幽灵态显示红色「幽灵」徽章（悬停给出旧任务 id 与持续分钟数），状态列显示「幽灵」。
+
+### 11.13 阻塞老化：blocked 不能变成“无人认领的仓库”（2026-11-30 追加）
+
+线上 blocked 一度到 75 条：最老 159 小时，25 条没有 `unblock_when`，3 条连原因都是空的。
+`blocked` 的本意是“等某个前提解除后再继续”，但中枢原先既不统计老化、也不提醒裁决、
+更没有办法补录元数据，于是阻塞单只进不出。
+
+这轮补三件事（都不自动改状态，解阻/关单仍由管理侧裁决）：
+
+- **老化统计**：`cron/tick` 新增 `blocked` 段（`total/stale/missing_reason/missing_unblock/oldest_ms`）；
+  `stale` 指阻塞超过 `BLOCKED_STALE_MS`（72 小时）。
+- **周期告警**：阻塞 >72 小时且缺原因或缺解除条件的任务，发 `blocked_aging` 管理告警，
+  同一任务每 7 天最多一次（`dedupe_key=blocked-aging:<task>:<周桶>`），不刷屏。
+- **补录入口**：`GET /x/admin/p/{project}/tasks/blocked-aging` 返回完整清单（按阻塞时长倒序，
+  带 `reason_missing/unblock_missing`）；`POST /x/admin/p/{project}/tasks/annotate-block`
+  （body `{task_id, reason?, unblock_when?}`）只改元数据、不动状态与 owner，缺 `blocked_at` 时补现在。
+  管理台任务行的「阻塞 Xd」徽章超过 72 小时变红，操作列新增「补录阻塞」。
+
+配套的原则：`blocked` 必须带“为什么”和“什么条件下解除”；缺一项就会进入 7 天一次的复审提醒，
+直到被解阻、关单或补录。
