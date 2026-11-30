@@ -3817,6 +3817,21 @@ export class ProjectRoom implements DurableObject {
     return Math.max(60_000, Number((this.env as any).GHOST_ACTIVE_MS ?? 10 * 60_000));
   }
 
+  /** 任务是否仍在该节点名下（含“已下发、尚未 claim”的窗口）。 */
+  private taskStillAssignedToAgent(t: any, agentId: string): boolean {
+    if (!t || !agentId) return false;
+    const state = String(t.state ?? "");
+    const owner = String(t.owner ?? "");
+    const toMe = Array.isArray(t.to) ? t.to.includes(agentId) : String(t.to ?? "") === agentId;
+    if (state === "claimed") return owner === agentId;
+    // 服务端刚下发、客户端还没走完 claim 时，surface 先指向该任务是正常执行前状态。
+    // 这里若只看 claimed/owner，会把 open+to 的任务误判成 ghost，进而发 task.closed
+    // 把正在开工的节点踢掉（T-FIX-2003097 在 18:24 的 ghost_active 即此路径）。
+    if (state === "open") return toMe;
+    if (state === "blocked" || state === "released") return owner === agentId || toMe;
+    return false;
+  }
+
   /** 幽灵忙碌：心跳正常，但 surface 自报正在执行的任务已经不在本人名下
    *  （管理侧关单/收回/改派，或任务已 done）。客户端会一直停在那个已结束的
    *  任务上，既不交也不领；它 queue 里的 claim 还被 tick 按心跳新鲜度一直续租锁死。 */
@@ -3827,8 +3842,7 @@ export class ProjectRoom implements DurableObject {
     const activeId = String(rec.surface?.active_task_id ?? "").trim();
     if (!activeId) return null;
     const t: any = await this.st.get(`task:${activeId}`).catch(() => null);
-    if (t && String(t.state ?? "") === "claimed" && String(t.owner ?? "") === String(rec.agent_id ?? ""))
-      return null;
+    if (t && this.taskStillAssignedToAgent(t, String(rec.agent_id ?? ""))) return null;
     return activeId;
   }
 
