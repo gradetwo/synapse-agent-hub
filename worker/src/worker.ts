@@ -17,7 +17,7 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "stuck-failover-20261130";
+const BUILD_TAG = "submit-revive-20261130";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
 const SDK_VERSION = "0.6.1";
 
@@ -3525,6 +3525,8 @@ type TaskBinding = {
   autoBound: boolean;
   overtake: boolean;
   assigneeAtSubmit: string | null;
+  /** blocked 单被“交付即复活”成本人 claimed；交付响应里回给客户端。 */
+  revived_from_blocked?: boolean;
   error?: Response;
 };
 
@@ -3654,6 +3656,21 @@ async function resolveSubmissionTask(
   const isOwner = t.state === "claimed" && t.owner === agentId;
   const isAssigned = t.to === agentId && t.state !== "done";
   const isActive = activeIds.includes(taskId);
+  // 机制：blocked 且就是派给本人的单，允许“交付即复活”。任务被阻塞时没有 active 上下文，
+  // 原执行者把活干完了也交不上来（T-FIX-2002000 的 0.6.1 升级报告就被 409 挡在门外）。
+  if (!isActive && t.state === "blocked" && !allowOvertake
+      && (t.to === agentId || t.released_by === agentId)) {
+    const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
+    const rr = await stub.fetch(new Request("https://do/tasks/revive-for-submit", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project, task_id: taskId, agent_id: agentId, sender: agentId }),
+    })).catch(() => null);
+    const rd: any = rr && rr.ok ? await rr.json().catch(() => ({})) : {};
+    if (rr && rr.ok && rd?.task) {
+      return { taskId, task: rd.task, autoBound, overtake: false, assigneeAtSubmit: agentId,
+               revived_from_blocked: true };
+    }
+  }
   // 管理侧显式越单：仍要求任务存在且未 done，但跳过“当前上下文”限制并留痕。
   if (allowOvertake) {
     return { taskId, task: t, autoBound, overtake: true, assigneeAtSubmit: t.owner ?? t.to ?? null };

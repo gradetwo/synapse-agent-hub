@@ -399,3 +399,21 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 还没返回，看门狗写 `stall_restart.json`、清 `active_task.json` 并 `exit(75)`，由 supervisor 拉起；
 重启时 `consume_stall_marker` 删掉这条任务的待投递消息，避免“重启即卡在同一条上”。
 看门狗只盯「调用在途超时」，正常等用户、跑长任务不会误杀。
+
+### 11.11 交付即复活：blocked 单也能把成果交上来（2026-11-30 追加）
+
+`pangzi-mac-001` 把 0.6.1 升级做完后，报告交不上来：任务 `T-FIX-2002000` 处于 `blocked`，
+提交被 409 `task_context_mismatch` 挡回（`active_task_ids` 里只有它当时在跑的 `T-FIX-1022`）。
+这不是节点的问题——**任务一旦 blocked，就没有 active 上下文，原执行者永远交不上成果**，
+活白干，只能开 issue 附言。
+
+机制补一条「交付即复活」：
+
+- 提交时如果 `task.state=blocked` 且 `to`（或 `released_by`）就是提交人，先调
+  `tasks/revive-for-submit` 把任务恢复成本人 `claimed`（`dispatch_state=active`，租约按 `LEASE_TTL_S`）；
+- 原阻塞原因（`blocked_reason/by/unblock_when/since`）不丢，压进 `blocked_history`（保留最近 10 条）；
+- 恢复后走正常交付与结算：交付落库 → `released` → 最后一件取走时 `done`；
+- 任务已 done、或不是派给自己的 blocked 单，仍然拒绝，不放开越单。
+
+客户端不需要改：它只是在提交时先收到一次任务恢复，随后照常 `submissions`。响应里会带
+`revived_from_blocked=true` 便于回执里注明。

@@ -726,6 +726,7 @@ export class ProjectRoom implements DurableObject {
       case "tasks/admin-close": return this.adminClose(body);
       case "tasks/admin-reclaim": return this.adminReclaim(body);
       case "tasks/admin-reassign": return this.adminReassign(body);
+      case "tasks/revive-for-submit": return this.reviveForSubmit(body);
       case "broadcast":    return this.broadcast(body);
       case "agent/list":   return this.agents();
       case "agent/get":    return this.getAgent(new URL(req.url));
@@ -3698,6 +3699,43 @@ export class ProjectRoom implements DurableObject {
   /** 节点自报 idle、active_task_id 为空，却还挂着 claim —— 典型是客户端重启/丢上下文。
    *  这种 claim 的租约靠心跳一直续，永远等不到过期，窗口节点却因此少一个槽位。
    *  处理成「重新下发」而不是收回公共池：任务仍归原节点，只是让它重新 claim 一遍。 */
+  /** 交付即复活：任务处于 blocked 时没有 active 上下文，原执行者即使把活干完了，
+   *  提交也会被 409 task_context_mismatch 挡住（T-FIX-2002000 的升级报告就是这样丢的）。
+   *  这里把“派给本人、且 blocked”的任务恢复成本人 claimed，让交付按正常流程落库结算；
+   *  原阻塞原因进 blocked_history，不丢审计。 */
+  private async reviveForSubmit(b: any) {
+    const id = String(b.task_id ?? "").trim();
+    const agent = String(b.agent_id ?? "").trim();
+    if (!id || !agent) return json({ error: "task_id_and_agent_required" }, 422);
+    const t: any = await this.st.get(`task:${id}`);
+    if (!t) return json({ error: "not_found", task_id: id }, 404);
+    if (t.state !== "blocked")
+      return json({ error: "not_blocked", task_id: id, state: t.state }, 409);
+    const mine = t.to === agent || t.released_by === agent || t.owner === agent;
+    if (!mine)
+      return json({ error: "not_assignee", task_id: id, to: t.to ?? null,
+                    released_by: t.released_by ?? null }, 403);
+    if (Number(t.pending_submissions ?? 0) > 0)
+      return json({ error: "already_has_pending", task_id: id,
+                    pending_submissions: Number(t.pending_submissions) }, 409);
+    const now = Date.now();
+    const history = Array.isArray(t.blocked_history) ? t.blocked_history.slice(-9) : [];
+    const revived: any = { ...t, state: "claimed", owner: agent, claimed_at: now,
+      lease_until: now + this.taskLeaseMs(), dispatch_state: "active",
+      blocked_history: [...history, { reason: t.blocked_reason ?? null, by: t.blocked_by ?? null,
+        unblock_when: t.unblock_when ?? null, since: t.blocked_since ?? null, at: now }],
+      blocked_reason: null, blocked_by: null, unblock_when: null, blocked_since: null,
+      revived_at: now, revive_reason: "submit_after_block", updated_at: now };
+    await this.st.put(`task:${id}`, revived);
+    await this.append({ project: b.project ?? t.project ?? this.projectName(), sender: "system",
+      topic: "task", kind: "claimed", to: agent,
+      payload: { task_id: id, title: t.title ?? "", owner: agent, revived_from_blocked: true,
+                 blocked_reason: t.blocked_reason ?? null,
+                 message: "任务原为 blocked，收到交付前先恢复成你 claimed；交付落库后按正常流程结算。" },
+      dedupe_key: `revive:${id}:${now}` }).catch(() => {});
+    return json({ ok: true, task: revived, revived: true });
+  }
+
   /** 节点“卡死”判定：心跳还新鲜，但 work 说 busy、surface 却说 idle 且没有 active_task_id。
    *  这是客户端主循环卡在投递/执行里、状态只在内存里没落盘的典型表现：
    *  它既不干活，也不会来 claim，继续给它排单只会把窗口槽位耗光。 */
