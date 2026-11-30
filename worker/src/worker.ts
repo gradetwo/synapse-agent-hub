@@ -17,9 +17,14 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "hold-dispatch-20261130";
+const BUILD_TAG = "security-hardening-20261130";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
 const SDK_VERSION = "0.6.1";
+/** 密码学随机 hex；token 不要用 randomUUID（122 bit 且带版本位）。 */
+function randomHex(n: number): string {
+  return [...crypto.getRandomValues(new Uint8Array(n))]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -128,6 +133,7 @@ export default {
       if (!adminEmailAllowed(env, who)) return new Response(JSON.stringify({ ok: false, error: "admin_required" }), {
         status: 403, headers: { "content-type": "application/json", ...SEC_HEADERS },
       });
+      if (!env.SESSION_SECRET) return err(503, "session_secret_missing");
       const cookie = await makeSession(who, env.SESSION_SECRET, await sessEpoch(env));
       return new Response(JSON.stringify({ ok: true, via: "access", email: who }), {
         headers: { "content-type": "application/json", "set-cookie": cookie, ...SEC_HEADERS },
@@ -150,6 +156,7 @@ export default {
       if (!sess) return new Response(GATE_HTML, { status: 401, headers: secHeaders("text/html; charset=utf-8") });
       // 关键：打开控制台这一下就把会话 cookie 种好，后续 XHR 直接凭它通过，
       // 不再需要 /console/whoami 那一趟（那趟在部分 Access 配置下拿不到令牌）。
+      if (identity && !env.SESSION_SECRET) return err(503, "session_secret_missing");
       const cookie = identity ? await makeSession(identity, env.SESSION_SECRET, await sessEpoch(env)) : null;
       const headers: Record<string, string> = { ...secHeaders("text/html; charset=utf-8"),
                                                  "cache-control": "no-store, must-revalidate" };
@@ -196,6 +203,7 @@ export default {
       }
       if (!row) { await guardFail(ip, env).catch(() => {}); await globalFail(env).catch(() => {}); return err(401, "bad_credentials"); }
       await guardReset(ip, env).catch(() => {});
+      if (!env.SESSION_SECRET) return err(503, "session_secret_missing");
       const cookie = await makeSession(row.agent_id, env.SESSION_SECRET, await sessEpoch(env));
       return new Response(JSON.stringify({ ok: true, agent: row.agent_id }), {
         headers: { "content-type": "application/json", "set-cookie": cookie, ...SEC_HEADERS },
@@ -364,6 +372,11 @@ export default {
     const requiredScope = taskPoolRead || taskDetailRead || taskTimelineRead || ciRead ? "tasks.read"
       : issuePoolRead ? "issues.read"
       : subRead ? "submissions.read" : need(action);
+    if (!requiredScope)
+      return err(404, "unknown_action", {
+        action,
+        hint: "数据面没有这个 action；管理动作必须走 /x/admin/p/{project}/…。节点发消息用 POST /p/{project}/publish。",
+      });
     if (!inScope(auth.scopes!, requiredScope))
       return err(403, `insufficient_scope: 需要 ${requiredScope}，当前 [${(auth.scopes || []).join(",")}]`,
         { required_scope: requiredScope, granted_scopes: auth.scopes ?? [],
@@ -480,6 +493,10 @@ export default {
     let doBody: any = null;
     if (req.method !== "GET") {
       doBody = await req.json().catch(() => ({}));
+      // 限流上限/身份字段只能由 Worker 注入；客户端自带的 max_per_min 会把
+      // 60/min 放大到 1000/min（ack/broadcast 等路径），必须先剥离。
+      delete doBody.max_per_min;
+      delete doBody.role;
       // sender 必须由服务端注入：否则 agent 可以自称 admin 或别的 agent（身份伪造）
       init.body = JSON.stringify({ ...doBody, project, agent_id: auth.agentId,
                                    sender: auth.agentId, role: auth.role,
@@ -544,6 +561,9 @@ export default {
           console.warn("cron project failed", r.project, e);
         }
       }
+      // api_err 只是运维统计：最多保留 30 天，避免 settings 表被历史 4xx 键撑爆。
+      await env.DB.prepare("DELETE FROM settings WHERE key LIKE 'api_err:%' AND updated_at < ?")
+        .bind(Date.now() - 30 * 86400_000).run().catch(() => {});
     })());
   },
 };
@@ -589,7 +609,8 @@ async function enroll(req: Request, env: Env, url: URL, path: string) {
   const project = String(b.project ?? "").trim();
   const agentId = String(b.agent_id ?? "").trim();
   const tokenSha = String(b.token_sha ?? "").trim().toLowerCase();
-  if (!/^[a-z0-9._-]{2,40}$/.test(project) || !/^[a-z0-9._-]{2,40}$/.test(agentId))
+  // 项目名与 /p/{project} 路由保持同一字符集；点/下划线只留给 agent_id。
+  if (!/^[a-z0-9-]{2,40}$/.test(project) || !/^[a-z0-9._-]{2,40}$/.test(agentId))
     return err(422, "bad_name");
   if (!/^[a-f0-9]{64}$/.test(tokenSha)) return err(422, "bad_token_sha");
   // auto_enroll 是 0.6.0 新增列：老库没跑迁移时 SELECT 会整条失败，
@@ -605,6 +626,20 @@ async function enroll(req: Request, env: Env, url: URL, path: string) {
   if (!p) return err(404, "unknown_project");
   if (String(p.status ?? "active") !== "active")
     return err(423, String(p.status) === "archived" ? "project_archived" : "project_paused");
+  // 冒名防护：agent_id 已有活跃凭证时，不允许再走自助注册换钥。
+  // 否则任何人知道 agent_id 就能顶掉真实节点（旧 token 被吊销、定向任务被截走）。
+  const existing = await env.DB.prepare(
+    `SELECT role, token_sha FROM agents
+      WHERE project = ? AND agent_id = ? AND revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > ?) LIMIT 1`
+  ).bind(project, agentId, Date.now()).first<any>();   // D1 故障时直接 500（fail-closed），不静默放行
+  if (existing && (String(existing.token_sha ?? "") !== tokenSha || existing.role === "admin"))
+    return err(409, "agent_exists", {
+      agent_id: agentId,
+      hint: existing.role === "admin"
+        ? "该 agent_id 是管理员身份，禁止自助注册；轮换请由管理员在控制台操作。"
+        : "该 agent_id 已有活跃凭证。节点重装/换 token 需管理员先吊销旧凭证，再重新 enroll。",
+    });
   // 同一个 agent 用同一个 token 重复注册时，复用已有待审申请，避免生成两条
   // 相同 token 的 enrollment；否则审批后一条会撞 agents 的唯一键。
   const samePending = await env.DB.prepare(
@@ -718,12 +753,35 @@ async function wsConnect(req: Request, env: Env, project: string, url: URL) {
       if (!row || row.project !== project) return err(401, "bad_ticket");
       if (row.used) return err(401, "ticket_used");
       if (row.exp_ms < Date.now()) return err(401, "ticket_expired");
-      await env.DB.prepare("UPDATE ws_tickets SET used = 1 WHERE ticket = ?").bind(ticket).run();
+      // 单语句 CAS：并发握手时只有一个请求能把 used 从 0 改成 1，
+      // 先查后改的两条语句会让同一张票建立两条连接。
+      const used = await env.DB.prepare(
+        "UPDATE ws_tickets SET used = 1 WHERE ticket = ? AND used = 0 AND exp_ms > ?"
+      ).bind(ticket, Date.now()).run();
+      if (Number(used?.meta?.changes ?? 0) !== 1) return err(401, "ticket_used");
       agentId = row.agent_id; role = row.role;
     } else {
-      // 浏览器控制台：Access 会话 cookie（WebSocket 不能带自定义 header，但会带 cookie）
-      const sess = (await readSession(req, env)) ?? (await accessIdentityFromCookie(req));
-      if (!sess) return err(401, "bad_ticket");
+      // 浏览器控制台：Access 会话 cookie（WebSocket 不能带自定义 header，但会带 cookie）。
+      // 必须与 /console/ws 同口径校验邮箱白名单，不能“有会话就给 admin”。
+      const via = await verifyAccessJwt(req, env);
+      const cookieId = await accessIdentityFromCookie(req);
+      const sess = await readSession(req, env);
+      if (!sess && !via && !cookieId) return err(401, "bad_ticket");
+      let identity = via?.email ?? cookieId ?? "";
+      if (!identity && sess) {
+        if (sess.includes("@")) identity = sess;           // Access 邮箱
+        else {
+          // /auth/login 用 admin token 换来的会话里是 agent_id；必须回查它仍是 admin，
+          // 不能因为 hub_sess 签名有效就直接给全量事件视角。
+          const adm = await env.DB.prepare(
+            `SELECT role FROM agents WHERE project = ? AND agent_id = ? AND role = 'admin'
+               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) LIMIT 1`
+          ).bind(project, sess, Date.now()).first<any>().catch(() => null);
+          if (adm) identity = sess;
+        }
+      }
+      if (!identity) return err(403, "admin_required");
+      if (identity.includes("@") && !adminEmailAllowed(env, identity)) return err(403, "admin_required");
       agentId = "admin-panel"; role = "admin";
     }
 
@@ -763,22 +821,32 @@ async function authenticate(req: Request, env: Env, project: string) {
            projectStatus: row.status, status: 200, reason: "" };
 }
 
-function need(action: string) {
+/** 数据面 action → scope。未知 action 一律拒绝（返回 null），
+ *  不再回退 publish：否则任何 agent token 都能直通 DO 的管理动作。 */
+const ADMIN_ACTIONS = new Set([
+  "tasks/list", "tasks/get", "tasks/active-load", "tasks/create", "tasks/timeline",
+  "tasks/submission-settled", "tasks/revive-for-submit", "tasks/blocked-aging",
+  "tasks/annotate-block", "observability", "ci/status", "broadcast",
+  "agent/list", "agent/get", "agent/control", "agent/activity", "agents/config",
+  "agents/idle-list", "agents/idle-remind", "agent/remove",
+  "webhook/get", "webhook/set", "webhook/test", "snapshot", "cron/tick",
+]);
+function need(action: string): string | null {
   if (action.startsWith("heartbeat")) return "heartbeat";
   if (action.startsWith("ack")) return "ack";
   if (action.startsWith("report")) return "report";
   if (action.startsWith("inbox") || action === "events") return "poll";
   if (action === "tasks/claim" || action === "tasks/claim-next") return "tasks.claim";
   if (action === "receipt-template") return "submissions.create";
-  if (action === "tasks/release" || action === "tasks/fail") return "tasks.release";
+  if (action === "tasks/release" || action === "tasks/fail" || action === "tasks/auto-next")
+    return "tasks.release";
   if (action.startsWith("tasks/admin-")) return "admin";
-  if (action === "tasks/list" || action === "tasks/get" || action === "tasks/active-load") return "admin";
-  // 台账/单任务元数据/内部 active-load 不对普通 agent 开放
-  if (action === "tasks/create") return "admin";                        // 建单只允许管理端
-  if (action === "agent/activity" || action === "agent/get" || action === "agent/control" || action === "agents/idle-list") return "admin";
+  if (ADMIN_ACTIONS.has(action)) return "admin";
   if (action === "issues" || action.startsWith("issues/")) return "issues.report";
   if (action.startsWith("submissions")) return "submissions.create";
-  return "publish";
+  // 节点主动发消息只开放 publish；report 单独映射，其余未知 action 默认拒绝。
+  if (action === "publish") return "publish";
+  return null;
 }
 const inScope = (s: string[], n: string) => {
   // 管理端签发过的 token 可能用 "*" 表示全量 scope；不能只按具体名称匹配，
@@ -804,6 +872,12 @@ const inScope = (s: string[], n: string) => {
 /** 全量 API 错误统计：Worker 边缘统一记录 4xx/5xx，覆盖鉴权/交付/DO 所有分支。 */
 async function recordApiError(env: Env, req: Request, res: Response) {
   if (res.status < 400) return;
+  // 未认证的 401/403 不落库：否则攻击者用无效 token 刷接口就能放大 D1 写
+  //（每次 2 条），并把 api_err:* 键无限撑大。
+  const authed = !!(req.headers.get("authorization") || req.headers.get("cookie"));
+  // 401 一律不落库（带任意假 Bearer 也会命中），403 只统计已带凭证的请求；
+  // 否则无效 token 每次都能写 2 条 D1。
+  if (res.status === 401 || (!authed && res.status === 403)) return;
   const path = new URL(req.url).pathname;
   const m = path.match(/^\/(?:p|admin\/p|x\/admin\/p)\/([a-z0-9-]+)(?:\/|$)/);
   const project = m?.[1];
@@ -1164,7 +1238,10 @@ async function artifact(req: Request, env: Env, project: string, action: string)
       hint: "读取 artifact 需要 artifact.read（或 poll/publish）scope；先 GET /p/{project}/whoami 核对。" });
   if (req.method === "PUT") {
     if (!/^[a-f0-9]{64}$/.test(sha)) return err(400, "bad_sha");
-    const hard = Number(env.MAX_SUBMISSION_MB) * 1024 * 1024;
+    // 未配置 MAX_SUBMISSION_MB 时 Number(undefined) 是 NaN，原来的比较恒 false，
+    // 会把“100MB 上限”变成无上限。缺省固定 100MB。
+    const mb = Number(env.MAX_SUBMISSION_MB);
+    const hard = (Number.isFinite(mb) && mb > 0 ? mb : 100) * 1024 * 1024;
     const quota = await projectQuota(env, project);
     const used = await env.DB.prepare("SELECT COALESCE(SUM(bytes),0) AS b FROM artifacts WHERE project = ?")
       .bind(project).first<any>().catch(() => ({ b: 0 }));
@@ -1997,15 +2074,6 @@ async function admin(req: Request, env: Env, url: URL) {
       const d: any = await dr.json().catch(() => ({}));
       return Response.json(d, { status: dr.status });
     }
-    if (action === "tasks/hold" && req.method === "POST") {
-      const b: any = await req.json().catch(() => ({}));
-      if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required");
-      const dr = await stub.fetch(new Request("https://do/tasks/admin-hold", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...b, project, sender: "admin" }),
-      }));
-      return Response.json(await dr.json().catch(() => ({})), { status: dr.status });
-    }
     if (action === "tasks" && req.method === "GET") {
       const r = await stub.fetch(new Request("https://do/tasks/list"));
       if (!r.ok) return r;
@@ -2644,7 +2712,7 @@ async function admin(req: Request, env: Env, url: URL) {
     const n = await activeAgentCount(env, b.to_project);
     if (!targetSame && n >= q.maxAgents) return err(409, `agent_quota_exceeded:${n}/${q.maxAgents}`);
 
-    const plain = crypto.randomUUID().replace(/-/g, "");
+    const plain = randomHex(32);
     const expiresAt = ttlDays > 0 ? Date.now() + ttlDays * 86400_000 : null;
     await env.DB.prepare("UPDATE agents SET revoked_at = ? WHERE project = ? AND agent_id = ? AND revoked_at IS NULL")
       .bind(Date.now(), b.to_project, b.agent_id).run();
@@ -2691,7 +2759,7 @@ async function admin(req: Request, env: Env, url: URL) {
     if (role !== "admin" && list.includes("admin")) return err(422, "admin_scope_requires_admin");
     if (role === "admin" && !list.includes("admin")) list.unshift("admin");
 
-    const plain = crypto.randomUUID().replace(/-/g, "");
+    const plain = randomHex(32);
     // 有效期：默认 30 天；ttl_days=0 表示不限期（仅限集成者显式指定）
     const ttlDays = b.ttl_days === undefined ? 30 : Number(b.ttl_days);
     if (!Number.isFinite(ttlDays) || ttlDays < 0 || ttlDays > 3650) return err(422, "bad_ttl");
@@ -5118,7 +5186,10 @@ function ctEq(a: string, b: string): boolean {
 }
 
 async function hmacHex(secret: string, msg: string) {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+  const keyBytes = new TextEncoder().encode(String(secret ?? ""));
+  if (!secret || keyBytes.length === 0)
+    throw new Error("session_secret_missing");
+  const key = await crypto.subtle.importKey("raw", keyBytes,
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(msg));
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -5132,6 +5203,7 @@ async function sessEpoch(env: Env): Promise<string> {
 }
 
 async function makeSession(agentId: string, secret: string, ep = "0") {
+  if (!secret) throw new Error("session_secret_missing");   // 未配置密钥时不要签发可伪造会话
   const exp = Date.now() + 8 * 3600_000;
   // 身份必须 base64url 编码：Access 邮箱形如 gradetwo@gmail.com，含 "." 会把
   // 点分字段切坏（线上实测 session 恒为 false 的根因）。
@@ -5142,6 +5214,7 @@ async function makeSession(agentId: string, secret: string, ep = "0") {
 }
 
 async function readSession(req: Request, env: Env): Promise<string | null> {
+  if (!env.SESSION_SECRET) return null;              // 未配置密钥时 fail-closed，绝不用 "undefined" 当 HMAC key
   const raw = req.headers.get("cookie") ?? "";
   const m = raw.match(/(?:^|;\s*)hub_sess=([^;]+)/);
   if (!m) return null;

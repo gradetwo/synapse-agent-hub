@@ -32,6 +32,16 @@ const RECLAIM_SCAN_MAX = 60;
 const BLOCKED_REASON_FALLBACK = "未填写阻塞原因：release 时没有带 reason；可再次 release(state=blocked, reason=...) 补录，或由管理台补录后 reopen";
 // “最近异常”徽章只认近 30 分钟的客户端上报；更早的记录保留给诊断包，不再冒充当前异常。
 const CLIENT_ERROR_RECENT_MS = 30 * 60_000;
+// 管理动作的兜底校验：Worker 已按 need() 白名单拦截，但 DO 不能假设只有
+// Worker 会调进来。外部数据面请求会带真实 role；内部 Worker 调用不带 role。
+const DO_ADMIN_ONLY = new Set([
+  "tasks/list", "tasks/get", "tasks/active-load", "tasks/create", "tasks/timeline",
+  "tasks/submission-settled", "tasks/revive-for-submit", "tasks/blocked-aging",
+  "tasks/annotate-block", "tasks/admin-retry", "tasks/admin-merge", "tasks/admin-requeue",
+  "observability", "ci/status", "broadcast", "agent/list", "agent/get", "agent/control",
+  "agent/activity", "agents/config", "agents/idle-list", "agents/idle-remind", "agent/remove",
+  "webhook/get", "webhook/set", "webhook/test", "snapshot", "cron/tick",
+]);
 
 function clampPriority(v: unknown): number {
   if (v === undefined || v === null || String(v).trim() === "") return DEFAULT_TASK_PRIORITY;
@@ -549,7 +559,6 @@ export class ProjectRoom implements DurableObject {
   /** 把离线节点队列里的任务改派给在线节点：保留正文/优先级，重置派发状态并留痕。 */
   private async reassignStaleDispatch(project: string, t: any, to: string, notify = false): Promise<any> {
     const now = Date.now();
-    if (Number(t.hold_until ?? 0) > now) return null;   // 管理侧保留期内不自动改派
     const id = String(t.task_id ?? t.id ?? "");
     const prevTo = String(t.to ?? "");
     const count = Number(t.dispatch_count ?? 0) + 1;
@@ -701,6 +710,12 @@ export class ProjectRoom implements DurableObject {
     const url = new URL(req.url);
     const action = url.pathname.replace(/^\/do\//, "/").replace(/^\/+/, "");
     const body: any = req.method === "GET" ? null : await req.json().catch(() => null);
+    // 双层保险：即使数据面路由漏配，普通 agent（role=agent/observer）也不能
+    // 直接调用管理动作。内部 Worker 调用不带 role，不受影响。
+    if (body?.role && body.role !== "admin"
+        && (DO_ADMIN_ONLY.has(action) || action.startsWith("tasks/admin-")))
+      return json({ error: "admin_only", action,
+                    hint: "该动作只允许管理面调用。" }, 403);
 
     switch (action) {
       case "publish":      return this.publish(body);
@@ -738,7 +753,6 @@ export class ProjectRoom implements DurableObject {
       case "tasks/revive-for-submit": return this.reviveForSubmit(body);
       case "tasks/blocked-aging": return this.blockedAgingList();
       case "tasks/annotate-block": return this.annotateBlocked(body);
-      case "tasks/admin-hold": return this.adminHold(body);
       case "broadcast":    return this.broadcast(body);
       case "agent/list":   return this.agents();
       case "agent/get":    return this.getAgent(new URL(req.url));
@@ -1105,6 +1119,9 @@ export class ProjectRoom implements DurableObject {
         const u = new URL(url);
         if (u.protocol !== "http:" && u.protocol !== "https:")
           return json({ error: "webhook_url_bad_protocol" }, 422);
+        // webhook 会把全项目事件发出去，明文 http 等于把任务/交付内容交给链路上任何人。
+        if (u.protocol === "http:" && !["localhost", "127.0.0.1", "::1"].includes(u.hostname))
+          return json({ error: "webhook_https_required" }, 422);
       } catch { return json({ error: "webhook_url_invalid" }, 422); }
     }
     const enabled = b?.enabled === true;
@@ -2758,7 +2775,6 @@ export class ProjectRoom implements DurableObject {
     const task = { ...t, state: "open", owner: null, lease_until: 0, to: null,
                    pending_submissions: pending, updated_at: now, reclaimed_at: now,
                    reclaimed_from: prevOwner, forced_reclaim: forced,
-                   hold_until: 0, hold_note: "", hold_by: null,
                    ...(prevTo ? { dispatch_state: "closed" } : {}),
                    blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null };
     await this.st.put(`task:${t.task_id ?? t.id}`, task);
@@ -2788,21 +2804,8 @@ export class ProjectRoom implements DurableObject {
     const ds = this.dispatchStateOf(t);
     const sameLane = t.to === to
       && (t.state === "claimed" ? t.owner === to : ["queued", "notified", "active"].includes(ds));
-    const holdRaw = Number(b?.hold_s ?? NaN);
-    const holdSec = Number.isFinite(holdRaw)
-      ? Math.min(Math.max(Math.floor(holdRaw), 0), 7 * 86400) : null;
-    if (sameLane) {
-      // 同人同队列默认 no-op；但若显式带 hold_s，则只更新保留元数据，
-      // 不动 state/owner，避免为了续保留把 claimed 任务重置成 open。
-      if (holdSec === null)
-        return json({ ok: true, task: t, already: true, brief_embedded: true });
-      const until = holdSec > 0 ? now + holdSec * 1000 : 0;
-      const note = String(b?.hold_note ?? b?.reason ?? t.hold_note ?? "").trim().slice(0, 240);
-      const held = { ...t, hold_until: until, hold_note: until ? note : "",
-                     hold_by: until ? "admin" : null, updated_at: now };
-      await this.st.put(`task:${t.task_id ?? t.id}`, held);
-      return json({ ok: true, task: held, already: true, hold_updated: true });
-    }
+    if (sameLane)
+      return json({ ok: true, task: t, already: true, brief_embedded: true });
     const forced = b?.force === true;
     // 互斥/租约保护：有效 claim 期间默认拒绝转派，避免正在做工的人被中途换掉。
     if (this.activeLease(t, now) && !forced) return this.leaseConflict(t, "转派");
@@ -2815,18 +2818,10 @@ export class ProjectRoom implements DurableObject {
     const prevOwner = t.owner ?? null;
     const prevTo = t.to ?? null;
     const pending = await this.pendingDeliveries(project, t.task_id ?? t.id);
-    // 显式转派默认解除旧保留（保留是给原目标“暂时离线但成果在它手上”用的）；
-    // 若同一次请求带 hold_s，就按新目标重新设保留，原子生效，不给自动回收留窗口。
-    const holdUntil = holdSec !== null
-      ? (holdSec > 0 ? now + holdSec * 1000 : 0)
-      : (prevTo === to ? Number(t.hold_until ?? 0) : 0);
-    const holdNote = holdUntil
-      ? String(b?.hold_note ?? b?.reason ?? t.hold_note ?? "").trim().slice(0, 240) : "";
     const task = { ...t, state: "open", owner: null, lease_until: 0, to,
                    pending_submissions: pending, updated_at: now,
                    reassigned_at: now, reassigned_from: prevOwner ?? prevTo,
                    forced_reassign: forced, dispatch_state: "queued",
-                   hold_until: holdUntil, hold_note: holdNote, hold_by: holdUntil ? "admin" : null,
                    blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null };
     await this.st.put(`task:${t.task_id ?? t.id}`, task);
     if (prevOwner) await this.notifyLeaseEvicted(project, t, to, reason, forced, "reassigned_away");
@@ -3951,7 +3946,6 @@ export class ProjectRoom implements DurableObject {
 
     const candidates = tasks.filter((t: any) => t && t.to && t.state === "open"
       && stuckOwners.has(String(t.to))
-      && Number(t.hold_until ?? 0) <= now
       && this.dispatchStateOf(t) === "notified"
       && now - Number(t.notified_at ?? t.updated_at ?? now) >= 10 * 60_000)
       .sort((a: any, b: any) => this.compareQueue(a, b, now));
@@ -4103,34 +4097,6 @@ export class ProjectRoom implements DurableObject {
     return json({ ok: true, task });
   }
 
-  /** 管理侧“派单保留”：成果已在某节点本地、但该节点暂时离线时，不能让
-   *  stale_queue_reclaim / rebalanceOfflineQueues 把单抢走（抢走等于成果作废）。
-   *  hold_s=0 解除；上限 7 天，到期后自动回到常规回收逻辑。 */
-  private async adminHold(b: any) {
-    const got = await this.loadTaskForAdmin(b);
-    if (got instanceof Response) return got;
-    const { t, project } = got;
-    const id = String(t.task_id ?? t.id ?? "");
-    const now = Date.now();
-    if (t.state === "done") return json({ error: "task_done", task_id: id }, 409);
-    const raw = Number(b?.hold_s ?? NaN);
-    if (!Number.isFinite(raw) || raw < 0)
-      return json({ error: "hold_s_required", hint: "hold_s 为保留秒数，0 表示解除，上限 7 天。" }, 422);
-    const sec = Math.min(Math.floor(raw), 7 * 86400);
-    const until = sec > 0 ? now + sec * 1000 : 0;
-    const note = String(b?.note ?? b?.reason ?? "").trim().slice(0, 240);
-    const task = { ...t, hold_until: until,
-                   hold_note: until ? (note || String(t.hold_note ?? "")) : "",
-                   hold_by: until ? "admin" : null, updated_at: now };
-    await this.st.put(`task:${id}`, task);
-    await this.append({ project, sender: "admin", topic: "task", kind: "held", to: "admin",
-      payload: { task_id: id, title: t.title ?? "", to: t.to ?? null, hold_until: until,
-                 hold_s: sec, note: task.hold_note,
-                 message: until ? "任务已设置派单保留，期间不会自动改派。" : "任务派单保留已解除。" },
-      dedupe_key: `task-hold:${id}:${until}:${now}` }).catch(() => {});
-    return json({ ok: true, task });
-  }
-
   /** 交付全部取走、也没有 pending/rejected 报告，却停在 released 的历史卡单：
    *  取走即受理，直接结单。每 tick 小批处理，避免 700+ 一次性写爆 DO。 */
   private async settleReleasedBacklog(now: number, maxClose = 40) {
@@ -4226,7 +4192,6 @@ export class ProjectRoom implements DurableObject {
     const stale = tasks.filter((t: any) => {
       if (!t || !t.to || t.to === "" || t.state !== "open") return false;
       if (!["queued", "notified"].includes(this.dispatchStateOf(t))) return false;
-      if (Number(t.hold_until ?? 0) > now) return false;
       if (!this.retryReady(t, now)) return false;
       if (now - Number(t.updated_at ?? t.created_at ?? 0) <= RECLAIM_MIN_IDLE_MS) return false;
       return age(String(t.to)) >= RECLAIM_OFFLINE_MS;

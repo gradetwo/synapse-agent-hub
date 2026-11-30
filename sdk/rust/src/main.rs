@@ -1999,9 +1999,8 @@ fn main() {
             std::process::exit(2);
         }
     }
-    if cfg.endpoint.starts_with("http://")
-        && !cfg.endpoint.contains("127.0.0.1") && !cfg.endpoint.contains("localhost") {
-        eprintln!("refuse plaintext http; use https");
+    if !ops::endpoint_secure(&cfg.endpoint) {
+        eprintln!("refuse plaintext http; use https（本地调试可用 localhost/127.0.0.1）");
         std::process::exit(2);
     }
     fs::create_dir_all(&cfg.dir).ok();

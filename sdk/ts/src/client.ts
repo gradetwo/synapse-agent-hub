@@ -185,8 +185,12 @@ export class Client {
   };
 
   constructor(opts: ClientOptions) {
-    if (opts.endpoint.startsWith("http://") && !/127\.0\.0\.1|localhost/.test(opts.endpoint))
-      throw new Error("refuse plaintext http; use https");
+    if (opts.endpoint.startsWith("http://")) {
+      let host = "";
+      try { host = new URL(opts.endpoint).hostname.toLowerCase(); } catch { host = ""; }
+      if (!["localhost", "127.0.0.1", "::1", "[::1]"].includes(host))
+        throw new Error("refuse plaintext http; use https");
+    }
     this.opts = {
       ...opts,
       stateDir: opts.stateDir || join(homedir(), ".synapse-agent"),

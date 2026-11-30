@@ -8,7 +8,7 @@
 #      curl -fsSL $ENDPOINT/dl/install.sh | sh -s -- --endpoint URL --project NAME
 set -eu
 
-ENDPOINT=""; PROJECT=""; TOKEN=""; AGENT=""; WAIT="120"; AUTOSTART=1
+ENDPOINT=""; PROJECT=""; TOKEN="${SYNAPSE_TOKEN:-}"; AGENT=""; WAIT="120"; AUTOSTART=1
 LIBC="${SYNAPSE_LINUX_LIBC:-musl}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -19,7 +19,7 @@ while [ $# -gt 0 ]; do
     --libc)     LIBC="$2";     shift 2;;
     --wait)     WAIT="$2";     shift 2;;
     --no-autostart) AUTOSTART=0; shift;;
-    *) shift;;
+    *) echo "✗ 未知参数：$1"; exit 2;;
   esac
 done
 [ -n "$ENDPOINT" ] && [ -n "$PROJECT" ] || {
@@ -30,6 +30,11 @@ case "$LIBC" in
   *) echo "✗ --libc 只能是 musl 或 gnu，当前：$LIBC"; exit 2;;
 esac
 ENDPOINT="${ENDPOINT%/}"
+case "$ENDPOINT" in
+  https://*) ;;
+  http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*) ;;
+  *) echo "✗ 只允许 https endpoint（本地调试可用 http://localhost 或 http://127.0.0.1）"; exit 2;;
+esac
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"

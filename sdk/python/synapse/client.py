@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -252,8 +252,10 @@ class Client:
         self._sess = requests.Session()
         self._sess.trust_env = os.environ.get("SYNAPSE_TRUST_ENV", "0") == "1"
 
-        # 安全：禁止明文 http（本地调试除外）
-        if self.endpoint.startswith("http://") and "127.0.0.1" not in self.endpoint and "localhost" not in self.endpoint:
+        # 安全：禁止明文 http（本地调试除外）。必须按 hostname 精确判断，
+        # `http://127.0.0.1.evil.com` 之类不能被 contains 放行。
+        u = urlparse(self.endpoint)
+        if u.scheme == "http" and u.hostname not in ("localhost", "127.0.0.1", "::1"):
             raise ValueError("refuse plaintext http; use https")
 
     # ── 构造与初始化 ─────────────────────────────────────────

@@ -18,37 +18,29 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 // ── 基础工具 ────────────────────────────────────────────────
 
-/// 生成本地 token：优先 /dev/urandom，Windows 用 std 的 RandomState（由 OS 播种）。
+/// 生成本地 token：统一走 OS CSPRNG（getrandom），取不到熵直接失败。
 pub fn random_hex(bytes: usize) -> String {
+    // token/一次性密钥必须用操作系统 CSPRNG。此前 Windows 落到 RandomState 兜底，
+    // 输出可预测；现在任何平台取不到熵都直接报错，绝不静默降级。
     let mut buf = vec![0u8; bytes];
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut buf).is_ok() {
-                return hex(&buf);
-            }
-        }
-    }
-    // 兜底：RandomState 的哈希键来自 OS 熵，再混入时间/pid，逐个字节取低位。
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut out = Vec::with_capacity(bytes);
-    let mut counter: u64 = 0;
-    while out.len() < bytes {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(counter);
-        h.write_u128(std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0));
-        h.write_u32(std::process::id());
-        let v = h.finish();
-        out.extend_from_slice(&v.to_le_bytes());
-        counter += 1;
-    }
-    out.truncate(bytes);
-    hex(&out)
+    getrandom::getrandom(&mut buf).expect("OS CSPRNG unavailable; refusing to generate predictable token");
+    hex(&buf)
+}
+
+/// 只允许 https；本地调试放行 http://localhost、http://127.0.0.1、http://[::1]。
+/// 不能用 contains("localhost") 这类子串判断：`http://127.0.0.1.evil.com` 也会命中。
+pub fn endpoint_secure(url: &str) -> bool {
+    let u = url.trim();
+    if u.starts_with("https://") { return true; }
+    if !u.starts_with("http://") { return false; }
+    let authority = u[7..].split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let host = if hostport.starts_with('[') {
+        hostport.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
 fn hex(b: &[u8]) -> String {
@@ -81,8 +73,8 @@ pub fn enroll(
     wait_s: u64,
 ) -> Result<Value, String> {
     let base = endpoint.trim_end_matches('/');
-    if !(base.starts_with("https://") || base.contains("127.0.0.1") || base.contains("localhost")) {
-        return Err("refuse plaintext http; use https".into());
+    if !endpoint_secure(base) {
+        return Err("refuse plaintext http; use https (localhost/127.0.0.1/::1 excepted)".into());
     }
     let token = match explicit_token.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         Some(t) => t.to_string(),

@@ -3275,16 +3275,12 @@ function taskLease(t) {
 }
 
 function taskStateLabel(s, t) {
-  const held = Number(t?.hold_until ?? 0) > Date.now();
   if (s === "open") {
-    let label = "待领取";
-    if (t && t.to) {
-      if (Number(t.retry_in_ms ?? 0) > 0) label = "待重试";
-      else if (t.dispatch_state === "queued") label = "排队中";
-      else if (t.dispatch_state === "notified") label = "已下发";
-      else if (t.dispatch_state === "closed") label = "待处理";
-    }
-    return held ? "保留·" + label : label;
+    if (!t || !t.to) return "待领取";
+    if (Number(t.retry_in_ms ?? 0) > 0) return "待重试";
+    if (t.dispatch_state === "queued") return "排队中";
+    if (t.dispatch_state === "notified") return "已下发";
+    if (t.dispatch_state === "closed") return "待处理";
   }
   if (s === "released" && Number(t?.pending_submissions ?? 0) === 0)
     return "已取走·待结单";

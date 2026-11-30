@@ -64,3 +64,46 @@ inbox 过滤：先判定定向/广播，再对非管理员视角统一丢弃无 
 - Python 包 `synapse-agent`（`import synapse`；`import yanshi` 保留兼容壳）
 - TS 包 `@synapse/agent`（version 0.5.1），Rust 二进制 `synapse-agent`（旧配置目录 `.yanshi-agent` 自动回退复用）
 - 分发地址 `/dl/synapse-agent-x86_64-linux-musl`，安装入口 `/dl/install.sh`，manifest 版本 0.5.1
+
+## 五、2026-11-30 二次审计（build security-hardening-20261130）
+
+外部静态审查报告（S1–S15 / P1–P9 / D1–D12）逐条核对后，本轮先闭环“可越权、可冒名、可伪造会话”部分：
+
+### 已修复
+
+- **S1 垂直越权（严重，已复现）**：数据面 `need()` 原来对未知 action 默认回退 `publish`，
+  普通 token 可 `GET /p/{p}/snapshot`（实测拉走 7.2MB 全量任务/agent）、
+  `GET /p/{p}/webhook/get`、`POST /p/{p}/tasks/submission-settled`（实测把 claimed 任务直接置 done）。
+  现在 `need()` 改为显式白名单、未知 action 返回 404；DO 同时对管理动作检查 Worker 注入的
+  `role`（非 admin 且带 role 的请求 403），双层兜底。内部 Worker→DO 调用不带 role，不受影响。
+- **S2 冒名注册（高）**：`/p/enroll` 发现同项目 `agent_id` 已有活跃凭证且 token_sha 不同
+  （或目标是 admin）时返回 `409 agent_exists`，不再静默轮换旧 token；换钥必须先由管理员吊销。
+- **S3 WS 白名单缺口（高）**：`/p/{p}/ws` 浏览器分支补上 `ADMIN_EMAILS` 校验，
+  与 `/console/ws` 同口径；没有邮箱身份的 hub_sess 不再直接升成 admin。
+- **S5 SESSION_SECRET 缺失（中）**：`hmacHex` 拒绝空密钥，`readSession` 直接返回 null，
+  登录/控制台入口返回 503；不再用字符串 `"undefined"` 做 HMAC key。
+- **S6 WS 票据 TOCTOU（中）**：改为单语句 CAS
+  `UPDATE ws_tickets SET used=1 WHERE ticket=? AND used=0 AND exp_ms>?`，按 `meta.changes` 判定。
+- **S7 客户端放大限流（中）**：Worker 转发前剥离客户端 `max_per_min`，只注入项目配额；
+  外部请求不能再把 60/min 调到 1000/min。
+- **S8 未认证错误写放大（中）**：401 一律不写 `api_err:*`（带假 Bearer 也不写），
+  无凭证的 403 同样跳过；cron 增加 30 天保留清理。
+- **S4 Windows 弱随机（中）**：Rust `random_hex` 统一走 `getrandom`（OS CSPRNG），
+  删除 `RandomState` 兜底；取不到熵直接失败。
+- **P1 上传上限失效（高）**：`MAX_SUBMISSION_MB` 未配置时缺省 100MB，不再因 `NaN` 比较恒 false。
+- **D1 明文 http 子串误判（缺陷）**：Python/TS/Rust 三端改为 hostname 精确匹配，
+  `http://127.0.0.1.evil.com` 不再放行；Rust 新增 `endpoint_secure()` 供 main/enroll 共用。
+- **S9（部分）安装脚本**：拒绝非 https（localhost/127.0.0.1 除外）；未知参数报错；
+  支持 `SYNAPSE_TOKEN` 环境变量，避免 token 出现在 `ps`/history。
+
+### 复测
+
+- 普通 publish token：`snapshot` 404、`webhook/get` 404、`tasks/submission-settled` 404；
+  admin token 走 `/x/admin/...` 正常。
+- 管理台登录、agent heartbeat/claim/release/inbox、内部关单链路回归通过。
+
+### 仍未修（已确认，排期）
+
+- D2：管理台在数据边界 `deepEsc`，编辑回写会实体化；需把转义移到渲染层（改动面大）。
+- P1 的“流式上传/边传边算 sha”、P2 bundle 内存 ZIP、P3–P6 DO/D1 写放大与生命周期。
+- S10 localbus 管道 ACL/超时、S11 注入控制字符清洗、S14 补丁正文密钥扫描。
