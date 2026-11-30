@@ -80,14 +80,21 @@ static REMOTE_APPLIED_MS: AtomicU64 = AtomicU64::new(0);
 
 static DELIVERY_LAST_ATTEMPT_MS: AtomicU64 = AtomicU64::new(0);
 static DELIVERY_LAST_OK_MS: AtomicU64 = AtomicU64::new(0);
+/// 外部投递“正在调用”的起始时刻；0 表示当前没有调用在途。
+/// 窗口注入是一串 UIA/鼠标调用，遇到对方窗口无响应会永久阻塞；只有这个标记能区分
+/// “在等窗口”与“真的卡死在调用里”。
+static DELIVERY_INFLIGHT_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 static DELIVERY_FAILS: AtomicU64 = AtomicU64::new(0);
 static DELIVERY_LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn delivery_attempt() {
-    DELIVERY_LAST_ATTEMPT_MS.store(now_ms() as u64, Ordering::Relaxed);
+    let now = now_ms() as u64;
+    DELIVERY_LAST_ATTEMPT_MS.store(now, Ordering::Relaxed);
+    DELIVERY_INFLIGHT_SINCE_MS.store(now, Ordering::Relaxed);
 }
 
 fn delivery_result(ok: bool, error: Option<String>) {
+    DELIVERY_INFLIGHT_SINCE_MS.store(0, Ordering::Relaxed);
     if ok {
         DELIVERY_LAST_OK_MS.store(now_ms() as u64, Ordering::Relaxed);
         DELIVERY_FAILS.store(0, Ordering::Relaxed);
@@ -4523,11 +4530,67 @@ fn run_poll(cfg: &Cfg, agent: &Agent, base: &str, max_duration: Option<Duration>
     write_run_state(&cfg.dir, &st);
 }
 
+/// 外部投递卡死的重启标记：重启后据此丢弃那条永远送不出去的消息，避免“重启即复现”。
+const STALL_MARKER: &str = "stall_restart.json";
+
+fn stall_exit_s() -> u64 {
+    std::env::var("SYNAPSE_STALL_EXIT_S").ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(900)
+        .max(60)
+}
+
+/// 启动时消费重启标记：把卡死任务的待投递消息从 WAL 里删掉，并清掉 active_task.json。
+/// 服务端那边的 claim 由 cron 的孤儿回收（owner idle 无 active）负责放回，不在这里重试网络。
+fn consume_stall_marker(cfg: &Cfg, journal: &Arc<Mutex<Vec<Value>>>) {
+    let path = cfg.dir.join(STALL_MARKER);
+    let Ok(txt) = fs::read_to_string(&path) else { return; };
+    let _ = fs::remove_file(&path);
+    let v: Value = serde_json::from_str(&txt).unwrap_or_else(|_| json!({}));
+    let id = v["task_id"].as_str().unwrap_or("").trim().to_string();
+    let at = v["at"].as_u64().unwrap_or(0);
+    if id.is_empty() { return; }
+    dequeue_task_messages(&cfg.dir, journal, &id, u64::MAX);
+    let _ = fs::remove_file(active_task_path(&cfg.dir));
+    record_client_error("surface", format!("放弃重启前卡死的投递：{id}"),
+                        Some(format!("stalled_at={at}")));
+    eprintln!("[surface] 重启前 {id} 投递卡死，已丢弃该任务的待投递消息");
+}
+
+/// 看门狗：外部投递调用超过 SYNAPSE_STALL_EXIT_S（默认 900s）没返回时，
+/// 写重启标记、清 active、退出进程，让 supervisor 用干净状态拉起。
+/// 只盯“调用在途超时”，不会误伤正常等待用户/长任务。
+fn spawn_stall_watchdog(cfg: &Cfg, stop: Arc<AtomicBool>) {
+    let cfg2 = cfg.clone_lite();
+    thread::spawn(move || {
+        let limit_ms = stall_exit_s().saturating_mul(1000);
+        loop {
+            if stop.load(Ordering::Relaxed) { break; }
+            thread::sleep(Duration::from_secs(15));
+            let since = DELIVERY_INFLIGHT_SINCE_MS.load(Ordering::Relaxed);
+            if since == 0 { continue; }
+            let now = now_ms() as u64;
+            if now.saturating_sub(since) < limit_ms { continue; }
+            let id = active_task_id(&cfg2).unwrap_or_else(|| "unknown".into());
+            let body = json!({"task_id": id, "at": now, "stalled_ms": now.saturating_sub(since)});
+            let _ = atomic_write(&cfg2.dir.join(STALL_MARKER), body.to_string().as_bytes());
+            active_task_clear(&cfg2, None);
+            record_client_error("surface", format!("外部投递卡死超过 {}s，重启自愈", limit_ms/1000),
+                                Some(id.clone()));
+            eprintln!("[surface] {id} 投递调用卡死 {}s，写重启标记并退出（supervisor 拉起）",
+                      limit_ms/1000);
+            std::process::exit(75);
+        }
+    });
+}
+
 /// WebSocket 长连接：收件线程（重连/探活/补拉）+ 心跳线程 + 主线程执行。
 /// 返回 true = 被同一 agent 的新连接取代（调用方退出）；false = 连续失败（回退轮询）。
 fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
     let ws_base = base.replace("https://", "wss://").replace("http://", "ws://");
     let journal: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(journal_load(&cfg.dir)));
+    // 先清“上次卡死”的尾巴，再决定要重放哪些消息；否则重启会立刻卡在同一条上。
+    consume_stall_marker(cfg, &journal);
     // 启动时的 inflight 不在这里同步执行：先把它们排到主线程队列，再建立连接/心跳。
     // 否则一条卡住的重放任务会让 WS 永远连不上，status 也看不到 reconnect。
     let pending: Vec<Value> = { let g = journal.lock().unwrap(); g.clone() };
@@ -4545,6 +4608,7 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
     let stop = Arc::new(AtomicBool::new(false));
     let superseded = Arc::new(AtomicBool::new(false));
     let state_gate = Arc::new(Mutex::new(()));
+    spawn_stall_watchdog(cfg, stop.clone());
 
     // 重放先入队（此时收件线程还没启动，保证 replay 排在新消息前面）。
     for m in pending {
