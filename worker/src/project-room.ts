@@ -542,7 +542,7 @@ export class ProjectRoom implements DurableObject {
   }
 
   /** 把离线节点队列里的任务改派给在线节点：保留正文/优先级，重置派发状态并留痕。 */
-  private async reassignStaleDispatch(project: string, t: any, to: string): Promise<any> {
+  private async reassignStaleDispatch(project: string, t: any, to: string, notify = false): Promise<any> {
     const now = Date.now();
     const id = String(t.task_id ?? t.id ?? "");
     const prevTo = String(t.to ?? "");
@@ -564,6 +564,14 @@ export class ProjectRoom implements DurableObject {
       }
       // 真正的“开工”事件在 claim 成功后补发（带 claim_id，客户端可按 claim_id 去重），
       // 这里不再提前发 task，避免同一单同时收到 task + claimed 两条触发。
+      // cron 主动改派没有人来 claim，必须当场叫醒目标节点。
+      if (notify) {
+        await this.append({ project, sender: "system", topic: "task", kind: "task", to,
+          payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
+                     reassigned: true, reclaimed_from: prevTo || null, reason,
+                     directive: taskDirective(task, project, { source: "reclaim" }) },
+          dedupe_key: `task-reassign:${id}:${to}:${now}` });
+      }
     } catch (e: any) {
       console.warn("reclaim event failed", id, e?.message ?? e);
     }
@@ -3645,6 +3653,119 @@ export class ProjectRoom implements DurableObject {
   }
 
   // ── cron：回收过期租约 ────────────────────────────────────
+  /** owner 已经不在线的 claimed 任务：不管租约还剩多久，都收回公共池。
+   *  否则一个死节点 claim 过的单会被 12h 租约锁死（实测有 3 件被离线节点占着 2.5 小时以上），
+   *  它自己不会 release，别人也抢不走。 */
+  private async releaseDeadOwnerClaims(now: number) {
+    const tasks = await this.listRawTasks();
+    let released = 0;
+    for (const t of tasks) {
+      if (!t || t.state !== "claimed" || !t.owner) continue;
+      if (Number(t.pending_submissions ?? 0) > 0) continue;        // 有交付待取，先让管理侧收件
+      const claimedAt = Number(t.claimed_at ?? t.updated_at ?? now);
+      if (now - claimedAt < RECLAIM_MIN_IDLE_MS) continue;         // 刚 claim 的先别动
+      if ((await this.agentHbAge(String(t.owner), now)) < RECLAIM_OFFLINE_MS) continue;  // 活着的不动
+      const prev = String(t.owner);
+      const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
+                           to: null, dispatch_state: "closed",
+                           released_from_dead: prev, released_from_dead_at: now,
+                           release_reason: `owner_offline：${prev} 超过 ${Math.round(RECLAIM_OFFLINE_MS / 60000)} 分钟无心跳，任务收回公共池` };
+      await this.st.put(`task:${String(t.task_id ?? t.id ?? "")}`, draft);
+      try {
+        await this.append({ project: String((t as any).project ?? this.projectName()),
+          sender: "system", topic: "task", kind: "reclaimed_away", to: prev,
+          payload: { task_id: t.task_id ?? t.id, reason: "owner_offline",
+                     message: "你这个节点已离线，任务已收回公共池；恢复后重新 claim 即可。" },
+          dedupe_key: `dead-owner:${String(t.task_id ?? t.id ?? "")}:${now}` });
+        // 收回公共池后必须广播一次，否则当时在线的空闲节点根本不知道有单可领
+        // （公共池任务只在建单时广播过一次，死节点占着的那段时间别人看不到）。
+        await this.append({ project: String((t as any).project ?? this.projectName()),
+          sender: "system", topic: "task", kind: "task",
+          payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", body: t.body ?? "",
+                     work_item: true, public_release: true, priority: clampPriority(t.priority),
+                     message: "任务已从离线节点收回公共池，任何空闲节点可 claim。" },
+          dedupe_key: `public-release:${String(t.task_id ?? t.id ?? "")}:${now}` });
+      } catch (e: any) { console.warn("dead owner event failed", e?.message ?? e); }
+      released++;
+    }
+    return { released };
+  }
+
+  /** 活着但长时间不动的 claimed 任务：只提醒，不自动收回（可能真在跑长任务）。
+   *  4 小时起每 2 小时提醒一次，最多 3 次，并给管理侧一条 alert。 */
+  private async pingStalledClaims(now: number) {
+    const tasks = await this.listRawTasks();
+    let pinged = 0;
+    for (const t of tasks) {
+      if (!t || t.state !== "claimed" || !t.owner) continue;
+      if (Number(t.pending_submissions ?? 0) > 0) continue;
+      const age = now - Number(t.claimed_at ?? t.updated_at ?? now);
+      if (age < 4 * 3600_000) continue;
+      const n = Number(t.stall_pings ?? 0);
+      if (n >= 3) continue;
+      const last = Number(t.stall_ping_at ?? 0);
+      if (last && now - last < 2 * 3600_000) continue;
+      const id = String(t.task_id ?? t.id ?? "");
+      await this.st.put(`task:${id}`, { ...t, stall_pings: n + 1, stall_ping_at: now });
+      await this.append({ project: String((t as any).project ?? this.projectName()),
+        sender: "system", topic: "task", kind: "task_ping", to: String(t.owner),
+        payload: { task_id: id, title: t.title ?? "", claimed_for_ms: age, ping: n + 1,
+                   message: `这单已在你名下 ${Math.round(age / 3600_000)} 小时没有任何状态变化：`
+                     + "要么交一版（哪怕先 report 进度），要么 release(state=open) 让别的节点接。"
+                     + "连续不响应会被管理侧强制收回。" },
+        dedupe_key: `stall-ping:${id}:${n + 1}` }).catch(() => {});
+      if (n === 0) {
+        await this.append({ project: String((t as any).project ?? this.projectName()),
+          sender: "system", topic: "alert", kind: "claim_stalled", to: "admin",
+          payload: { task_id: id, title: t.title ?? "", owner: t.owner, claimed_for_ms: age,
+                     message: "任务 claim 超过 4 小时无进展；可让节点交进度，或在任务页强制收回。" },
+          dedupe_key: `stall-alert:${id}` }).catch(() => {});
+      }
+      pinged++;
+    }
+    return { pinged };
+  }
+
+  /** cron 每分钟的主动再平衡：把离线节点队列里的任务挪给「手上完全没单」的在线节点。
+   *  claim-next 兜底只在节点主动来领时才生效；很多节点是收推送的，不会自己来领，
+   *  所以这里补一个服务端主动搬运，否则 18 件单会一直烂在离线节点队列里。 */
+  private async rebalanceOfflineQueues(now: number, maxMoves = 6) {
+    const tasks = await this.listRawTasks();
+    const hb = new Map<string, number>();
+    for (const a of (await this.st.list<any>({ prefix: "agent:" })).values())
+      hb.set(String(a.agent_id ?? ""), Number(a.last_hb_ms ?? 0));
+    const age = (id: string) => { const v = hb.get(id) ?? 0; return v ? now - v : Infinity; };
+
+    const idle: { id: string }[] = [];
+    for (const id of hb.keys()) {
+      if (!id || age(id) >= RECLAIM_OFFLINE_MS) continue;          // 离线节点不能接单
+      const busy = tasks.some((t: any) => t && t.to === id && !this.isTerminalDispatch(t)
+        && ["queued", "notified", "active"].includes(this.dispatchStateOf(t)));
+      if (!busy) idle.push({ id });
+    }
+    if (!idle.length) return { moved: 0, skipped: "no_idle_online_node" };
+
+    const stale = tasks.filter((t: any) => {
+      if (!t || !t.to || t.to === "" || t.state !== "open") return false;
+      if (!["queued", "notified"].includes(this.dispatchStateOf(t))) return false;
+      if (!this.retryReady(t, now)) return false;
+      if (now - Number(t.updated_at ?? t.created_at ?? 0) <= RECLAIM_MIN_IDLE_MS) return false;
+      return age(String(t.to)) >= RECLAIM_OFFLINE_MS;
+    }).sort((a: any, b: any) => this.compareQueue(a, b, now));
+    if (!stale.length) return { moved: 0, skipped: "no_stale_queue" };
+
+    const project = String((stale[0] as any).project ?? this.projectName());
+    let moved = 0;
+    for (const t of stale) {
+      if (moved >= maxMoves) break;
+      const target = idle.shift();
+      if (!target) break;
+      await this.reassignStaleDispatch(project, t, target.id, true);
+      moved++;
+    }
+    return { moved };
+  }
+
   private async tick(b: any = {}) {
     const now = Date.now();
     let reclaimed = 0;
@@ -3695,12 +3816,22 @@ export class ProjectRoom implements DurableObject {
         reclaimed++;
       }
     }
+    const deadOwner = await this.releaseDeadOwnerClaims(now).catch((e: any) => {
+      console.warn("dead owner release failed", e?.message ?? e);
+      return { released: 0 };
+    });
+    const stalled = await this.pingStalledClaims(now).catch(() => ({ pinged: 0 }));
+    const balance = await this.rebalanceOfflineQueues(now).catch((e: any) => {
+      console.warn("rebalance failed", e?.message ?? e);
+      return { moved: 0, skipped: "error" };
+    });
     const project = String(b?.project ?? "").trim();
     const idle = project ? await this.idleTick(project) : { reminded: 0, flagged: 0 };
     // 兜底：alarm 没触发时，每分钟 cron 也把 webhook 重试队列推一遍。
     const webhook = await this.flushWebhooks();
     const retry = await this.processRetries();
-    return json({ ok: true, reclaimed, webhook, retry, ...idle });
+    return json({ ok: true, reclaimed, dead_owner: deadOwner, stalled,
+                  rebalanced: balance, webhook, retry, ...idle });
   }
 }
 

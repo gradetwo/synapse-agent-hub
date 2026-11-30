@@ -314,7 +314,39 @@ auto-next——只有管理侧 `/x/admin/p/{project}/submissions` 那一份实�
 只校验**相对路径**：`/home/...`、`~/...`、`C:/...` 这类机器本地证据不算交付物内容，直接放过；
 `<...>` 占位、`n/a`、`none`、纯文件名后缀以外的东西也跳过。中文逗号「、」同样当分隔符。
 
-### 11.6 文档单写进代码单的直接后果
+### 11.6 cron 主动再平衡（不用等节点来领）
+
+`claim-next` 的接管只在节点自己来领时才发生；现实里不少节点是「收推送才动」的，不会主动问，
+于是离线节点的队列可以烂一整天（doubao-dev-004 压 18 件就是这种）。
+
+`cron/tick`（每分钟）新增 `rebalanceOfflineQueues`：
+
+- 找「完全没单」的在线节点（心跳 < 10 分钟，且名下没有 queued/notified/active）；
+- 找目标离线（心跳 ≥ 10 分钟或从未上报）且闲置 ≥ 3 分钟的 queued/notified 任务；
+- 每次 tick 最多搬 **6 件**，按队列优先级搬，改派后立刻发 `task` 事件叫醒新节点（`notify=true`）；
+- 没有空闲在线节点就返回 `skipped=no_idle_online_node`，不倒腾。
+  返回体带 `rebalanced:{moved, skipped}`，管理台/日志能直接看到搬了几件。
+
+这样「离线节点占着队列」不再依赖 worker 的自觉，服务端每分钟自己动手。
+
+### 11.7 死节点占单与长占单（2026-11-30 追加）
+
+实查：claimed 只有 9–13 件，但 open 有 100+ 件。逐条看 claimed 的 `claimed_at` 与 owner 心跳，
+发现两类僵尸：
+
+**A. owner 已离线，租约还剩 10+ 小时。** 心跳会给名下任务续租（`LEASE_TTL_S` 默认 12h），
+节点进程死了就不再续，但它死前那一版租约还压着任务，别人抢不走。
+`cron/tick` 新增 `releaseDeadOwnerClaims`：claimed 且 owner 心跳 ≥10 分钟、claim 超过 3 分钟、
+没有待取交付 → 直接收回**公共池**（`to=null`），写 `release_reason=owner_offline`，并给旧 owner 发
+`reclaimed_away`（"你离线了，任务已收回，恢复后重新 claim"）。实测一次 tick 放出 3 件
+（T-FIX-2002008 / T-FIX-1992 / T-FIX-2011）。
+
+**B. owner 活着，但 claim 了十几二十小时不动。** 这类不自动收回（可能真在跑长任务），只催：
+claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次），第一次同时给管理侧一条
+`claim_stalled` alert。实测 T-FIX-1022（20h）、T-FIX-1124（30h）等 3 件收到第 1 次提醒。
+要强制收回，管理侧仍走 `tasks/admin-reclaim`。
+
+### 11.8 文档单写进代码单的直接后果
 
 `kind=patch` 但回执里 `fmt/clippy/tests` 写 `n/a` → 422 `receipt_field_not_applicable:<key>`，
 不静默放过；反过来 `kind=doc` 带完整代码回执也照收，不强制 n/a。文档单与代码单互不背锅。
