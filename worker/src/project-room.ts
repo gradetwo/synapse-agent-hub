@@ -43,7 +43,7 @@ const CLIENT_ERROR_RECENT_MS = 30 * 60_000;
 // Worker 会调进来。外部数据面请求会带真实 role；内部 Worker 调用不带 role。
 const DO_ADMIN_ONLY = new Set([
   "tasks/list", "tasks/get", "tasks/active-load", "tasks/create", "tasks/timeline",
-  "tasks/submission-settled", "tasks/revive-for-submit", "tasks/blocked-aging",
+  "tasks/update-body", "tasks/submission-settled", "tasks/revive-for-submit", "tasks/blocked-aging",
   "tasks/annotate-block", "tasks/admin-retry", "tasks/admin-merge", "tasks/admin-requeue",
   "observability", "ci/status", "broadcast", "agent/list", "agent/get", "agent/control",
   "agent/activity", "agents/config", "agents/idle-list", "agents/idle-remind", "agent/remove",
@@ -759,6 +759,7 @@ export class ProjectRoom implements DurableObject {
       case "tasks/active-load": return this.activeLoad(body);
       case "tasks/get":    return this.getTask(body);
       case "tasks/create": return this.createTask(body);
+      case "tasks/update-body": return this.updateTaskBody(body);
       case "tasks/admin-close": return this.adminClose(body);
       case "tasks/admin-reclaim": return this.adminReclaim(body);
       case "tasks/admin-reassign": return this.adminReassign(body);
@@ -1595,6 +1596,33 @@ export class ProjectRoom implements DurableObject {
   }
 
   // F1：任务创建入口（否则租约台账永远是死代码）
+  /** 管理侧补正文/标题：复核单把包地址、sha256、ROAD→task 对照表内联进来。
+   *  只改内容，不重置 state/owner/dispatch，不重发任务。 */
+  private async updateTaskBody(b: any) {
+    const id = String(b?.task_id ?? "").trim();
+    if (!id) return json({ error: "task_id_required" }, 422);
+    const t: any = await this.st.get(`task:${id}`);
+    if (!t) return json({ error: "task_not_found", task_id: id }, 404);
+    const body = b.body === undefined ? String(t.body ?? "") : String(b.body ?? "");
+    const title = b.title === undefined ? String(t.title ?? "") : String(b.title ?? "").trim();
+    if (!title) return json({ error: "title_required" }, 422);
+    if (body.length > 64_000) return json({ error: "body_too_long", max: 64_000 }, 422);
+    const now = Date.now();
+    const next = { ...t, title, body, updated_at: now, updated_by: "admin" };
+    await this.st.put(`task:${id}`, next);
+    try {
+      await this.append({
+        project: String(t.project ?? this.projectName()), sender: "admin",
+        topic: "task", kind: "updated", to: "admin",
+        payload: { task_id: id, title, body, state: t.state ?? "open", updated_by: "admin" },
+        dedupe_key: `task-updated:${id}:${now}`,
+      });
+    } catch (e: any) {
+      console.warn("task updated event failed", id, e?.message ?? e);
+    }
+    return json({ ok: true, task: next });
+  }
+
   private async createTask(b: any) {
     const id = String(b?.task_id ?? "").trim();
     const title = String(b?.title ?? "").trim();

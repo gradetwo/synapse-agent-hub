@@ -2013,6 +2013,18 @@ async function admin(req: Request, env: Env, url: URL) {
       }));
       return Response.json(await r.json().catch(() => ({})), { status: r.status });
     }
+    // 复核/实测单常需要把被验证任务的包地址、artifact sha256、ROAD→task 对照表
+    // 内联进正文；只改正文/标题，不重置状态、不重发任务。管理侧专用。
+    if (action === "tasks/update-body" && req.method === "POST") {
+      const b: any = await req.json().catch(() => ({}));
+      if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required");
+      const r = await stub.fetch(new Request("https://do/tasks/update-body", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...b, project, sender: "admin" }),
+      }));
+      const d: any = await r.json().catch(() => ({}));
+      return Response.json(d, { status: r.status });
+    }
     // S1：合入回写。任务时间线与任务台账据此显示最终合入提交；不重开任务，只补审计字段。
     if (action === "tasks/merge" && req.method === "POST") {
       const b: any = await req.json().catch(() => ({}));
@@ -3072,6 +3084,30 @@ function agentTaskView(t: any, agentId: string) {
   };
 }
 
+/** 从任务正文抽出可核对的任务引用；复核单经常只写 T-FIX/ROAD，不写映射表。 */
+function relatedTaskRefs(task: any, tasks: any[]): any[] {
+  const text = `${String(task?.title ?? "")}\n${String(task?.body ?? "")}`;
+  const tokens = new Set<string>();
+  for (const m of text.matchAll(/(?:^|[^A-Za-z0-9._-])((?:T-FIX|ROAD)-[A-Za-z0-9._-]{2,64})/gi))
+    tokens.add(m[1]);
+  if (!tokens.size) return [];
+  const self = String(task?.task_id ?? task?.id ?? "");
+  return tasks.filter((t: any) => {
+    const id = String(t.task_id ?? t.id ?? "");
+    if (!id || id === self) return false;
+    if (tokens.has(id)) return true;
+    const blob = `${String(t.title ?? "")}\n${String(t.body ?? "")}`;
+    return [...tokens].some((tok) => blob.includes(tok));
+  }).slice(0, 50).map((t: any) => ({
+    task_id: String(t.task_id ?? t.id ?? ""),
+    title: String(t.title ?? ""),
+    state: String(t.state ?? ""),
+    owner: t.owner ?? null,
+    to: t.to ?? null,
+    dispatch_state: t.dispatch_state ?? null,
+  }));
+}
+
 /** 普通 agent 自查：?mine=1 列出自己名下任务（含 open 定向、blocked、released）。 */
 async function listMyTasks(env: Env, project: string, url: URL, agentId: string) {
   const raw = Number(url.searchParams.get("limit") ?? 50);
@@ -3085,23 +3121,28 @@ async function listMyTasks(env: Env, project: string, url: URL, agentId: string)
     quota: { limit: ACTIVE_TASK_LIMIT, active_tasks: active } });
 }
 
-/** 普通 agent 自查单条任务；不是自己名下的一律 404，避免枚举/泄露。 */
+/** 普通 agent 读取单条任务：项目内可读，用于复核/实测读取被验证任务。 */
 async function getTaskForAgent(env: Env, project: string, taskId: string, agentId: string, isAdmin: boolean) {
-  const task = (await projectTasks(env, project)).find((t: any) => String(t.task_id ?? t.id ?? "") === taskId);
-  if (!task || (!isAdmin && !taskBelongsToAgent(task, agentId))) {
-    return err(404, "task_not_found");
-  }
-  return json(agentTaskView(task, agentId));
+  const tasks = await projectTasks(env, project);
+  const task = tasks.find((t: any) => String(t.task_id ?? t.id ?? "") === taskId);
+  // 项目内任务可读：复核/实测单需要读取被复核任务的正文与状态，不能因为
+  // 任务属于别的 agent 就一律 404。读取不改变任务状态，写操作仍由 claim/release 把关。
+  if (!task) return err(404, "task_not_found");
+  return json({
+    ...agentTaskView(task, agentId),
+    visibility: "project",
+    related_tasks: relatedTaskRefs(task, tasks),
+  });
 }
 
-/** 普通 agent 的任务时间线：只允许访问自己的任务，并把内部任务字段裁掉。 */
+/** 普通 agent 的任务时间线：项目内可读，并附带正文引用的相关任务。 */
 async function getTaskTimelineForAgent(
   env: Env, project: string, taskId: string, agentId: string, isAdmin: boolean
 ) {
   const tasks = await projectTasks(env, project);
   const task = tasks.find((t: any) => String(t.task_id ?? t.id ?? "") === taskId);
-  if (!task || (!isAdmin && !taskBelongsToAgent(task, agentId)))
-    return err(404, "task_not_found", { hint: "先 GET /p/{project}/tasks?mine=1 核对 task_id。" });
+  if (!task)
+    return err(404, "task_not_found", { hint: "先 GET /p/{project}/tasks?limit=... 或直接按任务正文的 task_id 重试。" });
   const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
   const r = await stub.fetch(new Request("https://do/tasks/timeline", {
     method: "POST", headers: { "content-type": "application/json" },
@@ -3119,6 +3160,7 @@ async function getTaskTimelineForAgent(
   return json({
     task_id: taskId,
     task: agentTaskView(task, agentId),
+    related_tasks: relatedTaskRefs(task, tasks),
     issue,
     ci: d?.ci ?? null,
     events: Array.isArray(d?.events) ? d.events : [],
@@ -3278,8 +3320,8 @@ async function submissionCiStatus(
   if (!row) return err(404, "submission_not_found", {
     hint: "先 GET /p/{project}/submissions?mine=1 找自己的 submission_id。",
   });
-  if (!isAdmin && String(row.agent_id ?? "") !== agentId)
-    return err(403, "submission_not_owner", { hint: "只能查自己交付的 CI 结论；管理员可查全部。" });
+  // 项目内只读：复核节点可查任意交付的 CI 结论；写路径仍由管理侧控制。
+  // 不在这里按 owner 拦截，避免复核单只能看自己的交付。
   const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
   const latest = await stub.fetch(new Request("https://do/ci/status", {
     headers: { "content-type": "application/json" },
@@ -3424,9 +3466,10 @@ async function listSubmissions(env: Env, project: string, url: URL, full = false
   const review = url.searchParams.get("review_state") ?? "";
   const applies = url.searchParams.get("applies") ?? "";
   const withCounts = url.searchParams.get("counts") === "1";
-  // 数据面默认最小可见：普通 agent 只能看自己的交付；管理侧走 /x/admin（full=true）看全项目。
-  // 不再依赖客户端传 mine=1，避免漏传参数时把全项目交付（含他人 refs）暴露出去。
-  const mine = !full && !!agentId;
+  const withMeta = withCounts || url.searchParams.get("meta") === "1";
+  // 项目内交付可读：复核/实测单需要读取别人的补丁与报告。`mine=1` 仍可显式只看自己；
+  // 管理侧 full=true 看全项目。读取不改变交付状态。
+  const mine = !full && url.searchParams.get("mine") === "1";
   const valid = ["delivered", "collected", "archived"].includes(state);
   const validReview = ["pending", "accepted", "approved", "rejected", "withdrawn"].includes(review);
   const validApply = ["unknown", "ok", "conflict", "error"].includes(applies);
@@ -3437,12 +3480,20 @@ async function listSubmissions(env: Env, project: string, url: URL, full = false
   if (taskId && /^[a-zA-Z0-9._:-]{1,64}$/.test(taskId)) { cond.push("task_id = ?"); vals.push(taskId); }
   if (validReview) { cond.push("review_state = ?"); vals.push(review); }
   if (validApply) { cond.push("apply_state = ?"); vals.push(applies); }
+  const rawLimit = Number(url.searchParams.get("limit") ?? (taskId ? 500 : 100));
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.floor(rawLimit))) : (taskId ? 500 : 100);
+  const rawOffset = Number(url.searchParams.get("offset") ?? 0);
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.min(100_000, Math.floor(rawOffset))) : 0;
   const cols = full ? "*" : "submission_id,agent_id,task_id,base_sha,kind,title,refs_json," +
     "checks_json,review_state,task_assignee,overtake,state,created_at,updated_at," +
     "apply_state,apply_target_sha,apply_checked_at,apply_engine,apply_result_json,supersedes_id,superseded_by";
   const rows = await env.DB.prepare(
-    `SELECT ${cols} FROM submissions WHERE ${cond.join(" AND ")} ORDER BY created_at DESC LIMIT 100`
-  ).bind(...vals).all();
+    `SELECT ${cols} FROM submissions WHERE ${cond.join(" AND ")} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+  ).bind(...vals, limit, offset).all();
+  const totalRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM submissions WHERE ${cond.join(" AND ")}`
+  ).bind(...vals).first<any>().catch(() => null);
+  const total = Number(totalRow?.n ?? 0);
   // 列表不要只给原始列：apply 摘要/失败文件行必须一眼能读，避免节点再猜。
   const enrich = (r: any) => {
     let detail: any = null;
@@ -3456,19 +3507,27 @@ async function listSubmissions(env: Env, project: string, url: URL, full = false
     } : null };
   };
   const outRows = (rows.results ?? []).map(enrich);
-  if (!withCounts) return Response.json(outRows);
-  // 交付箱的“共 N / 待取 / 待裁决”必须基于全量计数，不能拿 LIMIT 100 的行数冒充总数。
+  const returned = outRows.length;
+  const nextOffset = offset + returned < total ? offset + returned : null;
+  if (!withMeta) {
+    return Response.json(outRows, {
+      headers: {
+        "x-total-count": String(total), "x-limit": String(limit),
+        "x-offset": String(offset), "x-next-offset": nextOffset === null ? "" : String(nextOffset),
+      },
+    });
+  }
+  // 交付箱的“共 N / 待取 / 待裁决”必须基于全量计数，不能拿一页行数冒充总数。
   const all = await env.DB.prepare(
     `SELECT state, review_state, COUNT(*) AS n FROM submissions WHERE ${cond.join(" AND ")} GROUP BY state, review_state`
   ).bind(...vals).all<any>();
   const byState: Record<string, number> = {};
   const byReview: Record<string, number> = {};
-  let total = 0, delivered = 0, pendingReview = 0;
+  let delivered = 0, pendingReview = 0;
   for (const r of all.results ?? []) {
     const st = String(r.state ?? "");
     const rv = String(r.review_state ?? "pending");
     const n = Number(r.n ?? 0);
-    total += n;
     byState[st] = (byState[st] ?? 0) + n;
     if (st !== "archived") byReview[rv] = (byReview[rv] ?? 0) + n;
     if (st === "delivered") delivered += n;
@@ -3478,7 +3537,7 @@ async function listSubmissions(env: Env, project: string, url: URL, full = false
     submissions: outRows,
     total, delivered, pending_review: pendingReview,
     by_state: byState, by_review: byReview,
-    limit: 100, returned: rows.results.length, truncated: total > rows.results.length,
+    limit, offset, returned, truncated: nextOffset !== null, next_offset: nextOffset,
   });
 }
 
@@ -3562,14 +3621,9 @@ async function bundleSubmission(env: Env, project: string, id: string,
   const row = await env.DB.prepare(
     "SELECT * FROM submissions WHERE project = ? AND submission_id = ?").bind(project, id).first<any>();
   if (!row) return err(404, "submission_not_found");
-  // 数据面只允许交付人/该任务 assignee 打自己的包；别人的补丁全文与 PROVENANCE
-  // （agent_id/task_id/checks/apply 状态）没有业务必要可见。管理通道仍可全量取件。
-  if (!isAdmin
-      && String(row.agent_id ?? "") !== agentId
-      && String(row.task_assignee ?? "") !== agentId)
-    return err(403, "submission_not_owner", {
-      hint: "只能下载自己提交或自己任务名下的 bundle；管理员走 /x/admin/p/{project}/submissions/{id}/bundle。",
-    });
+  // 项目内交付可读：复核/实测节点需要下载别人的包核对报告与 patch；管理通道同样可全量取件。
+  // 提交/撤回/裁决等写路径仍按 owner 校验，这里只开放只读 bundle。
+  if (!isAdmin && !agentId) return err(403, "agent_identity_required");
   let refs: any[] = [];
   try { refs = JSON.parse(row.refs_json ?? "[]"); } catch { refs = []; }
   if (refs.length > 200) return err(413, "bundle_too_many_files");
@@ -4620,10 +4674,8 @@ async function submissionApplies(
     hint: "先 GET /submissions?mine=1 找到自己的 submission_id。",
     use: { mine: { method: "GET", path: `/p/${project}/submissions?mine=1` } },
   });
-  if (!isAdmin && String(row.agent_id ?? "") !== agentId)
-    return err(403, "submission_not_owner", {
-      hint: "只能查自己交付的适用性；管理员可查全部。",
-    });
+  // 项目内只读：复核/实测节点可查任意交付的适用性。
+  // 真正的 apply-check 上报仍要求提交人/管理侧，见 recordSubmissionApply。
   const requested = String(url.searchParams.get("target_sha") ?? "").trim();
   if (requested && !/^[a-f0-9]{7,64}$/i.test(requested))
     return err(422, "target_sha_not_hex");

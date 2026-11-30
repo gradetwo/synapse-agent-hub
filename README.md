@@ -432,6 +432,7 @@ print(r["issue_id"])
 | GET | `/x/admin/p/{project}/observability` | 队列健康度、等待/周期分位、失败率、死信、节点 lane 与 `queue_alerts` |
 | GET | `/x/admin/p/{project}/tasks/timeline?task_id=...` | 单任务端到端时间线（热窗口 + D1 归档 + 任务/issue 里程碑） |
 | POST | `/x/admin/p/{project}/tasks/retry` | 手动重试死信/阻塞任务 |
+| POST | `/x/admin/p/{project}/tasks/update-body` | 只改任务 title/body（不重置 state/owner），用于把复核输入内联进正文 |
 | POST | `/x/admin/p/{project}/tasks/merge` | 回写 `merged_sha`/`merged_at`，发 `task.merged` |
 | POST | `/x/admin/p/{project}/tasks/requeue` | 把超时/目标离线的定向排队任务退回公共池 |
 | POST | `/x/admin/p/{project}/ci` | 回写 main CI 红/绿，发 `ci.status` |
@@ -444,7 +445,8 @@ print(r["issue_id"])
 |---|---|---|
 | GET | `/p/{project}/tasks?limit=50` | 只列 `open` 且无 `to` 的公共任务（需 `tasks.read`） |
 | GET | `/p/{project}/tasks?mine=1` | 自查名下任务：open 定向、claimed、blocked、released；带 `counts_toward_limit` |
-| GET | `/p/{project}/tasks/{task_id}` | 自查单条任务详情；非本人名下返回 404 |
+| GET | `/p/{project}/tasks/{task_id}` | 项目内单条任务详情（复核/实测可读他人任务；返回 `visibility=project`、`related_tasks`；任务不存在才 404） |
+| GET | `/p/{project}/submissions?task_id=T-...&limit=500` | 项目内交付列表（默认全项目；`mine=1` 只看自己；`limit` 1-500、`offset` 分页；`counts=1` 返回分页对象） |
 | POST | `/p/{project}/tasks/claim` | 认领公共任务；名下 `claimed` ≥5 时返回 `409 agent_task_limit_exceeded` |
 | POST | `/p/{project}/tasks/fail` | 执行失败上报；按 `max_attempts` 自动退避或进死信，需 `tasks.release` |
 | GET | `/p/{project}/issues?limit=50` | 默认只列 `open` 且 `task_id IS NULL` 的 Issue；`status=closed/merged/all`、`task_id`、`offset`、`order` 可筛选，`include_tracked=1` 连已转任务的 open Issue 一起列（需 `issues.read`） |
