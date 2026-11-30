@@ -1007,6 +1007,20 @@ async function githubConfig(env: Env, project = ""): Promise<GithubRuntimeConfig
   };
 }
 
+/**
+ * 兼容旧客户端的仓库兜底：任务正文的“仓库：https://github.com/owner/repo”
+ * 是管理员写死的目标仓库时，允许它作为 repo 覆盖；仍然只接受项目仓库或全局
+ * GITHUB_REPO，不能凭任务正文指向任意仓库。
+ */
+async function taskRepoOverride(env: Env, project: string, task: any): Promise<string> {
+  const text = String(task?.body ?? "");
+  const m = text.match(/(?:^|\n)\s*(?:仓库|repo|repository)\s*[:：]?\s*https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/i);
+  const repo = normalizeGithubRepo(m?.[1]);
+  if (!repo) return "";
+  const cfg = await githubConfig(env, project);
+  return [cfg.repo, cfg.envRepo].filter(Boolean).includes(repo) ? repo : "";
+}
+
 /** 项目配置的可审计快照；不要把 SQL 行的扩展字段带进 JSON。 */
 function projectConfigOf(row: any) {
   return {
@@ -2513,6 +2527,21 @@ async function admin(req: Request, env: Env, url: URL) {
       const kind = String(b.kind ?? "patch");
       // 越单只能由管理侧显式发起；普通 agent 不能自报 allow_overtake 绕过绑定。
       const allowOvertake = b.allow_overtake === true;
+      // Hub 自身补丁与项目补丁并存时，允许显式指定基线仓库；但只能是项目仓库
+      // 或全局 GITHUB_REPO，不能由 agent 任意指向别的仓库绕过 base_sha 检查。
+      const repoRaw = b.repo === undefined || b.repo === null ? "" : String(b.repo).trim();
+      let repoOverride = "";
+      if (repoRaw) {
+        const cfg = await githubConfig(env, project);
+        const normalized = normalizeGithubRepo(repoRaw);
+        const allowed = [cfg.repo, cfg.envRepo].filter(Boolean);
+        if (!normalized || !allowed.includes(normalized))
+          return err(422, "repo_not_allowed", {
+            repo: repoRaw, allowed,
+            hint: "repo 只能是项目配置的基线仓库或全局 GITHUB_REPO；留空则用项目默认仓库。",
+          });
+        repoOverride = normalized;
+      }
       const overtakeReason = String(b.overtake_reason ?? "").trim().slice(0, 240);
       if (allowOvertake && !overtakeReason) return err(422, "overtake_reason_required");
       // 修正版：旧交付已 collected/任务已 done 时，允许同一提交人交 rebase 版。
@@ -2525,7 +2554,8 @@ async function admin(req: Request, env: Env, url: URL) {
       if (bind.error) return bind.error;
       const missing = deliveryFormatMissing(kind, norm.refs).concat(deliveryChecksMissing(kind, b.checks));
       if (missing.length) return deliveryFormatError(project, kind, missing);
-      const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha), b.checks);
+      const effectiveRepo = repoOverride || await taskRepoOverride(env, project, bind.task);
+      const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha), b.checks, effectiveRepo);
       if (contentMissing.length) return deliveryFormatError(project, kind, contentMissing);
       const taskId = bind.taskId;
       const crossTaskRevision = rev.crossTask === true;
@@ -4080,8 +4110,9 @@ async function receiptArtifactsMissing(
 }
 
 /** S2：base 提交在远端仓库是否存在。配置 GITHUB_REPO 时启用；限流/网络不明时不误杀交付。 */
-async function baseCommitExists(env: Env, project: string, sha: string): Promise<boolean | null> {
-  const { repo } = await githubConfig(env, project);
+async function baseCommitExists(env: Env, project: string, sha: string, repoOverride = ""): Promise<boolean | null> {
+  const cfg = await githubConfig(env, project);
+  const repo = normalizeGithubRepo(repoOverride) || cfg.repo;
   if (!repo) return null;
   const key = `basecheck:${repo}:${String(sha).toLowerCase()}`;
   try {
@@ -4710,7 +4741,7 @@ async function recordSubmissionApply(
 /** S2：读补丁/回执正文做交付门；不合格直接 422，不先收下再由管理侧拒。 */
 async function deliveryFormatContentMissing(
   env: Env, project: string, kindRaw: unknown, refs: NormalizedRef[], baseSha: string,
-  checksRaw?: unknown
+  checksRaw?: unknown, repoOverride = ""
 ): Promise<string[]> {
   const kind = String(kindRaw ?? "patch").trim().toLowerCase();
   const docLike = isDocKind(kind);
@@ -4741,7 +4772,7 @@ async function deliveryFormatContentMissing(
   if (patchText) {
     const bad = validatePatchText(patchText);
     if (bad) issues.push(bad);
-    const exists = await baseCommitExists(env, project, baseSha);
+    const exists = await baseCommitExists(env, project, baseSha, repoOverride);
     if (exists === false) issues.push("base_sha_not_remote");
   }
   const receiptText = receiptRef ? await read(receiptRef, "receipt") : null;
@@ -4964,6 +4995,19 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
     });
   }
   const kind = String(b.kind ?? "patch");
+  const repoRaw = b.repo === undefined || b.repo === null ? "" : String(b.repo).trim();
+  let repoOverride = "";
+  if (repoRaw) {
+    const cfg = await githubConfig(env, project);
+    const normalized = normalizeGithubRepo(repoRaw);
+    const allowed = [cfg.repo, cfg.envRepo].filter(Boolean);
+    if (!normalized || !allowed.includes(normalized))
+      return err(422, "repo_not_allowed", {
+        repo: repoRaw, allowed,
+        hint: "repo 只能是项目配置的基线仓库或全局 GITHUB_REPO；留空则用项目默认仓库。",
+      });
+    repoOverride = normalized;
+  }
   const rev = await resolveRevisionSubmission(
     env, project, agentId, b.revision_of ?? b.supersedes ?? b.rebase_of, kind,
     b.task_id === undefined || b.task_id === null ? null : String(b.task_id).trim(), isAdmin);
@@ -4972,7 +5016,8 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
   if (bind.error) return bind.error;
   const missing = deliveryFormatMissing(kind, norm.refs).concat(deliveryChecksMissing(kind, b.checks));
   if (missing.length) return deliveryFormatError(project, kind, missing);
-  const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha), b.checks);
+  const effectiveRepo = repoOverride || await taskRepoOverride(env, project, bind.task);
+  const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha), b.checks, effectiveRepo);
   if (contentMissing.length) return deliveryFormatError(project, kind, contentMissing);
   const taskId = bind.taskId;
   const crossTaskRevision = rev.crossTask === true;

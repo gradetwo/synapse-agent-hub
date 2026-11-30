@@ -243,6 +243,7 @@ components:
         submission_id: { type: string, maxLength: 128 }
         agent_id: { type: string }
         base_sha: { type: string, pattern: '^[a-f0-9]{7,64}$' }
+        repo: { type: string, pattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$', description: '可选：基线仓库覆盖；只能是项目配置仓库或全局 GITHUB_REPO，用于项目补丁与 Hub 自身补丁并存' }
         kind: { type: string, enum: [patch, bundle, report, doc, asset], description: 'doc/docs/document 为纯文档单：只要求正文，不要求补丁与回执，不要求 tests 计数' }
         title: { type: string }
         refs:

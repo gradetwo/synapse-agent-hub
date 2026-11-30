@@ -130,7 +130,7 @@ D1/R2，也不会重跑 `schema.sql`。详见 [`BUILD.md`](./BUILD.md)。
 
 ### 基线仓库
 
-每个项目使用自己的基线仓库：在管理台「项目 → 项目卡 → 配置」里填写 `仓库 / 分支`，留空则继承 Worker 环境变量 `GITHUB_REPO` / `GITHUB_BRANCH`，分支最终缺省为 `main`。项目级配置写入 `projects.github_repo/github_branch`，立即用于该项目的项目健康、补丁适用性和 `base_sha` 校验，不会影响其他项目。
+每个项目使用自己的基线仓库：在管理台「项目 → 项目卡 → 配置」里填写 `仓库 / 分支`，留空则继承 Worker 环境变量 `GITHUB_REPO` / `GITHUB_BRANCH`，分支最终缺省为 `main`。项目级配置写入 `projects.github_repo/github_branch`，立即用于该项目的项目健康、补丁适用性和 `base_sha` 校验，不会影响其他项目。项目同时需要交 Hub 自身补丁时，可在 `submit`/`deliver` 带 `--repo gradetwo/synapse-agent-hub`；旧客户端没有该参数时，任务正文里的 `仓库：https://github.com/...` 会作为兜底。服务端只允许项目仓库或全局 `GITHUB_REPO`，不会让 agent 任意切换仓库绕过检查。
 
 私有仓库的 `GITHUB_TOKEN` 仍只通过 secret 管理，管理台不提供明文读写：
 

@@ -24,6 +24,10 @@ const QUEUE_OFFLINE_STALE_MS = 60 * 60_000;      // 目标离线超过 1h 也进
 // 认领瓶颈兜底：节点无心跳超过 10 分钟即视为离线，其派发队列里的任务可被在线节点接管；
 // 任务本身至少闲置 3 分钟再动，避免抢走刚刚下发、正在启动的任务。
 const RECLAIM_OFFLINE_MS = 10 * 60_000;
+// 已 claim 的任务不能只凭 10 分钟心跳缺口就收回：长审计/编译时 agent 可能
+// 暂时不发心跳，但租约仍有效；过早收回会让它做完后 submit 撞 task_done。
+// 10 分钟继续用于队列/幽灵判定，任务 owner 的回收给 30 分钟宽限。
+const RECLAIM_OWNER_OFFLINE_MS = 30 * 60_000;
 const RECLAIM_MIN_IDLE_MS = 3 * 60_000;
 /** 幽灵忙碌的观测期：正常交卷后 active 还会指向 done 任务几秒，过了这个窗口才告警。 */
 const GHOST_NOTICE_MS = 60_000;
@@ -669,6 +673,11 @@ export class ProjectRoom implements DurableObject {
 
   private async promoteQueueUnlocked(project: string, agentId: string | null | undefined): Promise<any[]> {
     if (!agentId) return [];
+    // 卡死节点不会再消费事件；补位时必须和 dispatchTaskOrQueue 一样先挡掉，
+    // 否则 reclaim/release 触发 promoteQueue 会把下一条定向任务推给
+    // work=busy/surface=idle 的节点，既占槽又让任务永远等不到 claim。
+    const targetRec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
+    if (this.agentStuck(targetRec, Date.now())) return [];
     const max = await this.agentMaxParallel(agentId);
     let inFlight = await this.directedInFlight(agentId);
     const promoted: any[] = [];
@@ -3731,12 +3740,12 @@ export class ProjectRoom implements DurableObject {
       if (Number(t.pending_submissions ?? 0) > 0) continue;        // 有交付待取，先让管理侧收件
       const claimedAt = Number(t.claimed_at ?? t.updated_at ?? now);
       if (now - claimedAt < RECLAIM_MIN_IDLE_MS) continue;         // 刚 claim 的先别动
-      if ((await this.agentHbAge(String(t.owner), now)) < RECLAIM_OFFLINE_MS) continue;  // 活着的不动
+      if ((await this.agentHbAge(String(t.owner), now)) < RECLAIM_OWNER_OFFLINE_MS) continue;  // 租约期内先给长任务宽限
       const prev = String(t.owner);
       const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
                            to: null, dispatch_state: "closed",
                            released_from_dead: prev, released_from_dead_at: now,
-                           release_reason: `owner_offline：${prev} 超过 ${Math.round(RECLAIM_OFFLINE_MS / 60000)} 分钟无心跳，任务收回公共池` };
+                           release_reason: `owner_offline：${prev} 超过 ${Math.round(RECLAIM_OWNER_OFFLINE_MS / 60000)} 分钟无心跳，任务收回公共池` };
       await this.st.put(`task:${String(t.task_id ?? t.id ?? "")}`, draft);
       try {
         await this.append({ project: String((t as any).project ?? this.projectName()),
