@@ -1990,13 +1990,15 @@ export class ProjectRoom implements DurableObject {
     return Number(row?.n ?? 0);
   }
 
-  /** 报告类没有 approved 不许关单；代码类取走后可按已验收处理。 */
+  /** 阻塞关单的只应该是“没取走(pending)”或“明确驳回(rejected)”的报告。
+   *  accepted 是取走时自动打的“已受理待裁决”，实测 900+ 份报告停在 accepted：
+   *  它若阻塞关单，任务会永远卡在 released（已交付待取），而交付其实早被取走。 */
   private async unapprovedReports(project: string, taskId: string): Promise<number> {
     if (!project) return 0;
     const row = await this.env.DB.prepare(
       `SELECT COUNT(*) AS n FROM submissions
-        WHERE project = ? AND task_id = ? AND kind = 'report'
-          AND state != 'archived' AND review_state != 'approved'`
+        WHERE project = ? AND task_id = ? AND kind = 'report' AND state != 'archived'
+          AND (review_state IS NULL OR review_state IN ('pending','rejected'))`
     ).bind(project, taskId).first<any>().catch(() => ({ n: 0 }));
     return Number(row?.n ?? 0);
   }
@@ -4076,6 +4078,44 @@ export class ProjectRoom implements DurableObject {
     return json({ ok: true, task });
   }
 
+  /** 交付全部取走、也没有 pending/rejected 报告，却停在 released 的历史卡单：
+   *  取走即受理，直接结单。每 tick 小批处理，避免 700+ 一次性写爆 DO。 */
+  private async settleReleasedBacklog(now: number, maxClose = 40) {
+    const tasks = (await this.listRawTasks()).filter((t: any) =>
+      t && t.state === "released" && Number(t.pending_submissions ?? 0) === 0);
+    if (!tasks.length) return { closed: 0, remaining: 0 };
+    const project = String((tasks[0] as any).project ?? this.projectName());
+    const ids = tasks.map((t: any) => String(t.task_id ?? t.id ?? ""));
+    const blocking = new Map<string, number>();
+    for (let i = 0; i < ids.length; i += 80) {
+      const chunk = ids.slice(i, i + 80);
+      const ph = chunk.map(() => "?").join(",");
+      const r = await this.env.DB.prepare(
+        `SELECT task_id, COUNT(*) AS n FROM submissions
+          WHERE project = ? AND task_id IN (${ph}) AND state != 'archived'
+            AND (review_state IS NULL OR review_state IN ('pending','rejected'))
+          GROUP BY task_id`).bind(project, ...chunk).all<any>().catch(() => ({ results: [] }));
+      for (const row of r.results ?? []) blocking.set(String(row.task_id), Number(row.n ?? 0));
+    }
+    const closable = tasks.filter((t: any) => !(blocking.get(String(t.task_id ?? t.id)) ?? 0));
+    let closed = 0;
+    for (const t of closable.slice(0, maxClose)) {
+      const id = String(t.task_id ?? t.id ?? "");
+      const task: any = { ...t, state: "done", owner: null, lease_until: 0,
+        pending_submissions: 0, updated_at: now, closed_at: now, closed_by: "collection",
+        ...(t.to ? { dispatch_state: "closed" } : {}) };
+      await this.st.put(`task:${id}`, task);
+      await this.closeIssueForTask(task);
+      await this.append({ project: String((t as any).project ?? project),
+        sender: "system", topic: "task", kind: "done", to: t.owner ?? t.to ?? undefined,
+        payload: { task_id: id, title: t.title ?? "", closed_by: "collection", backlog: true,
+                   message: "交付均已取走，自动结单。" },
+        dedupe_key: `close:${id}` }).catch(() => {});
+      closed++;
+    }
+    return { closed, remaining: Math.max(0, closable.length - closed) };
+  }
+
   /** 活着但长时间不动的 claimed 任务：只提醒，不自动收回（可能真在跑长任务）。
    *  4 小时起每 2 小时提醒一次，最多 3 次，并给管理侧一条 alert。 */
   private async pingStalledClaims(now: number) {
@@ -4225,6 +4265,10 @@ export class ProjectRoom implements DurableObject {
       console.warn("stuck failover failed", e?.message ?? e);
       return { moved: 0, skipped: "error" };
     });
+    const settled = await this.settleReleasedBacklog(now).catch((e: any) => {
+      console.warn("released backlog settle failed", e?.message ?? e);
+      return { closed: 0, remaining: 0 };
+    });
     const blocked = await this.blockedAging(now).catch((e: any) => {
       console.warn("blocked aging failed", e?.message ?? e);
       return { total: 0, stale: 0, missing_reason: 0, missing_unblock: 0, oldest_ms: 0, alerted: 0, top: [] };
@@ -4242,6 +4286,7 @@ export class ProjectRoom implements DurableObject {
     return json({ ok: true, reclaimed, dead_owner: deadOwner, orphan,
                   ghost: { agents: ghostFlag.agents, released: ghost.released },
                   stuck: { agents: stuckFlag.stuck, failover },
+                  settled,
                   blocked: { total: blocked.total, stale: blocked.stale,
                              missing_reason: blocked.missing_reason,
                              missing_unblock: blocked.missing_unblock,

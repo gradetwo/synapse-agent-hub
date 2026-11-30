@@ -17,7 +17,7 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "blocked-aging-20261130";
+const BUILD_TAG = "released-settle-20261130";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
 const SDK_VERSION = "0.6.1";
 
@@ -4737,10 +4737,11 @@ async function settleTaskAfterSubmission(
       WHERE project = ? AND task_id = ? AND state != 'archived'
         AND review_state IN ('pending', 'accepted')`
   ).bind(project, taskId).first<any>().catch(() => ({ n: 0 }));
+  // accepted = 取走时自动受理，不再阻塞关单；只有没取走/明确驳回的报告才拦。
   const reportRow = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM submissions
-      WHERE project = ? AND task_id = ? AND kind = 'report'
-        AND state != 'archived' AND review_state != 'approved'`
+      WHERE project = ? AND task_id = ? AND kind = 'report' AND state != 'archived'
+        AND (review_state IS NULL OR review_state IN ('pending','rejected'))`
   ).bind(project, taskId).first<any>().catch(() => ({ n: 0 }));
   const pending = Number(pendingRow?.n ?? 0);
   const pendingReview = Number(reviewRow?.n ?? 0);

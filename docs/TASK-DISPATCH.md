@@ -465,3 +465,27 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 
 配套的原则：`blocked` 必须带“为什么”和“什么条件下解除”；缺一项就会进入 7 天一次的复审提醒，
 直到被解阻、关单或补录。
+
+### 11.14 “已交付待取”的假象：accepted 报告卡住关单（2026-11-30 追加）
+
+`pangzi-mac-001` 详情页一度有 123 条“已交付待取”。核对发现：**交付其实全部取走了**
+（`submissions.state=collected`、`pending_submissions=0`），是任务永远关不掉。
+全量口径：746 条 `released` 里 744 条零待取、且都有已取走交付；`report` 类提交中
+**984 份停在 `review_state=accepted`，只有 34 份 `approved`**。
+
+根因在关单规则：报告类必须 `approved` 才允许 done；而管理侧取走报告时只会自动打
+`accepted`（“收走待裁决”），第二步显式批准几乎没人做。于是任务永远停在 `released`，
+而界面把 `released` 一律显示成“已交付待取”，看起来像 700 多份交付没人取。
+
+这轮改两条：
+
+- **口径**：只有 `pending`（没取走）或 `rejected`（明确驳回）的报告阻塞关单；
+  `accepted` 视为“取走即受理”，不再拦任务生命周期。`review_state` 本身不改，
+  待裁决队列仍然能看到这些报告。
+- **清账**：`cron/tick` 新增 `settled` 段，`settleReleasedBacklog` 把
+  「released + 零待取 + 无 pending/rejected 报告」的任务分小批结单（每 tick 最多 40 条，
+  写 `closed_by=collection`），744 条历史卡单约 19 分钟清完，不需要人工逐条点。
+- 管理台把「released 且零待取」显示为“已取走·待结单”，不再冒充“已交付待取”。
+
+回归口径：`GET /tasks?state=released` 的 `pending_submissions` 必须与 D1 的
+`submissions.state='delivered'` 计数一致；零待取的 released 只应是结单前的瞬态。
