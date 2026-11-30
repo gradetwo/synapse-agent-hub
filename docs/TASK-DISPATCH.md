@@ -90,8 +90,9 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 
 ### 3.4 Admin 转派
 
-`POST /admin/p/{project}/tasks/reassign`，body `{task_id, to, reason?, force?}`。
+`POST /admin/p/{project}/tasks/reassign`，body `{task_id, to, reason?, force?, hold_s?}`。
 - 任意非 `done` 任务 → `open`，`to=<新节点>`。
+- `hold_s` 可选：同一次转派里设置“派单保留”秒数（上限 7 天），原子生效，期间自动回收/再平衡不碰这条任务。
 - **有效租约保护**：任务仍是 `claimed` 且 `lease_until` 未到期时，默认返回 `409 task_active_lease`，带 `owner`、`lease_until`，不改变任何状态。管理员确认覆盖才传 `force:true`。
 - `force:true` 覆盖时，向旧 owner 定向发 `kind="reassigned_away"`，要求它停止修改与提交；任务事件带 `forced:true`。
 - 同人转派（`claimed` 且 `owner` 已是 `to`）是 no-op，不会把任务重置成 `open`。
@@ -489,3 +490,28 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 
 回归口径：`GET /tasks?state=released` 的 `pending_submissions` 必须与 D1 的
 `submissions.state='delivered'` 计数一致；零待取的 released 只应是结单前的瞬态。
+
+### 11.15 改派把成果改没了：派单保留 hold_until（2026-11-30 追加）
+
+`T-FIX-2002088` 的活已经做完（`7defc6d4`，sfz_instrument 尺寸钉值重钉），但原执行者
+`dou-dev-005` 离线超过 10 分钟，`rebalanceOfflineQueues` 把单子挪给 `pangzi2-wb-003`；
+原节点回来只能拿到 `not_your_task`，成果既交不上、也没人愿意重做。这不是孤例：
+只要“成果在 A 本地、单被自动挪给 B”，A 的补丁就作废，B 还得从零再跑一遍。
+
+根因是自动回收只认心跳、不认“这个任务有人已经在本地做完”。管理侧也没有办法把单
+钉回 A 等它上线——转派回去，下一分钟又会被同一套回收逻辑抢走。
+
+这轮加“派单保留”：
+
+- 任务新增 `hold_until` / `hold_note` / `hold_by`；`hold_until > now` 时
+  `reassignStaleDispatch`、`rebalanceOfflineQueues`、`failoverStuckNotifications`
+  全部跳过该任务，人工照常可操作。
+- `POST /x/admin/p/{project}/tasks/hold`，body `{task_id, hold_s, note?}`：
+  `hold_s` 为保留秒数（上限 7 天），`0` 解除；只改派单元数据，不动 state/owner。
+- `tasks/reassign` 支持同请求带 `hold_s` + `hold_note`，转派与保留一次写入，
+  不给自动回收留时间窗；转派到不同节点时旧保留自动清零。
+- 取回公共池（`tasks/reclaim`）自动清保留，避免公共单被历史 hold 冻住。
+- 管理台任务行显示“保留·排队中/已下发”，一眼能看出为什么这单没被搬走。
+
+使用口径：只在“成果确实在原节点、且它只是暂时离线”时设保留，并在 note 里写清成果
+位置和保留截止；到期后自动回到常规回收，不需要人工解冻。
