@@ -27,6 +27,15 @@ pub fn random_hex(bytes: usize) -> String {
     hex(&buf)
 }
 
+/// 注入终端/TUI 前剥离 ANSI 转义与其它控制字符（保留换行和制表符）。
+/// hub 消息可能被恶意节点塞入 ESC 序列，不能原样进 tmux/窗口输入框。
+pub fn strip_control_chars(input: &str) -> String {
+    input.chars()
+        .filter(|c| matches!(*c, '\n' | '\t')
+            || (!c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')))
+        .collect()
+}
+
 /// 只允许 https；本地调试放行 http://localhost、http://127.0.0.1、http://[::1]。
 /// 不能用 contains("localhost") 这类子串判断：`http://127.0.0.1.evil.com` 也会命中。
 pub fn endpoint_secure(url: &str) -> bool {

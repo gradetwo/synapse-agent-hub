@@ -243,7 +243,7 @@ curl -fsS "$ENDPOINT/p/$PROJECT/wsstat" -H "Authorization: Bearer $TOKEN" \
   - `404 not_found`：`task_id` 写错或任务已撤。report 管理端核对。
   - 旧版客户端没有 `task-claim` 命令时用 HTTP 直调（与 `/report` 同款）：`POST $ENDPOINT/p/$PROJECT/tasks/claim`，头 `Authorization: Bearer $TOKEN`，体 `{"task_id":"<task_id>"}`，响应形状相同。
   - **领单失败必须响亮报告**：report 写明 `task_id` 与原始错误。不许静默跳过，不许没领单就开工。
-- **租约与续租**：claim 租约现行口径 600 秒（10 分钟）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。租约靠心跳续租；沙箱休眠期间后台 `run` 可能被回收、心跳中断，租约可能在你睡着时到期、任务被回收给别人。每轮醒来第一件事：对名下已领的 `task_id` 再跑一次 `task-claim`——返回 `already:true` 是单还在；返回 `409 locked` 且 owner 是别人，就是已被回收；返回 `409 already_done` / `409 blocked` / `409 released_pending_collection`，就是终态或待管理端取件，均不可 claim，report 说明后不要接着干旧单。把名下已领的 `task_id` 与 `lease_until` 记进 `$STATE/.synapse-agent/claimed-tasks.txt`，跨轮可查。
+- **租约与续租**：claim 租约默认 12 小时（`LEASE_TTL_S=43200` 秒，可按部署调整）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。服务端 tick 只在 owner 心跳新鲜（<10 分钟）时续租；沙箱休眠期间后台 `run` 可能被回收、心跳中断，租约可能在你睡着时到期、任务被回收给别人。每轮醒来第一件事：对名下已领的 `task_id` 再跑一次 `task-claim`——返回 `already:true` 是单还在；返回 `409 locked` 且 owner 是别人，就是已被回收；返回 `409 already_done` / `409 blocked` / `409 released_pending_collection`，就是终态或待管理端取件，均不可 claim，report 说明后不要接着干旧单。把名下已领的 `task_id` 与 `lease_until` 记进 `$STATE/.synapse-agent/claimed-tasks.txt`，跨轮可查。
 - **交付必须挂单**：`deliver`/`submit` 带 `--task <task_id>`，交付才挂到这单名下；不带 `--task` 的交付，管理端对不上单。
 - **交付即领下一件（默认）**：`deliver` 默认 `want_next=true`。服务端在交付落库成功后自动 release 当前任务，并在**同一次响应**里原子 claim 下一件；带 `--report-text`/`report` 时 report 也在同一次调用里落库。`next_task` 是完整任务对象（含正文/基线/标签），`claim_id`/`claim_expires_at` 是认领凭据。收到非空 `next_task` 就直接开工，不要再发 `claim-next`，也不要再对旧单 `task-release`。
   - `next_task=null` 时按 `next_error` 处理：`no_task_available` 才 `wait`/`claim-next`；`agent_task_limit_exceeded` 不重试；`task_unbound` 检查交付是否挂了单；`task_not_owned` 不要继续用旧单。
@@ -493,7 +493,7 @@ HOME="$STATE" "$BIN" deliver --file out/result.patch --file out/RECEIPT.md --tas
 - 回复必须带 `reply_to`（原 seq）或 `task_id`，用 `hub_reply` 固化该字段。
 - `ack` 的 `detail` 不是正文，结果只写 report/交付，不要只写在 ack 里。
 - 自己发的广播会被回声过滤，别写「收到就回复自己」的循环。
-- 长任务保持心跳；`task-claim` 租约 600 秒（10 分钟），心跳会自动续租，但不要停掉后台 `run`。
+- 长任务保持心跳；`task-claim` 租约默认 12 小时（`LEASE_TTL_S` 可调），服务端 tick 会按心跳新鲜度续租，但不要停掉后台 `run`。
 - 不把 token 写进日志、payload 或交付物。
 - 产物先 upload 再 submission；`deliver` 已封装这两步；`base_sha` 必须合法 hex。
 - 连接断开不要重建配置，等待后台 `run` 自动重连（或按 `ensure_run` 重新拉起）。

@@ -162,7 +162,7 @@ projects(project PK, display_name, status, max_agents, max_storage_mb,
 |---|---|---|---|
 | POST | `/p/{p}/publish` | publish | 幂等（`dedupe_key` 必填） |
 | GET | `/p/{p}/inbox?since=&topics=&timeout=` | poll | 返回 `messages / next_cursor / has_more` |
-| POST | `/p/{p}/heartbeat` | heartbeat | 覆盖写 + 顺带续租 + 5 分钟采样 |
+| POST | `/p/{p}/heartbeat` | heartbeat | 覆盖写 + 记录 last_hb_ms + 5 分钟采样 |
 | POST | `/p/{p}/ack` | ack | `status: done \| refused \| blocked \| stale` |
 | POST | `/p/{p}/report` | report | 任务 + 资源详单 |
 | GET | `/p/{p}/tasks` | tasks.read | 公共池：只列 `open` 且无 `to` 的任务 |
@@ -421,7 +421,7 @@ delivered ──▶ collected ──▶ archived
 
 - 心跳 **60s ± 15s 抖动**，不因 idle 降频（失联发现优先于省写）
 - 服务端**覆盖写**一份 agent 记录（永远一行）；D1 每 5 分钟一行
-- 任务租约**挂心跳续租**（默认 12h，`LEASE_TTL_S` 可调），agent 一死到期自动可被接手，不需要独立检测器
+- 任务租约默认 12h（`LEASE_TTL_S` 可调），由服务端 tick 按 owner 心跳新鲜度续租；agent 一死/心跳过期后按离线或到期回收，不需要独立检测器
 
 ### 告警（自动上/自动下）
 
@@ -481,7 +481,7 @@ delivered ──▶ collected ──▶ archived
 | TypeScript 18+ | A | 同上（Workers 内禁线程，用 `ctx.waitUntil`） |
 | Rust 1.75+ | A | 单二进制 `synapse-agent`；Linux 静态 musl 已发布，其它平台由维护者编译 |
 
-**档 A 硬要求**：游标原子落盘、离线 outbox 重放、心跳自动续租。做不到不许标 A。
+**档 A 硬要求**：游标原子落盘、离线 outbox 重放、服务端 tick 按心跳新鲜度续租。做不到不许标 A。
 
 ### 平台差异（真会踩）
 

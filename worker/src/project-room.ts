@@ -4,7 +4,10 @@ import { taskDirective, continueDirective } from "./directive";
 import { Env, Msg, Task, ClientEvent, IDLE_AFTER_DEFAULT_S, IDLE_DEFAULT_MESSAGE, IDLE_FOLLOWUP_DEFAULT_S, IDLE_ONLINE_MS } from "./types";
 
 const LATEST_KEEP = 2000; // 热窗口：最近 2000 条；更早的查 D1（归档任务）
-const DEFAULT_TASK_LEASE_MS = 12 * 60 * 60_000; // 任务 claim 默认租约 12h；心跳会续，LEASE_TTL_S 可调
+// dedupe 行此前永久保留；DO storage 有 128MB 上限，必须给 TTL / 旧格式上限。
+const DEDUPE_TTL_MS = 7 * 86400_000;
+const DEDUPE_LEGACY_MAX = 5000;
+const DEFAULT_TASK_LEASE_MS = 12 * 60 * 60_000; // 任务 claim 默认租约 12h；tick 按心跳新鲜度续，LEASE_TTL_S 可调
 export const ACTIVE_TASK_LIMIT = 5;              // 普通 agent 自领公共任务/Issue 时，名下已 claim 未完成任务上限
 const DEFAULT_SURFACE_PARALLEL = 1;              // window/tmux 一次只能跑一个任务
 const DEFAULT_HEADLESS_PARALLEL = 2;             // 无窗口/无 tmux 的循环默认允许两件在途任务
@@ -1155,6 +1158,28 @@ export class ProjectRoom implements DurableObject {
     return json({ ok: result.ok, status: result.status, error: result.error ?? null });
   }
 
+  /** 兼容旧版 number 与新 {seq,at} 对象两种 dedupe 值。 */
+  private async dedupeGet(who: string, key: string): Promise<number | null> {
+    const v: any = await this.st.get(`dedupe:${who}:${key}`);
+    if (typeof v === "number") return v || null;
+    const seq = Number(v?.seq ?? 0);
+    return seq > 0 ? seq : null;
+  }
+
+  /** 惰性清理：7 天 TTL；旧 number 值按“落后当前 seq 5000 条”淘汰，避免首装后永不缩。 */
+  private async cleanupDedupe(currentSeq: number) {
+    const now = Date.now();
+    const rows = await this.st.list<any>({ prefix: "dedupe:", limit: 1000 });
+    for (const [key, v] of rows) {
+      const at = typeof v === "number" ? 0 : Number(v?.at ?? 0);
+      const seq = typeof v === "number" ? v : Number(v?.seq ?? 0);
+      const expired = at > 0
+        ? now - at > DEDUPE_TTL_MS
+        : (seq > 0 && currentSeq - seq > DEDUPE_LEGACY_MAX);
+      if (expired) await this.st.delete(key);
+    }
+  }
+
   // ── 消息追加：seq 分配 + dedupe ─────────────────────────────
   private async append(m: Partial<Msg>): Promise<number> {
     // 所有写入路径统一过这里：大小按 UTF-8 字节算（不是 JS 字符数），限流按发送者分钟桶
@@ -1163,7 +1188,7 @@ export class ProjectRoom implements DurableObject {
       throw new DoError(413, "payload_too_large", { size, cap: 64 * 1024 });
     const who = String(m.sender ?? "unknown");
     if (m.dedupe_key) {
-      const dup = await this.st.get<number>(`dedupe:${who}:${m.dedupe_key}`);
+      const dup = await this.dedupeGet(who, String(m.dedupe_key));
       if (dup) return dup;
     }
     const cap = Math.max(1, Math.min(1000, Number((m as any).max_per_min ?? 60)));
@@ -1192,7 +1217,9 @@ export class ProjectRoom implements DurableObject {
     // CI 状态单独留一份最新快照：agent 不应为了读一次 main 的 CI 去翻整条事件流。
     if (msg.topic === "ci" && msg.kind === "status")
       await this.st.put("ci:latest", { ...(msg.payload as any), seq, at: msg.ts });
-    if (m.dedupe_key) await this.st.put(`dedupe:${who}:${m.dedupe_key}`, seq);
+    if (m.dedupe_key) await this.st.put(`dedupe:${who}:${m.dedupe_key}`, { seq, at: Date.now() });
+    // 每 128 条消息清一次，均摊成本；清理失败不影响消息落库。
+    if (seq % 128 === 0) await this.cleanupDedupe(seq).catch(() => {});
     if (seq > LATEST_KEEP) await this.st.delete(msgKey(seq - LATEST_KEEP));
     // F2：同步落 D1，热窗口之外仍可回读 / 回执；失败不阻断实时链路
     try {
@@ -1285,7 +1312,7 @@ export class ProjectRoom implements DurableObject {
   private async publish(b: any) {
     if (!b?.dedupe_key) return json({ error: "dedupe_key_required" }, 422);
     const who = String(b.sender ?? b.agent_id ?? "unknown");
-    const dup = await this.st.get<number>(`dedupe:${who}:${b.dedupe_key}`);
+    const dup = await this.dedupeGet(who, String(b.dedupe_key));
     if (dup) return json({ seq: dup, deduped: true });
     const seq = await this.append(b);
     return json({ seq });
@@ -1396,7 +1423,7 @@ export class ProjectRoom implements DurableObject {
                   epoch: d.epoch ?? null });
   }
 
-  // ── 心跳：覆盖写 + 顺带续租 + 每 5 分钟落一行历史 ──────────
+  // ── 心跳：覆盖写 + 记录 last_hb_ms + 每 5 分钟落一行历史 ──────────
   private async heartbeat(b: any) {
     if (!b?.agent_id) return json({ error: "agent_id_required" }, 422);
     const key = `agent:${b.agent_id}`;
@@ -1515,13 +1542,8 @@ export class ProjectRoom implements DurableObject {
       }
     }
 
-    // 任务租约挂心跳：持有者活着就续，TTL = LEASE_TTL_S（默认 12h）
-    const tasks = await this.st.list<Task>({ prefix: "task:" });
-    for (const [k, t] of tasks) {
-      if (t.owner === b.agent_id && t.state === "claimed") {
-        await this.st.put(k, { ...t, lease_until: now + this.taskLeaseMs() });
-      }
-    }
+    // 租约续期已移到 tick 的统一扫描：心跳不再 list 全表（100 节点 × 500 任务
+    // 的 O(agents×tasks) 读放大）。tick 每分钟只扫一次，见 tick()。
 
     const bucket = Math.floor(now / 300_000);
     if (rec.last_bucket !== bucket) {
@@ -1536,7 +1558,7 @@ export class ProjectRoom implements DurableObject {
         b.project ?? "unknown", b.agent_id, bucket,
         b.load?.cpu_pct ?? null, b.load?.mem_used_mb ?? null, b.load?.mem_total_mb ?? null,
         primary?.used_pct ?? null, b.work?.state ?? null
-      ).run().catch(() => {});   // 心跳不能因 D1 配额/抖动失败；DO 仍会续租
+      ).run().catch(() => {});   // 心跳不能因 D1 配额/抖动失败；租约由 tick 按心跳新鲜度续
     }
     return json({
       ok: true,
@@ -1858,7 +1880,7 @@ export class ProjectRoom implements DurableObject {
                                    lease_until: lease, attempts: Number(t.attempts ?? 0),
                                    priority: clampPriority(t.priority),
                                    deadline_at: t.deadline_at ?? null },
-                        dedupe_key: `claim:${b.task_id}:${b.agent_id}:${now}` });
+                        dedupe_key: `claim:${b.task_id}:${b.agent_id}:${claimId}` });
     const claimProject = String(b.project ?? t.project ?? this.projectName());
     return json({ ok: true, task_id: b.task_id, lease_until: lease,
                   claim_id: claimId, claimed_at: claimedAt, claim_expires_at: lease,
@@ -2245,7 +2267,7 @@ export class ProjectRoom implements DurableObject {
                                        blocked_reason: next.blocked_reason,
                                        blocked_by: next.blocked_by, unblock_when: next.unblock_when,
                                        metadata_only: true },
-                            dedupe_key: `release-meta:${b.task_id}:${Date.now()}` });
+                            dedupe_key: `release-meta:${b.task_id}:${b.agent_id}:${t.claim_id ?? "noclaim"}:${blockReason.slice(0, 80)}` });
         return json({ ok: true, state: t.state, pending_submissions: next.pending_submissions ?? 0,
                       already: true, metadata_updated: true,
                       blocked_reason: next.blocked_reason, blocked_by: next.blocked_by,
@@ -2299,7 +2321,7 @@ export class ProjectRoom implements DurableObject {
                                      unblock_when: next.unblock_when,
                                    } : {}),
                                    ...(state === "open" ? { abandoned_by: b.agent_id } : {}) },
-                        dedupe_key: `release:${b.task_id}:${Date.now()}` });
+                        dedupe_key: `release:${b.task_id}:${b.agent_id}:${t.claim_id ?? "noclaim"}` });
     const promoted = await this.promoteQueue(project, t.to);
     const report = await this.inlineReleaseReport(b, project, state, t);
     return json({ ok: true, state, pending_submissions: pending, promoted,
@@ -3422,6 +3444,9 @@ export class ProjectRoom implements DurableObject {
   async alarm() {
     try { await this.flushWebhooks(); } catch (e) { console.warn("webhook alarm failed", e); }
     try { await this.processRetries(); } catch (e) { console.warn("retry alarm failed", e); }
+    // 低频项目也要有机会清 dedupe；当前 seq 由 DO 单线程读取，和 cleanup 无并发写冲突。
+    try { await this.cleanupDedupe((await this.st.get<number>("seq")) ?? 0); }
+    catch (e) { console.warn("dedupe cleanup failed", e); }
   }
 
   /** 管理台效率观测：队列健康度、等待/周期分位、失败与死信、节点 lane。 */
@@ -3794,7 +3819,7 @@ export class ProjectRoom implements DurableObject {
 
   /** 幽灵忙碌：心跳正常，但 surface 自报正在执行的任务已经不在本人名下
    *  （管理侧关单/收回/改派，或任务已 done）。客户端会一直停在那个已结束的
-   *  任务上，既不交也不领；它 queue 里的 claim 还被心跳一直续租锁死。 */
+   *  任务上，既不交也不领；它 queue 里的 claim 还被 tick 按心跳新鲜度一直续租锁死。 */
   private async agentGhostActive(rec: any, now: number): Promise<string | null> {
     if (!rec) return null;
     const hb = Number(rec.last_hb_ms ?? 0);
@@ -4218,6 +4243,17 @@ export class ProjectRoom implements DurableObject {
     const hbBy = new Map<string, number>();
     for (const a of (await this.st.list<any>({ prefix: "agent:" })).values())
       hbBy.set(String(a.agent_id ?? ""), Number(a.last_hb_ms ?? 0));
+    // 租约续期改到 tick：只对“剩余租期不足一半 + owner 心跳仍新鲜”的 claimed 任务续。
+    // 离线 owner 绝不能续租，否则 releaseDeadOwnerClaims 永远等不到过期。
+    const renewBefore = now + Math.floor(this.taskLeaseMs() / 2);
+    for (const [k, t] of r) {
+      if (t.state !== "claimed" || !t.owner) continue;
+      const ownerHb = hbBy.get(String(t.owner)) ?? 0;
+      if (!ownerHb || now - ownerHb > RECLAIM_OFFLINE_MS) continue;
+      if (Number(t.lease_until ?? 0) < renewBefore && Number(t.lease_until ?? 0) > now) {
+        await this.st.put(k, { ...t, lease_until: now + this.taskLeaseMs() });
+      }
+    }
     for (const t of r.values()) {
       if (!t.to || t.state !== "open" || this.dispatchStateOf(t) !== "queued") continue;
       const age = Math.max(0, now - Number(t.created_at ?? now));

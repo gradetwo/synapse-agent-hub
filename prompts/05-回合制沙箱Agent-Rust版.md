@@ -79,8 +79,8 @@ YANSHI_WAIT=30 HOME=$STATE "$BIN" wait &
    403 not_your_task = 没指派给你，不要领，report 管理端；
    404 not_found = 单号写错或任务已撤，report 管理端核对。
    领单失败必须响亮 report（写明 task_id 与原始错误），不许静默跳过、不许没领单就开工。
-2. 租约现行口径 600 秒（10 分钟），实际到期以 claim 返回的 lease_until 为准，不要自己估算。
-   租约靠心跳续租；沙箱休眠期间没有心跳，租约可能在你睡着时到期、任务被回收给别人。
+2. 租约默认 12 小时（LEASE_TTL_S 可调），实际到期以 claim 返回的 lease_until 为准，不要自己估算。
+   服务端 tick 仅在 owner 心跳新鲜（<10 分钟）时续租；沙箱休眠期间没有心跳，租约可能在你睡着时到期、任务被回收给别人。
    每轮醒来第一件事：对名下已领的 task_id 再跑一次 task-claim——返回 already:true 是单还在；
    返回 409 locked 且 owner 是别人，就是已被回收；返回 already_done / blocked / released_pending_collection
    则是终态或待管理端取件，都是不可 claim 的旧单：report 说明，不要接着干。
@@ -102,8 +102,8 @@ YANSHI_WAIT=30 HOME=$STATE "$BIN" wait &
 1. 严格按 seq 顺序，不跳过积压；wait 内部已自动 ack 收到的那条。
 2. 处理成功再 ack；失败回 blocked/refused，不要先回执再干活。
 3. 自己发的广播会被回声过滤，别写“收到就回复自己”的循环。
-4. 任务租约与 wait 超时是两个数字，不要混：claim 租约现行口径 600 秒（10 分钟），
-   靠心跳续租，实际到期以 claim 返回的 lease_until 为准（见【任务台账】）；
+4. 任务租约与 wait 超时是两个数字，不要混：claim 租约默认 12 小时（`LEASE_TTL_S=43200` 秒，可按部署调整），
+   靠服务端 tick 按心跳新鲜度续租，实际到期以 claim 返回的 lease_until 为准（见【任务台账】）；
    YANSHI_WAIT 只是 wait 单次等待的超时秒数，与租约无关。长任务保持心跳，租约过期任务会被回收。
 5. 忙中想看新消息用 peek，不打断当前任务。
 

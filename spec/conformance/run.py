@@ -158,18 +158,20 @@ def t05(h: Hub, a):
 
     tmp = Path(a.tmpdir) / "a5"
     c = yh.Client(h.ep, h.p, "agent-a", "agent-a", state_dir=tmp)
-    orig = requests.post
+    # Client 走 requests.Session().post，patch 模块级 requests.post 拦不到；
+    # 直接对实例会话打桩，才能真正覆盖离线 outbox 路径。
+    orig = c._sess.post
 
     def flaky(*args, **kw):
         raise requests.RequestException("simulated offline")
 
-    requests.post = flaky
+    c._sess.post = flaky
     try:
         r = c.publish("status", "x", {"n": 5}, dedupe_key="c05:one")
         assert r.get("queued") is True, r
         assert c._outbox_count() == 1, c.status()
     finally:
-        requests.post = orig
+        c._sess.post = orig
 
     drained = c.drain_outbox()
     assert drained["delivered"] == 1, drained

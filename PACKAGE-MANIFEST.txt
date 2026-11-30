@@ -1,7 +1,7 @@
 Synapse agent-hub 完整源码 / 提示词模板 / 文档包
 =================================================
 
-build:        security-hardening-20261130
+build:        integrity-hardening-20261130
 sdk_version:  0.6.1
 snapshot:     2026-11-30
 license:      MIT (see LICENSE)

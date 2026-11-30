@@ -3548,7 +3548,7 @@ async function loadIdle() {
     $("idleEnabled").value = IDLE_CONFIG.enabled ? "1" : "0";
     $("idleAfter").value = String(idleMin(IDLE_CONFIG.idle_after_s));
     $("idleFollowup").value = String(idleMin(IDLE_CONFIG.followup_after_s));
-    $("idleMessage").value = IDLE_CONFIG.message || "";
+    $("idleMessage").value = decEsc(IDLE_CONFIG.message || "");
   }
   const editable = ready;
   for (const id of ["idleEnabled", "idleAfter", "idleFollowup", "idleMessage", "btnIdleSave"])
@@ -3615,7 +3615,7 @@ async function loadWebhook() {
   if (!current || current === "*" || !$("whUrl")) return;
   const d = await api(`/admin/p/${current}/webhook`);
   if (!current || current === "*") return;
-  $("whUrl").value = d.url || "";
+  $("whUrl").value = decEsc(d.url || "");
   $("whEnabled").checked = !!d.enabled;
   const topics = Array.isArray(d.topics) ? d.topics : ["submission"];
   $("whSub").checked = topics.includes("submission") || topics.includes("all");

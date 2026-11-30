@@ -22,6 +22,20 @@ import requests
 
 __version__ = "0.6.1"
 
+def _atomic_json_write(path: Path, obj: Any) -> None:
+    """临时名带 pid/线程号，避免 WS 收件与轮询线程互相覆盖同一个 .tmp。"""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
 class SynapseAPIError(RuntimeError):
     """服务端 4xx/5xx：保留 code/hint/use，agent 可以直接照着下一步调用。"""
     def __init__(self, status: int, payload: Any):
@@ -171,7 +185,7 @@ class Work:
 
 
 class TaskLease:
-    """with c.task('UI-0049'): …  —— 进入即认领，心跳自动续租，退出即交还。"""
+    """with c.task('UI-0049'): …  —— 进入即认领，服务端 tick 按心跳新鲜度续租，退出即交还。"""
 
     def __init__(self, client: "Client", task_id: str):
         self.c, self.task_id = client, task_id
@@ -187,7 +201,7 @@ class TaskLease:
                 pass                               # 网络抖动下一轮再续
 
     def __enter__(self):
-        # 直接 new Client(...) 而不是 from_config 时也需要心跳续租，否则长任务
+        # 直接 new Client(...) 而不是 from_config 时也需要心跳保持新鲜，否则长任务
         # 租约到期会被别的节点抢走。
         self.c.start_heartbeat()
         r = self.c._post(f"/p/{self.c.project}/tasks/claim", {"task_id": self.task_id})
@@ -1123,7 +1137,11 @@ class Client:
                 r = self._sess.post(f"{self.endpoint}{path}", json=payload,
                                   headers=self._headers(), timeout=30)
                 break
-            except (requests.ConnectionError, requests.exceptions.SSLError) as e:
+            except requests.exceptions.SSLError as e:
+                # 证书/握手错误不是瞬断：重试只会掩盖 MITM/证书过期告警，直接失败。
+                raise requests.ConnectionError(
+                    f"POST {path} TLS 证书/握手失败，已停止重试：{e}") from e
+            except requests.ConnectionError as e:
                 last = e
                 if i >= attempts - 1:
                     # 保持 requests.RequestException 类型：heartbeat/publish/drain_outbox
@@ -1150,7 +1168,11 @@ class Client:
                     except Exception: body = {"error": f"http_{r.status_code}", "text": r.text[:300]}
                     raise SynapseAPIError(r.status_code, body)
                 return r.json()
-            except (requests.ConnectionError, requests.Timeout, requests.exceptions.SSLError,
+            except requests.exceptions.SSLError as e:
+                # 证书/握手错误不是瞬断，重试会掩盖 MITM 告警。
+                raise requests.ConnectionError(
+                    f"GET {path} TLS 证书/握手失败，已停止重试：{e}") from e
+            except (requests.ConnectionError, requests.Timeout,
                     requests.exceptions.ChunkedEncodingError,
                     requests.exceptions.ContentDecodingError) as e:
                 # S6：服务端重启/连接中途断开时，chunked 传输会抛 ChunkedEncodingError；
@@ -1180,10 +1202,9 @@ class Client:
             return None
 
     def _event_cursor_save(self, seq: int, epoch: str | None = None) -> None:
-        tmp = self._event_cursor_path().with_suffix(".tmp")
         ep = epoch if epoch is not None else self._event_epoch_load()
-        tmp.write_text(json.dumps({"seq": seq, "at": time.time(), **({"epoch": ep} if ep else {})}))
-        os.replace(tmp, self._event_cursor_path())
+        _atomic_json_write(self._event_cursor_path(),
+                           {"seq": seq, "at": time.time(), **({"epoch": ep} if ep else {})})
 
     def _cursor_load(self) -> int:
         try:
@@ -1200,18 +1221,17 @@ class Client:
     def _epoch_save(self, ep: str) -> None:
         try:
             d = json.loads(self._cursor_path().read_text())
-        except Exception:
+        except FileNotFoundError:
             d = {"seq": 0}
+        except Exception:
+            return          # 游标损坏时不要写 seq:0，避免把进度回退成全量重拉
         d["epoch"] = ep
-        tmp = self._cursor_path().with_suffix(".tmp")
-        tmp.write_text(json.dumps(d))
-        os.replace(tmp, self._cursor_path())
+        _atomic_json_write(self._cursor_path(), d)
 
     def _cursor_save(self, seq: int) -> None:
-        tmp = self._cursor_path().with_suffix(".tmp")
         ep = self._epoch_load()
-        tmp.write_text(json.dumps({"seq": seq, "at": time.time(), **({"epoch": ep} if ep else {})}))
-        os.replace(tmp, self._cursor_path())     # 原子替换（Windows 上 os.replace 同样可用）
+        _atomic_json_write(self._cursor_path(),
+                           {"seq": seq, "at": time.time(), **({"epoch": ep} if ep else {})})
 
     def _outbox_count(self) -> int:
         box = self.state_dir / "outbox"

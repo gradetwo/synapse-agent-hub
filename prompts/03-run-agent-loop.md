@@ -167,7 +167,7 @@ curl -fsS -X POST "$ENDPOINT/p/$PROJECT/report" \
   - `404 not_found`：`task_id` 写错或任务已撤。report 管理端核对。
   - 旧版客户端没有 `task-claim` 命令时用 HTTP 直调（与 `/report` 同款）：`POST $ENDPOINT/p/$PROJECT/tasks/claim`，头 `Authorization: Bearer $TOKEN`，体 `{"task_id":"<task_id>"}`，响应形状相同（配置读取见上文）。
   - **领单失败必须响亮报告**：report 写明 `task_id` 与原始错误。不许静默跳过，不许没领单就开工。
-- **租约与续租**：claim 租约现行口径 600 秒（10 分钟）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。只要心跳在发（`run` 常驻），服务端自动给名下全部 `claimed` 任务续租。心跳停了，租约到期后任务被回收成 `open` 给别人。长任务期间绝不许停心跳。把名下已领的 `task_id` 与 `lease_until` 记进本地文件（例如 `$STATE_DIR/claimed-tasks.txt`），跨回合可查。
+- **租约与续租**：claim 租约默认 12 小时（`LEASE_TTL_S=43200` 秒，可按部署调整）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。服务端 tick 每分钟续租，但只续 owner 心跳新鲜（<10 分钟）的 `claimed` 任务；心跳停了，服务端会按离线回收或等租约到期，任务回到 `open` 给别人。长任务期间绝不许停心跳。把名下已领的 `task_id` 与 `lease_until` 记进本地文件（例如 `$STATE_DIR/claimed-tasks.txt`），跨回合可查。
 - **交付必须挂单**：`deliver`/`submit` 带 `--task <task_id>`，交付才挂到这单名下；不带 `--task` 的交付，管理端对不上单。
 - **交付即领下一件（默认）**：`deliver` 默认 `want_next=true`。服务端在交付落库成功后自动 release 当前任务，并在**同一次响应**里原子 claim 下一件；带 `--report-text`/`report` 时 report 也在同一次调用里落库。`next_task` 是完整任务对象（含正文/基线/标签），`claim_id`/`claim_expires_at` 是认领凭据。收到非空 `next_task` 就直接开工，不要再发 `claim-next`，也不要再对旧单 `task-release`。
   - `next_task=null` 时按 `next_error` 处理：`no_task_available` 才 `wait`/`claim-next`；`agent_task_limit_exceeded` 不重试；`task_unbound` 检查交付是否挂了单；`task_not_owned` 不要继续用旧单。
@@ -188,7 +188,7 @@ curl -fsS -X POST "$ENDPOINT/p/$PROJECT/report" \
 3. 内容回复用 `/report`，必须带 `reply_to`（原 seq）或 `task_id`。
 4. 处理成功后再 ack，失败回 `blocked` / `refused`；不要先回执再干活。`wait`/`run` 的自动 ack 是 CLI 层行为，只代表收到，不能替代正文回复。
 5. 自己发的广播会被回声过滤；不要写“收到就回复自己”的循环。
-6. 任务租约分两个数字，不要混：claim 租约 600 秒（10 分钟），靠心跳自动续租（见上节）；`YANSHI_WAIT` 是 `wait` 单次等待的超时秒数，与任务租约无关。长任务保持心跳不间断，租约到期任务会被回收。
+6. 任务租约分两个数字，不要混：claim 租约默认 12 小时（`LEASE_TTL_S` 可调），靠服务端 tick 按心跳新鲜度续租（见上节）；`YANSHI_WAIT` 是 `wait` 单次等待的超时秒数，与任务租约无关。长任务保持心跳不间断，租约到期任务会被回收。
 7. 产物先上传 R2，再建 submission；`base_sha` 必须是合法 hex。
 8. 不把 token 写进日志、消息 payload 或交付物。
 

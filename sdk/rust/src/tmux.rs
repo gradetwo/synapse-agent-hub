@@ -162,6 +162,8 @@ fn paste_multiline(target: &str, text: &str) -> Result<(), String> {
 /// 有换行的正文走 bracketed paste，避免 tmux 把每个换行直接当成回车。
 pub fn send_text(target: &str, text: &str, enter: bool) -> Result<(), String> {
     resolve_pane(target)?;
+    let cleaned = crate::ops::strip_control_chars(text);
+    let text = cleaned.as_str();
     if text.is_empty() {
         return Err("发送正文为空".into());
     }
@@ -185,6 +187,8 @@ pub fn send_text(target: &str, text: &str, enter: bool) -> Result<(), String> {
 /// 由调用方 mark_surface_delivered + dedupe 防止重复。
 pub fn deliver_no_verify(target: &str, text: &str, enter: bool) -> Result<bool, String> {
     let _pane = resolve_pane(target)?;
+    let cleaned = crate::ops::strip_control_chars(text);
+    let text = cleaned.as_str();
     if text.is_empty() {
         return Err("发送正文为空".into());
     }
@@ -205,6 +209,8 @@ pub fn deliver_no_verify(target: &str, text: &str, enter: bool) -> Result<bool, 
 /// 返回 Ok(false) 表示文字没有在 pane 中读到，调用方应保留 WAL 并稍后重试。
 pub fn deliver(target: &str, text: &str, marker: &str, enter: bool) -> Result<bool, String> {
     let _pane = resolve_pane(target)?;
+    let cleaned = crate::ops::strip_control_chars(text);
+    let text = cleaned.as_str();
     let before = capture(target, 2000)?;
     let partial = if marker.starts_with("[Synapse #") { marker.trim_end_matches(']') } else { "" };
     if !marker.is_empty() && before.contains(marker) {

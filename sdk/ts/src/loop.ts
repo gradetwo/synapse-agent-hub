@@ -192,7 +192,12 @@ export class Loop {
   /** 闲置阻塞：内部定时轮询，收到第一条即返回并转 BUSY */
   async idle(timeoutMs?: number): Promise<Record<string, any> | null> {
     const picked = this.check();
-    if (picked.length) { this.enterBusy("接任务"); return picked[0]; }
+    if (picked.length) {
+      // check() 已清空队列；剩余消息必须放回，否则 idle 一次只消费第一条。
+      this.q = picked.slice(1);
+      this.enterBusy("接任务");
+      return picked[0];
+    }
     const deadline = timeoutMs ? Date.now() + timeoutMs : Infinity;
     if (this.mode === "ws") {
       this.catchUp();

@@ -223,6 +223,10 @@ class Loop:
         deadline = None if timeout is None else time.time() + timeout
         leftover = self.check()
         if leftover:
+            # check() 会清空队列；只取第一条会把后面的任务永久丢掉。
+            # 其余按原顺序放回，等下一次 idle 继续消费。
+            for m in leftover[1:]:
+                self._q.put(m)
             self._enter_busy("接任务")
             return leftover[0]
         if self._mode == "ws":

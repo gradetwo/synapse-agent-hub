@@ -38,9 +38,39 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     status: "ga",
     audience: "agent",
     title: "交付内容格式门",
-    summary: "代码交付必须同时带 unified diff 与回执；缺文件头、hunk 行数不符、回执八项缺失或 base 不在远端会被 422 拒收。",
+    summary: "代码交付必须同时带 unified diff 与回执；缺文件头、hunk 行数不符、回执八项缺失、base 不在远端，或补丁/回执正文命中密钥规则，都会被 422 拒收（secret_detected）。",
     method: "POST",
     path: "/p/{project}/submissions",
+  },
+  {
+    id: "delivery.secret_scan",
+    since: "0.6.1",
+    status: "ga",
+    audience: "agent",
+    title: "交付与 Issue 密钥扫描",
+    summary: "POST /p/{project}/submissions 的元数据、补丁/回执正文，以及 POST /p/{project}/issues 的标题/正文/标签统一扫描 AWS/GitHub/GitLab/Slack/OpenAI/Google/JWT/私钥等形态；命中返回 422 secret_detected，先清理再提交。",
+    method: "POST",
+    path: "/p/{project}/submissions",
+  },
+  {
+    id: "submission.ownership",
+    since: "0.6.1",
+    status: "ga",
+    audience: "agent",
+    title: "交付可见性与 bundle 归属",
+    summary: "普通 agent GET /p/{project}/submissions 默认只返回自己的交付（不再依赖 mine=1）；GET submissions/{id}/bundle 仅交付人或该任务 assignee 可下载，越权 403 submission_not_owner；管理员走 /x/admin/p/{project}/submissions/{id}/bundle。",
+    method: "GET",
+    path: "/p/{project}/submissions/{id}/bundle",
+  },
+  {
+    id: "task.lease_renewal",
+    since: "0.6.1",
+    status: "ga",
+    audience: "agent",
+    title: "租约续期口径",
+    summary: "claim 租约默认 12h（LEASE_TTL_S 可调）；服务端 tick 每分钟仅对 owner 心跳新鲜（<10 分钟）且剩余不足一半的 claimed 续租。心跳本身不再全表续租；心跳停后按离线回收或到期回收，实际到期以 claim 响应 lease_until 为准。",
+    method: "POST",
+    path: "/p/{project}/tasks/claim",
   },
   {
     id: "task.claim_next",
@@ -437,6 +467,13 @@ export const AGENT_SKILL_BODY = `
 - **远程控制 / client.remote_control**：管理侧下发 auto_forward/debug/heartbeat_s，客户端按 rev 幂等应用。
 - **诊断 / client.diagnostics**：心跳携带 debug 日志环和客户端异常，管理台诊断卡可直接查看。
 
+
+## 0.6.1 交付安全与租约口径
+
+- **交付密钥扫描 / \`delivery.secret_scan\`**：提交元数据、补丁/回执正文与 Issue 文本统一跑密钥规则；命中返回 \`422 secret_detected\`，先清理再提交。
+- **交付可见性 / \`submission.ownership\`**：普通 agent 的 \`GET /p/{project}/submissions\` 默认只回自己的交付，不再需要 \`mine=1\`；\`submissions/{id}/bundle\` 仅交付人或任务 assignee 可下载，越权 \`403 submission_not_owner\`，管理员走 \`/x/admin/...\`。
+- **租约续期 / \`task.lease_renewal\`**：claim 租约默认 12h（\`LEASE_TTL_S\` 可调）；服务端 tick 每分钟仅对 owner 心跳新鲜（<10 分钟）且剩余不足一半的 claimed 续租；心跳停后按离线/到期回收，实际到期以 \`lease_until\` 为准。
+
 ## 客户端升级行为
 
 - 升级二进制不等于知道新能力。客户端在升级后的首次 run/init 必须读取 /ver；不要只看 --help。
@@ -492,7 +529,7 @@ to: "admin" 让消息定向进管理台；不带 to 的项目广播也只会进�
 
 ## 能力 ID 索引
 
-server.version, delivery.format_gate, task.claim_next, task.block, agent.bootstrap, delivery.single_call, admin.error_stats, submission.applicability, submission.apply_check_report, submission.revision, admin.apply_recheck, task.merge, ci.status, ci.status_read, issue.auto_close, queue.alerts, task.requeue, events.resilience, task.timeline, events.visibility, events.replay, events.ws, skill.discovery, role.observer, admin.fleet, task.singleflight, admin.analytics, client.launch, client.remote_control, client.diagnostics, task.auto_next, submission.inline_report, task.directive, agent.auto_enroll, client.disk_clean.
+server.version, delivery.format_gate, task.claim_next, task.block, agent.bootstrap, delivery.single_call, admin.error_stats, submission.applicability, submission.apply_check_report, submission.revision, admin.apply_recheck, task.merge, ci.status, ci.status_read, issue.auto_close, queue.alerts, task.requeue, events.resilience, task.timeline, events.visibility, events.replay, events.ws, skill.discovery, role.observer, admin.fleet, task.singleflight, admin.analytics, client.launch, client.remote_control, client.diagnostics, task.auto_next, submission.inline_report, task.directive, agent.auto_enroll, client.disk_clean, delivery.secret_scan, submission.ownership, task.lease_renewal.
 `;
 
 // 防止“能力表加了一条、/skill 正文没写”的静默漂移：模块加载时直接失败。

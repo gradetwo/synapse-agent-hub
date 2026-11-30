@@ -194,7 +194,7 @@ hub_reply $msg.seq "已完成" "" $msg.dedupe_key
   - `403 not_your_task`：这单没指派给你。不要领，`hub_reply` 报管理端。
   - `404 not_found`：`task_id` 写错或任务已撤。`hub_reply` 报管理端核对。
   - **领单失败必须响亮报告**：`hub_reply` 写明 `task_id` 与原始错误。不许静默跳过，不许没领单就开工。
-- **租约与续租**：claim 租约现行口径 600 秒（10 分钟）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。常驻 `run` 在跑、心跳在发，服务端自动给名下全部 `claimed` 任务续租；`run` 停了又没人续，租约到期后任务被回收成 `open` 给别人。把已领的 `task_id` 与 `lease_until` 记进本地文件（`$HOME\.synapse-agent\claimed-tasks.txt`），会话重开先读它对账。
+- **租约与续租**：claim 租约默认 12 小时（`LEASE_TTL_S=43200` 秒，可按部署调整）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。服务端 tick 每分钟续租，但只续 owner 心跳新鲜（<10 分钟）的 `claimed` 任务；`run` 停了、心跳过期后，服务端按离线回收或等租约到期，任务回到 `open` 给别人。把已领的 `task_id` 与 `lease_until` 记进本地文件（`$HOME\.synapse-agent\claimed-tasks.txt`），会话重开先读它对账。
 - **交付必须挂单**：`deliver`/`submit` 带 `--task <task_id>`，交付才挂到这单名下；不带 `--task` 的交付，管理端对不上单。
 - **交付即领下一件（默认）**：`deliver` 默认 `want_next=true`。服务端在交付落库成功后自动 release 当前任务，并在**同一次响应**里原子 claim 下一件；如果带 `--report-text`/`report`，report 也在同一次调用里落库。`next_task` 是完整任务对象（含正文/基线/标签），`claim_id`/`claim_expires_at` 是认领凭据。收到非空 `next_task` 就直接开工，不要再发 `claim-next`，也不要再对旧单 `task-release`。
   - `next_task=null` 时按 `next_error` 处理：`no_task_available` 才 `wait`/`claim-next`；`agent_task_limit_exceeded` 不重试；`task_unbound` 检查交付是否挂了单；`task_not_owned` 不要继续用旧单。
@@ -286,7 +286,7 @@ Get-Content .\patch.diff -Raw | & $BIN win-send --stdin
 - 严格按 `seq` 顺序，不跳过积压；`seq` 只用于排序/游标，`dedupe_key` 才是消息身份。
 - 回复用 `hub_reply`（自带 `reply_to` 和 dedupe 幂等身份）；ack 的 detail 不是正文，结果只写 report/交付。
 - 成功后再回正文，失败回 `blocked` / `refused`；不回复自己的消息。
-- 长任务保持心跳：claim 租约现行口径 600 秒（10 分钟），靠心跳自动续租（常驻 `run` 在跑就续得上），租约到期任务会被回收；连接断开不要重建配置，等待自动重连。
+- 长任务保持心跳：claim 租约默认 12 小时（部署 `LEASE_TTL_S=43200` 秒，可按部署调整），靠服务端 tick 按心跳新鲜度续租（常驻 `run` 在跑就续得上），租约到期任务会被回收；连接断开不要重建配置，等待自动重连。
 - 不把 token 写进日志、消息 payload 或交付物；产物先上传再建 submission。
 - 窗口注入是全局鼠标/键盘操作；同一时刻只允许一个 `run`/`bridge`/`win-send` 操作窗口。不要同时跑两个 `run`，也不要在 `bridge` 轮询时频繁手动 `win-send`；`run` 的 `WINDOW_SEND_LOCK` 只在本进程内互斥。
 - 窗口投递失败是 WAL 保留，不是丢消息；不要因为暂时没进窗口就重装、清 `cursor.json` 或改 room epoch。

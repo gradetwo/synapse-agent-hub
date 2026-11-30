@@ -996,6 +996,8 @@ unsafe fn enter_key() {
 /// 对豆包等 Electron 聊天窗口最稳。会覆盖剪贴板内容。
 #[cfg(windows)]
 pub fn send_text_paste(hwnd: usize, text: &str, press_enter: bool) -> Result<(), String> {
+    // 统一清洗 C0/C1/ESC/双向控制符；服务端消息可能带 OSC/CSI，直接粘贴会执行终端控制序列。
+    let text = &crate::ops::strip_control_chars(text);
     activate_window(hwnd)?;
     // 激活后先压在其它窗口之上：粘贴 + 回车这几百毫秒里若有别的窗口抢前台/盖住，
     // 消息就会落进错误窗口或看不见。Drop 时自动撤销置顶。
@@ -1170,6 +1172,7 @@ fn click_composer_once(hwnd: usize, click_x_ratio: f64, click_y_ratio: f64) -> R
 pub fn send_text_click_paste(
     hwnd: usize, text: &str, press_enter: bool, click_x_ratio: f64, click_y_ratio: f64,
 ) -> Result<(), String> {
+    let text = &crate::ops::strip_control_chars(text);
     let mut last_err = String::new();
     for attempt in 1..=3 {
         match click_composer_once(hwnd, click_x_ratio, click_y_ratio) {
@@ -1380,6 +1383,7 @@ pub fn send_text_click_paste_checked(
 /// 返回 SendMessageTimeout 的 LRESULT，0 通常表示目标未处理。
 #[cfg(windows)]
 pub fn send_text_copydata(hwnd: usize, text: &str, timeout_ms: u32) -> Result<isize, String> {
+    let text = &crate::ops::strip_control_chars(text);
     let mut bytes = text.as_bytes().to_vec();
     bytes.push(0);
     let mut cds = sys::COPYDATASTRUCT {

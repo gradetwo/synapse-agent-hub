@@ -174,7 +174,8 @@ if [ "$AUTOSTART" -eq 1 ]; then
   AS_OUT="$("$BIN" autostart --action enable 2>&1)"
   AS_RC=$?
   set -e
-  if [ "$AS_RC" -eq 0 ] && printf '%s' "$AS_OUT" | grep -q '"ok": true'; then
+  # 不依赖固定空格：不同版本的 JSON 美化/紧凑输出都应识别。
+  if [ "$AS_RC" -eq 0 ] && printf '%s' "$AS_OUT" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; then
     echo "✓ 已注册自启并启动（登录即起，崩溃自动重启）"
   else
     echo "！自启注册失败，回退 nohup 后台启动。原因：$(printf '%s' "$AS_OUT" | tr '\n' ' ' | cut -c1-200)"

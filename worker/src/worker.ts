@@ -17,7 +17,7 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "security-hardening-20261130";
+const BUILD_TAG = "integrity-hardening-20261130";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
 const SDK_VERSION = "0.6.1";
 /** 密码学随机 hex；token 不要用 randomUUID（122 bit 且带版本位）。 */
@@ -432,7 +432,7 @@ export default {
       return listSubmissions(env, project, url, auth.role === "admin", auth.agentId ?? "");
     const subBundle = action.match(/^submissions\/([^/]+)\/bundle$/);
     if (subBundle && req.method === "GET")
-      return bundleSubmission(env, project, subBundle[1]);
+      return bundleSubmission(env, project, subBundle[1], auth.agentId ?? "", auth.role === "admin");
     // 交付补丁适用性：GET 直接算/读当前 main 的结果；POST 接收节点 git apply --check 的权威结果。
     const subApplies = action.match(/^submissions\/([^/]+)\/applies$/);
     if (subApplies && req.method === "GET")
@@ -563,6 +563,9 @@ export default {
       }
       // api_err 只是运维统计：最多保留 30 天，避免 settings 表被历史 4xx 键撑爆。
       await env.DB.prepare("DELETE FROM settings WHERE key LIKE 'api_err:%' AND updated_at < ?")
+        .bind(Date.now() - 30 * 86400_000).run().catch(() => {});
+      // basecheck:{repo}:{sha} 也是一次性缓存，永久保留同样会撑 settings 表。
+      await env.DB.prepare("DELETE FROM settings WHERE key LIKE 'basecheck:%' AND updated_at < ?")
         .bind(Date.now() - 30 * 86400_000).run().catch(() => {});
     })());
   },
@@ -1268,7 +1271,11 @@ async function artifact(req: Request, env: Env, project: string, action: string)
   if (req.method === "GET") {
     const obj = await env.BLOBS.get(`p/${project}/artifacts/${sha}`);
     if (!obj) return err(404, "blob_not_found");
-    return new Response(obj.body, { headers: { "content-type": "application/octet-stream", etag: sha } });
+    return new Response(obj.body, { headers: {
+      "content-type": "application/octet-stream", etag: sha,
+      // SEC_HEADERS 里也有 cache-control=no-store，必须放在后面覆盖，否则 immutable cache 被吃掉。
+      ...SEC_HEADERS, "cache-control": "private, max-age=31536000, immutable",
+    } });
   }
   return err(405, "method_not_allowed");
 }
@@ -1559,7 +1566,9 @@ async function admin(req: Request, env: Env, url: URL) {
       await env.DB.prepare("UPDATE enrollments SET status='expired' WHERE id=?").bind(id).run();
       return err(410, "expired");
     }
-    const who = String(req.headers.get("cf-access-authenticated-user-email") ?? "admin");
+    // 审计身份必须用上面已验证的 actor（Access JWT/cookie/session 或 admin token），
+    // 不能信可被请求头伪造的 cf-access-authenticated-user-email。
+    const who = actor;
     const now = Date.now();
     if (verdict === "approve") {
       let scopes = e.scopes;
@@ -2600,7 +2609,7 @@ async function admin(req: Request, env: Env, url: URL) {
     }
 
     const bun = action.match(/^submissions\/([^/]+)\/bundle$/);
-    if (bun && req.method === "GET") return bundleSubmission(env, project, bun[1]);
+    if (bun && req.method === "GET") return bundleSubmission(env, project, bun[1], "", true);
 
     if (action === "submissions" && req.method === "GET")
       return listSubmissions(env, project, url, true);
@@ -3378,8 +3387,9 @@ async function listSubmissions(env: Env, project: string, url: URL, full = false
   const review = url.searchParams.get("review_state") ?? "";
   const applies = url.searchParams.get("applies") ?? "";
   const withCounts = url.searchParams.get("counts") === "1";
-  // 普通 agent 的 “我的交付” 只返回自己的记录；管理侧显式传 all=1 才看全项目。
-  const mine = !full && url.searchParams.get("mine") === "1" && !!agentId;
+  // 数据面默认最小可见：普通 agent 只能看自己的交付；管理侧走 /x/admin（full=true）看全项目。
+  // 不再依赖客户端传 mine=1，避免漏传参数时把全项目交付（含他人 refs）暴露出去。
+  const mine = !full && !!agentId;
   const valid = ["delivered", "collected", "archived"].includes(state);
   const validReview = ["pending", "accepted", "approved", "rejected", "withdrawn"].includes(review);
   const validApply = ["unknown", "ok", "conflict", "error"].includes(applies);
@@ -3510,14 +3520,24 @@ function submissionNext(project: string, sid: string, taskId: string | null, sta
   };
 }
 
-async function bundleSubmission(env: Env, project: string, id: string) {
+async function bundleSubmission(env: Env, project: string, id: string,
+                                 agentId = "", isAdmin = false) {
   const row = await env.DB.prepare(
     "SELECT * FROM submissions WHERE project = ? AND submission_id = ?").bind(project, id).first<any>();
   if (!row) return err(404, "submission_not_found");
+  // 数据面只允许交付人/该任务 assignee 打自己的包；别人的补丁全文与 PROVENANCE
+  // （agent_id/task_id/checks/apply 状态）没有业务必要可见。管理通道仍可全量取件。
+  if (!isAdmin
+      && String(row.agent_id ?? "") !== agentId
+      && String(row.task_assignee ?? "") !== agentId)
+    return err(403, "submission_not_owner", {
+      hint: "只能下载自己提交或自己任务名下的 bundle；管理员走 /x/admin/p/{project}/submissions/{id}/bundle。",
+    });
   let refs: any[] = [];
   try { refs = JSON.parse(row.refs_json ?? "[]"); } catch { refs = []; }
   if (refs.length > 200) return err(413, "bundle_too_many_files");
-  const maxBundle = 80 * 1024 * 1024;
+  // 内存 ZIP 需要同时持有原始文件 + 压缩结果；80MB 会顶到 128MB isolate 上限。
+  const maxBundle = 40 * 1024 * 1024;
 
   const files: { name: string; data: Uint8Array }[] = [];
   let total = 0;
@@ -3833,6 +3853,24 @@ function deliveryFormatMissing(kindRaw: unknown, refs: NormalizedRef[]): string[
 
 /** S2：补丁/回执只读首 8MB，避免把 Worker 当大文件转码器。 */
 const PATCH_MAX_BYTES = 8 * 1024 * 1024;
+
+/** 提交正文/补丁/回执的密钥形态检查。只认高置信度格式，避免把普通示例文本误判。 */
+const SECRET_PATTERNS: RegExp[] = [
+  /AKIA[0-9A-Z]{16}/,
+  /ASIA[0-9A-Z]{16}/,
+  /-----BEGIN[^\n]{0,40}PRIVATE KEY/,
+  /gh[pousr]_[A-Za-z0-9]{20,}/,
+  /github_pat_[A-Za-z0-9_]{20,}/,
+  /glpat-[A-Za-z0-9_-]{20,}/,
+  /xox[baprs]-[A-Za-z0-9-]{10,}/,
+  /sk-[A-Za-z0-9]{20,}/,
+  /AIza[0-9A-Za-z_-]{30,}/,
+  /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+  /(?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*["'][A-Za-z0-9_\-.]{16,}["']/i,
+];
+function containsSecret(text: string): boolean {
+  return SECRET_PATTERNS.some((re) => re.test(text));
+}
 
 function refBaseName(r: NormalizedRef): string {
   return String(r.name ?? "").replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
@@ -4505,8 +4543,9 @@ async function checkCollectedApplies(
        FROM submissions
       WHERE project = ? AND state IN ('delivered','collected')
         AND kind IN ('patch','bundle')
-      ORDER BY created_at ASC LIMIT 40`
-  ).bind(project).all<any>();
+      ORDER BY (CASE WHEN apply_target_sha = ? THEN 1 ELSE 0 END) ASC,
+               COALESCE(apply_checked_at, 0) ASC, created_at ASC LIMIT 40`
+  ).bind(project, targetSha).all<any>();
   let checked = 0, conflicts = 0, errors = 0, skipped = 0;
   // 24 个 patch 逐个串行会被 GitHub raw 网络拖慢；4 路并发，落库/通知仍串行。
   // 同一 target 下跨 patch 共享文件正文，避免 24 个 patch 重复拉同一个 worker.ts。
@@ -4698,6 +4737,8 @@ async function deliveryFormatContentMissing(
     if (exists === false) issues.push("base_sha_not_remote");
   }
   const receiptText = receiptRef ? await read(receiptRef, "receipt") : null;
+  // 补丁/回执正文此前只做结构校验，密钥可能夹在 diff 里带进仓库；这里统一扫正文。
+  if (containsSecret(`${patchText ?? ""}\n${receiptText ?? ""}`)) issues.push("secret_detected");
   if (receiptText) {
     issues.push(...validateReceiptText(receiptText, baseSha, { kind, testsApplicable }));
     // 回执声称的产物路径（logs:/artifacts:）必须真的在交付包里，缺 logs/audit.log 这类
@@ -4741,6 +4782,7 @@ function deliveryFormatError(project: string, kind: string, missing: string[]) {
     patch_hunk_missing: "补丁需至少一个 @@ hunk",
     patch_hunk_mismatch: "@@ 声明的旧/新行数必须与实际的 -/+/空格行数一致",
     patch_too_large: "补丁不超过 8MB",
+    secret_detected: "补丁/回执正文不得包含密钥、私钥或访问令牌；请先清理再提交",
     patch_blob_missing: "补丁 blob 在 R2 中可读",
     patch_read_failed: "补丁 blob 可读取",
     receipt_blob_missing: "回执 blob 在 R2 中可读",
@@ -4898,7 +4940,7 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
   const sid = String(b.submission_id).trim();
   if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sid)) return err(422, "bad_submission_id");
   const scan = JSON.stringify({ title: b.title, refs: b.refs, checks: b.checks });
-  if (/(AKIA[0-9A-Z]{16}|-----BEGIN[^"]{0,40}PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|xox[baprs]-)/.test(scan))
+  if (containsSecret(scan))
     return err(422, "secret_detected");            // 交付卫生：不许把密钥带进仓库
   const norm = normalizeRefs(b.refs);
   if (norm.error) return err(422, norm.error);
@@ -5114,7 +5156,7 @@ async function createIssue(req: Request, env: Env, project: string, agentId: str
   if (Number(recent?.n ?? 0) >= issueCap)
     return err(429, `issue_rate_limited:${issueCap}/min`);
   // 与交付同一套卫生检查：issue 标题/正文/标签也不许把密钥带上管理台。
-  if (/(AKIA[0-9A-Z]{16}|-----BEGIN[^"]{0,40}PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|xox[baprs]-)/.test(`${title}\n${body}\n${labels}`))
+  if (containsSecret(`${title}\n${body}\n${labels}`))
     return err(422, "secret_detected");
   const issueId = "ISS-" + now.toString(36).toUpperCase() + "-" +
     crypto.randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase();
@@ -5279,9 +5321,9 @@ async function globalFail(env: Env) {
   await env.DB.prepare(
     `INSERT INTO login_guard (ip, fails, first_fail_at, blocked_until) VALUES (?, 1, ?, 0)
      ON CONFLICT(ip) DO UPDATE SET
-       fails = fails + 1,
+       fails = CASE WHEN ? - first_fail_at > 60000 THEN 1 ELSE fails + 1 END,
        first_fail_at = CASE WHEN ? - first_fail_at > 60000 THEN ? ELSE first_fail_at END
-     WHERE ip = ?`).bind(GLOBAL_KEY, now, now, now, GLOBAL_KEY).run();
+     WHERE ip = ?`).bind(GLOBAL_KEY, now, now, now, now, GLOBAL_KEY).run();
 }
 
 async function globalCheck(env: Env) {
@@ -5295,6 +5337,11 @@ async function globalCheck(env: Env) {
     const until = now + 60000;
     await env.DB.prepare("UPDATE login_guard SET blocked_until = ? WHERE ip = ?").bind(until, GLOBAL_KEY).run();
     return { blocked: true, retry: 60 };
+  }
+  if (!windowLive && Number(row.fails) > 0) {
+    // 窗口已过就清零，否则历史累计 ≥60 后每次新失败都会立刻触发 60s 全局封锁。
+    await env.DB.prepare("UPDATE login_guard SET fails = 0, first_fail_at = 0 WHERE ip = ?")
+      .bind(GLOBAL_KEY).run().catch(() => {});
   }
   return { blocked: false, retry: 0 };
 }
@@ -5331,16 +5378,21 @@ async function verifyAccessJwt(req: Request, env: Env): Promise<{ email?: string
 
   const [h, p, s] = jwt.split(".");
   if (!h || !p || !s) return null;
-  const header = JSON.parse(new TextDecoder().decode(b64urlToBytes(h)));
-  if (header.alg !== "RS256") return null;
-  const payload = JSON.parse(new TextDecoder().decode(b64urlToBytes(p)));
-  if (payload.exp * 1000 < Date.now()) return null;
+  let header: any, payload: any;
+  try {
+    header = JSON.parse(new TextDecoder().decode(b64urlToBytes(h)));
+    payload = JSON.parse(new TextDecoder().decode(b64urlToBytes(p)));
+  } catch { return null; }                       // 畸形 JWT 不能把 /console 打成 500
+  if (header?.alg !== "RS256") return null;
+  const exp = Number(payload?.exp);
+  if (!Number.isFinite(exp) || exp * 1000 <= Date.now()) return null;  // 缺 exp / NaN 一律拒绝
   // 只认本应用的 aud：iss 兜底等于放行同团队其它 Access 应用的 JWT（越权面）
   const audOk = Array.isArray(payload.aud) ? payload.aud.includes(aud) : payload.aud === aud;
   if (!audOk) return null;
 
   const keys = await accessKeys(team);
-  const jwk = keys.find((k) => k.kid === header.kid) ?? keys[0];
+  // kid 不匹配时不能回退 keys[0]：多把 Access 密钥轮换时会把别的 key 当成本 JWT 的 key。
+  const jwk = keys.find((k) => k.kid === header.kid);
   if (!jwk) return null;
   const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
   const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64urlToBytes(s),

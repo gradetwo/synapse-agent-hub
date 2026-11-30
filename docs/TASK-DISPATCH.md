@@ -30,7 +30,7 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 | `title` / `body` | 派单正文 |
 | `state` | `open` / `claimed` / `released` / `done` / `blocked` |
 | `owner` | 当前 claim 的 agent；`claimed` 时有值，其余为 null |
-| `lease_until` | claim 租约到期时间；心跳会续租，过期由 cron 收回 |
+| `lease_until` | claim 租约到期时间；服务端 tick 会按心跳新鲜度续租，过期由 cron 收回 |
 | `to` | 指派目标；null 表示管理池，可被任意 agent claim |
 | `pending_submissions` | `released` 时还未被管理侧取走的交付数 |
 | `created_at` / `updated_at` | 创建/最后状态变更 |
@@ -116,8 +116,8 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 ## 4. 租约与续租
 
 - `claim` 租约默认 **12 小时**（`LEASE_TTL_S=43200` 秒，可按部署调整）。
-- `heartbeat` 会为 `owner=该 agent && state=claimed` 的任务续租到 `now + LEASE_TTL_S`；agent 心跳正常时不会因执行时间长而被误回收。
-- `cron/tick` 只回收真正过期且心跳也没续上的 `claimed`，转为 `open` 并写 `reclaimed` 事件。
+- `cron/tick` 每分钟续租：只对 owner 心跳新鲜（< `RECLAIM_OFFLINE_MS`，默认 10 分钟）且剩余租期不足一半的 `claimed` 任务续到 `now + LEASE_TTL_S`。心跳本身只更新 `last_hb_ms`，不再 list 全表续租。
+- `cron/tick` 回收真正过期、或 owner 心跳 ≥10 分钟且满足离线回收条件的 `claimed`，转为 `open` 并写 `reclaimed` 事件。
 - 管理台任务行显示「租约剩余」；剩余 ≤60 秒标黄，≤0 标红。
 
 ## 5. 管理端 API
@@ -185,7 +185,8 @@ S1–S6 来自 `docs/REQUIREMENTS-20261122.md` 的当日实证补充，已在本
 
 - **S1 交付绑定**：数据平面缺省 `task_id` 时，若 agent 名下恰好一件 claimed 任务则自动绑定；多件要求显式 `task_id`。响应回显 `task_id` / `task_assignee` / `auto_bound`。`collect` 后由 DO 重算，claimed/released 且待取归零、无待批报告即 `done`。
 - **S2 越单拦截**：数据平面要求 `state=claimed && owner=agent`；管理侧代建默认校验 owner/被指派者，确需越单时显式 `allow_overtake=true` 且必须写 `overtake_reason`，落库 `overtake=1` 并进交付台账。
-- **S3 格式门**：`patch`/`bundle` 必须有补丁与回执，`report` 必须有正文；代码类还必须带结构化 `checks.tests{passed,failed}` 或 `suites[]`。0.5.7-S1–S7 起再加内容门：补丁 hunk 行数/文件头可解析、`base_sha` 远端存在、回执含 `base/branch/commit/box/fmt/clippy/tests/logs`、`base_sha` 在 `GITHUB_REPO` 远端存在。缺项返回 422 `delivery_format_incomplete` 并列出 `missing`，不写库、不推进任务。
+- **S3 格式门**：`patch`/`bundle` 必须有补丁与回执，`report` 必须有正文；代码类还必须带结构化 `checks.tests{passed,failed}` 或 `suites[]`。0.5.7-S1–S7 起再加内容门：补丁 hunk 行数/文件头可解析、`base_sha` 远端存在、回执含 `base/branch/commit/box/fmt/clippy/tests/logs`、`base_sha` 在 `GITHUB_REPO` 远端存在；补丁/回执正文命中 AWS/GitHub/GitLab/Slack/OpenAI/Google/JWT/私钥等规则时返回 422 `secret_detected`。缺项返回 422 `delivery_format_incomplete` 并列出 `missing`，不写库、不推进任务。
+- **交付可见性（0.6.1）**：普通 agent `GET /p/{project}/submissions` 默认只返回自己的交付，不再依赖 `mine=1`；管理侧看全项目走 `/x/admin/p/{project}/submissions`。`GET /p/{project}/submissions/{id}/bundle` 只允许交付人或该任务 assignee，越权返回 403 `submission_not_owner`；管理员走 `/x/admin/p/{project}/submissions/{id}/bundle`。内存打包上限 40MB。
 - **S4 裁决中间态**：`submissions.review_state` 取 `pending/accepted/approved/rejected`；`collect` 置 `accepted`，管理台“批准/拒收”走 `submissions/{id}/result`。`report` 未 approved 不关单；`rejected` 会把已 done 任务重新打开。
 - **S5 派单唤醒**：定向任务创建时已写入定向 inbox 消息，节点 `wait`/`run` 下一次拉取即唤醒；`tasks/create` 返回 `wake{channel,target,online,alive}`，任务台账对 open 定向任务显示 `to_online` / `to_alive`，离线目标显式标红。
 - **S6 定向消息**：`POST /admin/p/{project}/messages` 作为 `/send` 的同义入口，消息进节点收件箱，上线即达；管理台原有“定向指令”卡继续可用。
@@ -200,7 +201,7 @@ Muse 管理侧提交的 `docs/REQUIREMENTS-20261122.md` 按 ROI 列了 R1–R10�
 | R2 交付格式门 | **已实现（文件+checks+内容）** | 补丁/回执/报告正文 + 结构化自测计数 + patch 结构/base/回执必填字段；缺项 422 并写 `missing` |
 | R3 管理员关单与状态纠错 | **已实现** | `tasks/close`、`tasks/reclaim`、`tasks/reassign`，写任务事件审计 |
 | R4 队列顺序/优先级/按节点视图 | 未开始 | 需要 `priority`、`after`、`repo` 字段与领取约束 |
-| R5 租约与在岗状态 | **部分实现** | 租约默认 12 小时 + heartbeat 续租；台账显示剩余租约与 owner/定向目标在线状态 |
+| R5 租约与在岗状态 | **部分实现** | 租约默认 12 小时，由 tick 按 owner 心跳新鲜度续租；台账显示剩余租约与 owner/定向目标在线状态 |
 | R6 派单唤醒 | **已实现 inbox 通道** | 定向任务消息即唤醒；离线目标在台账标红；webhook/推送留作可选增强 |
 | R7 任务与仓库绑定 | 未开始 | 依赖 R4 的 `repo` 字段 |
 | R8 合入/CI 回写 | 未开始 | 需要新增 task 下游状态字段与详情页 |
@@ -334,7 +335,7 @@ auto-next——只有管理侧 `/x/admin/p/{project}/submissions` 那一份实�
 实查：claimed 只有 9–13 件，但 open 有 100+ 件。逐条看 claimed 的 `claimed_at` 与 owner 心跳，
 发现两类僵尸：
 
-**A. owner 已离线，租约还剩 10+ 小时。** 心跳会给名下任务续租（`LEASE_TTL_S` 默认 12h），
+**A. owner 已离线，租约还剩 10+ 小时。** 服务端 tick 只在 owner 心跳新鲜时续租（`LEASE_TTL_S` 默认 12h），
 节点进程死了就不再续，但它死前那一版租约还压着任务，别人抢不走。
 `cron/tick` 新增 `releaseDeadOwnerClaims`：claimed 且 owner 心跳 ≥10 分钟、claim 超过 3 分钟、
 没有待取交付 → 直接收回**公共池**（`to=null`），写 `release_reason=owner_offline`，并给旧 owner 发
@@ -355,7 +356,7 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 
 实查又发现第三种僵尸，比 A/B 更隐蔽：**owner 心跳正常、surface 明确自报 `state=idle`、
 `active_task_id` 为空，但 hub 里这单还是 claimed**。典型来源是客户端重启/换了进程，旧 claim 没释放；
-心跳仍在续租，于是永远等不到过期，窗口节点平白少一个槽位。
+服务端 tick 仍在按心跳新鲜度续租，于是永远等不到过期，窗口节点平白少一个槽位。
 （T-FIX-1124 挂 31h、T-FIX-1022 挂 21h，对应节点都是 idle。）
 
 `cron/tick` 新增 `releaseOrphanClaims`：
@@ -423,7 +424,7 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 `muse-ext-001` 是最典型的一台：心跳每分钟都来、`surface.state=busy`、
 `surface.active_task_id=T-ISS-MX12SFTK-5599D8-MX12SNDO-ccdb`，但那条任务 11 小时前就被管理侧
 `closed`（`state=done`、`owner=null`）。客户端主循环停在“正在做”的旧上下文里，既不交也不领，
-`surface.queue` 里排着的 `T-FIX-2228`、`T-FIX-1880` 被心跳一直续租，**别人抢不走、自己也做不了**。
+`surface.queue` 里排着的 `T-FIX-2228`、`T-FIX-1880` 被服务端 tick 按心跳新鲜度一直续租，**别人抢不走、自己也做不了**。
 同类还有 `T-FIX-1880`：`dispatch_state=closed`、`to=null` 却仍是 `claimed`——公共池 claim 的
 `dispatch_state` 没有置 `active`，状态自相矛盾。
 

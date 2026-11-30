@@ -917,8 +917,19 @@ fn deliver_client_event(cfg: &Cfg, event: &Value) {
     let seq = event["seq"].as_u64().unwrap_or(0);
     if seq > 0 && seq > event_cursor_get(&cfg.dir) { event_cursor_set(&cfg.dir, seq); }
     let line = serde_json::to_string(event).unwrap_or_default();
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true)
-        .open(cfg.dir.join("events.jsonl")) {
+    let mut event_opts = fs::OpenOptions::new();
+    event_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        event_opts.mode(0o600);
+    }
+    if let Ok(mut f) = event_opts.open(cfg.dir.join("events.jsonl")) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));  // 兼容已存在的 0644 文件
+        }
         let _ = writeln!(f, "{line}");
     }
     if let Some(cmd) = &cfg.event_cmd {
@@ -997,8 +1008,14 @@ fn cursor_set(dir: &PathBuf, seq: u64) {
 
 /// 写临时文件 → fsync → rename：崩溃时要么是旧文件、要么是新文件，不会出现半截 JSON。
 fn atomic_write(path: &std::path::Path, data: &[u8]) {
-    let tmp = path.with_extension("tmp");
+    // 固定 .tmp 名会让并发线程/进程互相覆盖；带 pid+线程号，并收紧到 600。
+    let tmp = path.with_extension(format!("tmp.{}.{:?}", std::process::id(), std::thread::current().id()));
     if fs::write(&tmp, data).is_err() { return; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     if let Ok(f) = fs::File::open(&tmp) {
         let _ = f.sync_all();
     }
@@ -1007,7 +1024,7 @@ fn atomic_write(path: &std::path::Path, data: &[u8]) {
 
 /// 写入可能含 token 的 config.json：临时文件 600 后再原子替换。
 fn write_private_json(path: &std::path::Path, body: &Value) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("tmp.{}.{:?}", std::process::id(), std::thread::current().id()));
     fs::write(&tmp, serde_json::to_vec_pretty(body).map_err(|e| format!("序列化配置失败：{e}"))?)
         .map_err(|e| format!("写临时配置失败：{e}"))?;
     #[cfg(unix)]
@@ -1429,10 +1446,16 @@ fn same_message(a: &Value, b: &Value) -> bool {
 fn reset_room_state(cfg: &Cfg, epoch: &str, journal: Option<&Arc<Mutex<Vec<Value>>>>) {
     cursor_set(&cfg.dir, 0);
     epoch_set(&cfg.dir, epoch);
-    if let Some(j) = journal {
-        let mut g = j.lock().unwrap();
-        g.clear();
-        journal_save(&cfg.dir, &g);
+    // 房间重建后旧 WAL 的 seq 属于旧命名空间，必须连磁盘一起清。
+    // wait/peek 路径拿不到内存 journal（None），不能因此把 inflight.json 留下来，
+    // 否则下一次 run/ws 会把废弃房间的任务重放执行。
+    match journal {
+        Some(j) => {
+            let mut g = j.lock().unwrap();
+            g.clear();
+            journal_save(&cfg.dir, &g);
+        }
+        None => journal_save(&cfg.dir, &[]),
     }
 }
 
@@ -2004,6 +2027,11 @@ fn main() {
         std::process::exit(2);
     }
     fs::create_dir_all(&cfg.dir).ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&cfg.dir, fs::Permissions::from_mode(0o700));
+    }
     init_proxy(&cfg.endpoint);
     let mut agent_builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(40))
@@ -4318,8 +4346,13 @@ fn exec_task(cmd: &str, task: &str) {
         .spawn()
     {
         Ok(mut child) => {
-            if let Some(stdin) = child.stdin.as_mut() {
-                let _ = stdin.write_all(format!("{task}\n").as_bytes());
+            // write_all 在子进程不读 stdin 且管道写满时会永久阻塞；
+            // 收件/主线程不能被它卡住。写端放独立线程，主线程只 wait 子进程退出。
+            if let Some(mut stdin) = child.stdin.take() {
+                let data = format!("{task}\n").into_bytes();
+                thread::spawn(move || {
+                    let _ = stdin.write_all(&data);
+                });
             }
             let _ = child.wait();
         }
@@ -4344,7 +4377,7 @@ fn deliver_ws(cfg: &Cfg, agent: &Agent, base: &str,
         // 收件线程只负责落 WAL 和唤醒 dispatcher；真正注入/ACK 在主线程做。
         queue.fetch_add(1, Ordering::Relaxed);
         if tx.send(InboxEvent::Surface(m.clone())).is_err() {
-            let _ = queue.try_update(Ordering::Relaxed, Ordering::Relaxed,
+            let _ = queue.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
                                      |x| Some(x.saturating_sub(1)));
         } else {
             last_msg.store(now_ms() as u64, Ordering::Relaxed);
@@ -4367,13 +4400,19 @@ fn deliver_ws(cfg: &Cfg, agent: &Agent, base: &str,
         return;
     }
     let seq = seq_of(m).unwrap_or(0);
-    let _ = ack_message(cfg, agent, base, seq, "done",
-                        &json!({"note": ack_note(cfg, "run 收到（已投递）", "run 收到（receipt）")}), ack_required(m));
+    // ACK 的 3 次退避重试不能压在收件线程上；投递已完成，ACK 异步补发即可，
+    // 进程若在补发前退出，WAL 仍在，重连后会重放并重新 ACK。
+    let (cfg_ack, agent_ack, base_ack) = (cfg.clone_lite(), agent.clone(), base.to_string());
+    let detail = json!({"note": ack_note(cfg, "run 收到（已投递）", "run 收到（receipt）")});
+    let required = ack_required(m);
+    thread::spawn(move || {
+        let _ = ack_message(&cfg_ack, &agent_ack, &base_ack, seq, "done", &detail, required);
+    });
     let text = serde_json::to_string(m).unwrap_or_default();
     // 先加计数再入队：主线程可能在 send 返回前就取走并减计数，顺序反了会把 queue 卡在虚高值
     queue.fetch_add(1, Ordering::Relaxed);
     if tx.send(InboxEvent::Raw(text, false)).is_err() {
-        let _ = queue.try_update(Ordering::Relaxed, Ordering::Relaxed,
+        let _ = queue.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
                                  |x| Some(x.saturating_sub(1)));
     }
     last_msg.store(now_ms() as u64, Ordering::Relaxed);
@@ -4596,6 +4635,17 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
     // 无界队列：收件线程绝不因主线程在跑长任务而阻塞。磁盘 WAL 仍是上限，
     // queue 只保存消息 JSON，积压几百条也不会把 WS 读取/心跳卡死。
     let (tx, rx) = mpsc::channel::<InboxEvent>();
+    // 事件命令（event_cmd）可能在收件线程里跑很久；单独 worker 顺序消费，
+    // 收件线程只投递事件帧，避免 exec/ack 阻塞读循环导致 Pong 超时断线。
+    let (event_tx, event_rx) = mpsc::channel::<Value>();
+    {
+        let cfg_ev = cfg.clone_lite();
+        thread::spawn(move || {
+            while let Ok(ev) = event_rx.recv() {
+                deliver_client_event(&cfg_ev, &ev);
+            }
+        });
+    }
     let state = Arc::new(Mutex::new(("idle".to_string(), String::new(), 0usize)));
     let surface_status = Arc::new(Mutex::new(SurfaceStatus::default()));
     let mut surface_pump = if cfg.surface_forward() {
@@ -4634,6 +4684,7 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
         let stop2 = stop.clone();
         let superseded2 = superseded.clone();
         let gate2 = state_gate.clone();
+        let event_tx2 = event_tx.clone();
         thread::spawn(move || {
             let mut backoff = 1u64;
             let mut fails = 0u32;
@@ -4699,9 +4750,9 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
                                             deliver_ws(&cfg2, &agent2, &base2, &journal2, &v,
                                                        &tx2, &queue2, &last2);
                                         } else if v["type"] == "event" {
-                                            // 事件帧只做通知：落 events.jsonl / 执行 event-cmd，
-                                            // 不进入任务队列，不会被窗口 dispatcher 当成任务。
-                                            deliver_client_event(&cfg2, &v["event"]);
+                                            // 事件帧只做通知：交给 event worker 落 events.jsonl / 执行 event-cmd，
+                                            // 不进入任务队列，也不会阻塞收件线程。
+                                            let _ = event_tx2.send(v["event"].clone());
                                         }
                                     }
                                 }
@@ -4881,7 +4932,7 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
                     eprintln!("[ws] seq={} 重放投递失败，保留 WAL、不 ACK",
                               seq_of(v).unwrap_or(0));
                 }
-                let _ = queue.try_update(Ordering::Relaxed, Ordering::Relaxed,
+                let _ = queue.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
                                          |x| Some(x.saturating_sub(1)));
                 { let mut g = state.lock().unwrap(); g.0 = "idle".into(); g.1 = "等指令".into(); }
             }
@@ -5206,6 +5257,19 @@ mod tests {
         assert_eq!(epoch_get(&dir), "new");
         assert!(journal_load(&dir).is_empty());
         assert!(journal.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn epoch_reset_without_memory_journal_clears_disk_wal() {
+        // wait/peek 路径只拿得到 None；磁盘 inflight.json 仍必须被清掉，
+        // 否则下一次 run/ws 会把废弃房间的任务重放执行。
+        let dir = scratch("epoch-none");
+        let cfg = test_cfg(dir.clone());
+        journal_save(&dir, &[json!({"seq": 42, "topic": "task"})]);
+        reset_room_state(&cfg, "new", None);
+        assert_eq!(cursor_get(&dir), 0);
+        assert_eq!(epoch_get(&dir), "new");
+        assert!(journal_load(&dir).is_empty());
     }
 
     #[test]

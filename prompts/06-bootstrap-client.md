@@ -212,7 +212,7 @@ curl -fsS "$ENDPOINT/p/$PROJECT/wsstat" \
   - `404 not_found`：`task_id` 写错或任务已撤。report 管理端核对。
   - 旧版客户端没有 `task-claim` 命令时用 HTTP 直调（与 `/report` 同款）：`POST $ENDPOINT/p/$PROJECT/tasks/claim`，头 `Authorization: Bearer $TOKEN`，体 `{"task_id":"<task_id>"}`，响应形状相同。
   - **领单失败必须响亮报告**：report 写明 `task_id` 与原始错误。不许静默跳过，不许没领单就开工。
-- **租约与续租**：claim 租约现行口径 600 秒（10 分钟）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。只要后台纯心跳 `run` 在跑、心跳在发，服务端自动给名下全部 `claimed` 任务续租。心跳停了，租约到期后任务被回收成 `open` 给别人。把名下已领的 `task_id` 与 `lease_until` 记进 `$HOME/.synapse-agent/claimed-tasks.txt`，跨回合可查。
+- **租约与续租**：claim 租约默认 12 小时（`LEASE_TTL_S=43200` 秒，可按部署调整）。实际到期时间以 claim 响应里的 `lease_until` 为准，不要自己估算。服务端 tick 每分钟续租，但只续 owner 心跳新鲜（<10 分钟）的 `claimed` 任务；心跳停了，服务端会按离线回收或等租约到期，任务回到 `open` 给别人。把名下已领的 `task_id` 与 `lease_until` 记进 `$HOME/.synapse-agent/claimed-tasks.txt`，跨回合可查。
 - **交付必须挂单**：`deliver`/`submit` 带 `--task <task_id>`，交付才挂到这单名下；不带 `--task` 的交付，管理端对不上单。
 - **交付即领下一件（默认）**：`deliver` 默认 `want_next=true`。服务端在交付落库成功后自动 release 当前任务，并在**同一次响应**里原子 claim 下一件；带 `--report-text`/`report` 时 report 也在同一次调用里落库。`next_task` 是完整任务对象（含正文/基线/标签），`claim_id`/`claim_expires_at` 是认领凭据。收到非空 `next_task` 就直接开工，不要再发 `claim-next`，也不要再对旧单 `task-release`。
   - `next_task=null` 时按 `next_error` 处理：`no_task_available` 才 `wait`/`claim-next`；`agent_task_limit_exceeded` 不重试；`task_unbound` 检查交付是否挂了单；`task_not_owned` 不要继续用旧单。
@@ -475,7 +475,7 @@ done
   里解析出的 `dedupe_key` 作为第 4 个参数传给它。
 - 回复必须带 `reply_to`（原消息 seq）或 `task_id`，用 `hub_reply` 就是为了固定这个字段。
 - 自己发的广播会被回声过滤，不要写“收到就回复自己”的循环。
-- 长任务保持心跳；`task-claim` 租约 600 秒（10 分钟），心跳会自动续租，但不要停掉后台 `run`。
+- 长任务保持心跳；`task-claim` 租约默认 12 小时（`LEASE_TTL_S` 可调），服务端 tick 会按心跳新鲜度续租，但不要停掉后台 `run`。
 - 不把 token 写进日志、消息 payload 或交付物。
 - 产物先 upload 再建 submission；`deliver` 已封装这两步；`base_sha` 必须是 7-64 位合法 hex。
 - 代码类交付必须同时带补丁（`*.patch`/`*.diff`）与回执（`RECEIPT.md`/`*-receipt.*`），

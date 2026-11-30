@@ -418,7 +418,7 @@ paths:
                   has_more: { type: boolean }
   /p/{project}/heartbeat:
     post:
-      summary: 心跳（覆盖写 + 顺带续租 + 每 5 分钟采样）
+      summary: 心跳（覆盖写 + 记录 last_hb_ms + 每 5 分钟采样；租约由 tick 按心跳新鲜度续）
       parameters:
         - $ref: '#/components/parameters/Project'
       requestBody:
@@ -521,7 +521,7 @@ paths:
         '404': { description: task_not_found（含不属于当前 agent） }
   /p/{project}/tasks/claim:
     post:
-      summary: 认领任务（租约默认 12h，心跳续租）
+      summary: 认领任务（租约默认 12h，tick 按 owner 心跳新鲜度续租）
       parameters:
         - $ref: '#/components/parameters/Project'
       requestBody:
@@ -645,13 +645,13 @@ paths:
         '404': { description: 不存在 }
   /p/{project}/submissions:
     get:
-      summary: 项目 agent 只读交付列表
-      description: 需要 submissions.read；存量 token 可用 submissions.create 兼容。只返回返工需要的字段，不返回 result/reviewed_by/reviewed_at/overtake_reason 等管理审计字段。
+      summary: 项目 agent 只读交付列表（默认仅自己）
+      description: 需要 submissions.read；存量 token 可用 submissions.create 兼容。普通 agent 无论是否传 mine 都只返回自己的交付；管理侧看全项目走 /x/admin/p/{project}/submissions。只返回返工需要的字段，不返回 result/reviewed_by/reviewed_at/overtake_reason 等管理审计字段。
       parameters:
         - $ref: '#/components/parameters/Project'
         - { name: state, in: query, schema: { type: string, enum: [delivered, collected, archived] } }
         - { name: task_id, in: query, schema: { type: string } }
-        - { name: mine, in: query, schema: { type: boolean }, description: 只看当前 token 的交付 }
+        - { name: mine, in: query, schema: { type: boolean }, deprecated: true, description: 兼容旧客户端；非 admin 现在恒为只看自己，管理员走 /x/admin }
         - { name: review_state, in: query, schema: { type: string, enum: [pending, accepted, approved, rejected, withdrawn] } }
       responses:
         '200': { description: 交付数组（最多 100 条，按创建时间倒序） }
@@ -680,13 +680,14 @@ paths:
         '422': { description: 'delivery_format_incomplete（missing 里可能是 patch_file/receipt_file/report_body/checks_tests/receipt_path_missing:<path>/receipt_field_not_applicable:<field> 等）；base_sha 缺失 / blob_missing / secret_detected。kind=doc 只要求正文，文档单 fmt/clippy/tests 可写 n/a；回执 logs/artifacts 声明的路径必须随交付上传（refs 文件名或 zip 条目）' }
   /p/{project}/submissions/{id}/bundle:
     get:
-      summary: 项目 agent 下载交付 bundle
-      description: 需要 submissions.read；存量 token 可用 submissions.create 兼容。返回 zip（含原 refs 文件与 PROVENANCE.json）。
+      summary: 项目 agent 下载自己的交付 bundle
+      description: 需要 submissions.read；存量 token 可用 submissions.create 兼容。仅交付人（agent_id）或该任务 assignee 可下载；管理员走 /x/admin/p/{project}/submissions/{id}/bundle。返回 zip（含原 refs 文件与 PROVENANCE.json），内存打包上限 40MB。
       parameters:
         - $ref: '#/components/parameters/Project'
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
         '200': { description: application/zip }
+        '403': { description: submission_not_owner（非交付人/任务 assignee；管理员走 /x/admin） }
         '404': { description: submission_not_found }
         '413': { description: bundle_too_large / bundle_too_many_files }
   /p/{project}/submissions/{id}/withdraw:
