@@ -34,6 +34,7 @@ mod sys {
     pub const SMTO_ABORTIFHUNG: c_uint = 0x0002;
     pub const CF_UNICODETEXT: c_uint = 13;
     pub const GMEM_MOVEABLE: c_uint = 0x0002;
+    pub const SW_SHOW: c_int = 5;
     pub const SW_RESTORE: c_int = 9;
     pub const VK_CONTROL: u8 = 0x11;
     pub const VK_A: u8 = 0x41;
@@ -48,6 +49,7 @@ mod sys {
     pub const SWP_NOSIZE: c_uint = 0x0001;
     pub const SWP_NOMOVE: c_uint = 0x0002;
     pub const SWP_SHOWWINDOW: c_uint = 0x0040;
+    pub const HWND_TOP: HWND = 0isize as HWND;
     pub const HWND_TOPMOST: HWND = -1isize as HWND;
     pub const HWND_NOTOPMOST: HWND = -2isize as HWND;
 
@@ -86,12 +88,18 @@ mod sys {
         pub fn EnumWindows(lp_enum_proc: WndEnumProc, l_param: LPARAM) -> BOOL;
         pub fn GetWindowTextLengthW(h_wnd: HWND) -> c_int;
         pub fn GetWindowTextW(h_wnd: HWND, lp_string: *mut u16, n_max_count: c_int) -> c_int;
+        pub fn IsWindow(h_wnd: HWND) -> BOOL;
         pub fn IsWindowVisible(h_wnd: HWND) -> BOOL;
         pub fn IsIconic(h_wnd: HWND) -> BOOL;
         pub fn GetForegroundWindow() -> HWND;
         pub fn SetForegroundWindow(h_wnd: HWND) -> BOOL;
         pub fn BringWindowToTop(h_wnd: HWND) -> BOOL;
         pub fn SetFocus(h_wnd: HWND) -> HWND;
+        pub fn SetActiveWindow(h_wnd: HWND) -> HWND;
+        pub fn PeekMessageW(
+            lp_msg: *mut c_void, h_wnd: HWND, w_msg_filter_min: c_uint,
+            w_msg_filter_max: c_uint, w_remove_msg: c_uint,
+        ) -> BOOL;
         pub fn ShowWindow(h_wnd: HWND, n_cmd_show: c_int) -> BOOL;
         pub fn SetWindowPos(
             h_wnd: HWND, h_wnd_insert_after: HWND, x: c_int, y: c_int,
@@ -737,81 +745,188 @@ pub fn resolve_window(app: &str, title: &str) -> Result<WindowInfo, String> {
 /// 激活窗口，并校验它真的成为前台窗口。
 ///
 /// Windows 的 `SetForegroundWindow` 受前台锁限制：后台进程调用可能返回失败，
-/// 但窗口仍留在后面。这里先附加到当前前台线程取得输入队列，再用 `SetWindowPos`
-/// 短暂置顶兜底，最后必须用 `GetForegroundWindow` 验证。验证失败时直接返回错误，
-/// 避免后续 `mouse_event`/`keybd_event` 把文字送进前台终端或其它窗口。
+/// 但窗口仍留在后面（被别的窗口遮挡时就是这样：窗口可见、不是前台，投递失败）。
+/// 所以这里按「恢复 → 建消息队列 → 附加前台/目标线程 → Alt 抖动放开前台锁 →
+/// 抬 Z 序 → 要前台 → 校验」的顺序做，并重试 3 轮；失败才返回错误，避免后续
+/// `mouse_event`/`keybd_event` 把文字送进前台终端或其它窗口。
 #[cfg(windows)]
 pub fn activate_window(hwnd: usize) -> Result<(), String> {
+    ensure_message_queue();
     unsafe {
         let h = hwnd as sys::HWND;
+        if sys::IsWindow(h) == 0 {
+            return Err(format!("窗口句柄已失效（hwnd={hwnd:#x}）"));
+        }
         if sys::IsWindowVisible(h) == 0 {
-            return Err("目标窗口不可见，请先恢复/显示窗口".into());
+            // 托盘/隐藏窗口：auto 投送场景下先尝试显示一次，而不是直接放弃。
+            // （真正不可恢复时下面的 IsWindowVisible 复查仍然会报错。）
+            sys::ShowWindow(h, sys::SW_SHOW);
+            sys::Sleep(150);
+            if sys::IsWindowVisible(h) == 0 {
+                return Err("目标窗口不可见，请先恢复/显示窗口".into());
+            }
         }
         if sys::IsIconic(h) != 0 {
             sys::ShowWindow(h, sys::SW_RESTORE);
-            sys::Sleep(120);
+            sys::Sleep(150);
         }
         if sys::GetForegroundWindow() == h {
             return Ok(());
         }
 
-        let fg = sys::GetForegroundWindow();
-        let tid_fg = sys::GetWindowThreadProcessId(fg, std::ptr::null_mut());
-        let tid_target = sys::GetWindowThreadProcessId(h, std::ptr::null_mut());
-        let tid_cur = sys::GetCurrentThreadId();
-        let attached_fg = tid_fg != tid_cur && sys::AttachThreadInput(tid_cur, tid_fg, 1) != 0;
+        let mut last_fg = sys::GetForegroundWindow() as usize;
+        for attempt in 1..=3 {
+            // 先抬 Z 序：窗口要真的从别的窗口后面露出来，用户才能看到投送过程。
+            sys::SetWindowPos(
+                h,
+                sys::HWND_TOP,
+                0, 0, 0, 0,
+                sys::SWP_NOMOVE | sys::SWP_NOSIZE | sys::SWP_SHOWWINDOW,
+            );
+            sys::BringWindowToTop(h);
 
-        // 先附加到前台线程，这是绕过前台锁的关键；附加目标线程只用于 SetFocus。
-        sys::SwitchToThisWindow(h, 1);
-        sys::BringWindowToTop(h);
-        sys::SetForegroundWindow(h);
-        sys::Sleep(180);
-        if sys::GetForegroundWindow() != h {
-            // 前台锁偶尔仍不放行：短暂置顶再撤销，通常能完成激活。
+            // Alt 抖一下：前台锁只认“用户输入”，这一下常能让紧随其后的
+            // SetForegroundWindow 被放行；无人值守机器上比反复重试有效得多。
+            nudge_foreground_lock();
+
+            let fg = sys::GetForegroundWindow();
+            let tid_fg = sys::GetWindowThreadProcessId(fg, std::ptr::null_mut());
+            let tid_target = sys::GetWindowThreadProcessId(h, std::ptr::null_mut());
+            let tid_cur = sys::GetCurrentThreadId();
+            let attached_fg = tid_fg != tid_cur && sys::AttachThreadInput(tid_cur, tid_fg, 1) != 0;
+            let attached_target =
+                tid_target != tid_cur && sys::AttachThreadInput(tid_cur, tid_target, 1) != 0;
+
+            sys::SetForegroundWindow(h);
+            sys::SetActiveWindow(h);
+            sys::SetFocus(h);
+            sys::SwitchToThisWindow(h, 0);
+
+            if attached_target {
+                sys::AttachThreadInput(tid_cur, tid_target, 0);
+            }
+            if attached_fg {
+                sys::AttachThreadInput(tid_cur, tid_fg, 0);
+            }
+            sys::Sleep(160);
+
+            if sys::GetForegroundWindow() == h {
+                eprintln!("[winmsg] 第 {attempt} 轮激活成功（hwnd={hwnd:#x}）");
+                return Ok(());
+            }
+            last_fg = sys::GetForegroundWindow() as usize;
+
+            // 仍不放行：短暂置顶再撤销，Z 序已经上去，多数机器这一下就过了。
             sys::SetWindowPos(
                 h,
                 sys::HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
+                0, 0, 0, 0,
                 sys::SWP_NOMOVE | sys::SWP_NOSIZE | sys::SWP_SHOWWINDOW,
             );
             sys::SetForegroundWindow(h);
+            sys::Sleep(120);
+            if sys::GetForegroundWindow() == h {
+                sys::SetWindowPos(
+                    h,
+                    sys::HWND_NOTOPMOST,
+                    0, 0, 0, 0,
+                    sys::SWP_NOMOVE | sys::SWP_NOSIZE | sys::SWP_SHOWWINDOW,
+                );
+                eprintln!("[winmsg] 第 {attempt} 轮激活成功（置顶兜底，hwnd={hwnd:#x}）");
+                return Ok(());
+            }
             sys::SetWindowPos(
                 h,
                 sys::HWND_NOTOPMOST,
-                0,
-                0,
-                0,
-                0,
+                0, 0, 0, 0,
                 sys::SWP_NOMOVE | sys::SWP_NOSIZE | sys::SWP_SHOWWINDOW,
             );
+            eprintln!("[winmsg] 第 {attempt} 轮激活未成功，当前前台 hwnd={last_fg:#x}");
             sys::Sleep(180);
         }
 
-        let attached_target =
-            tid_target != tid_cur && sys::AttachThreadInput(tid_cur, tid_target, 1) != 0;
-        if attached_target {
-            sys::SetFocus(h);
-        }
-        if attached_target {
-            sys::AttachThreadInput(tid_cur, tid_target, 0);
-        }
-        if attached_fg {
-            sys::AttachThreadInput(tid_cur, tid_fg, 0);
-        }
-
-        if sys::GetForegroundWindow() != h {
-            let current = sys::GetForegroundWindow() as usize;
-            return Err(format!(
-                "目标窗口未能切到前台（hwnd={hwnd:#x}，当前前台 hwnd={current:#x}）。\
-                 可能被 Windows 前台锁、管理员权限差异或全屏窗口拦截；\
-                 请先手动点一下目标窗口，或在同一权限级别下运行 agent 后重试。"
-            ));
-        }
+        Err(format!(
+            "目标窗口未能切到前台（hwnd={hwnd:#x}，当前前台 hwnd={last_fg:#x}）。\
+             已重试 3 轮：恢复窗口、抬 Z 序、AttachThreadInput 附加前台线程、Alt 放开前台锁。\
+             仍失败通常是权限级别不同（目标以管理员运行）或别的进程持续抢前台；\
+             请把 agent 与目标窗口放在同一权限级别后重试。"
+        ))
     }
-    Ok(())
+}
+
+/// 给当前线程建消息队列。`AttachThreadInput` 要求双方线程都有消息队列，
+/// 而 `run` 的投递线程是纯 tokio 线程、默认没有窗口消息队列——附加会直接失败，
+/// 于是前台锁永远绕不过去（这正是“窗口被遮挡就投不进去”的根因之一）。
+#[cfg(windows)]
+fn ensure_message_queue() {
+    // MSG 结构 48 字节（x64），留 128 字节并按 8 字节对齐，只为触发队列创建。
+    let mut msg = [0u64; 16];
+    unsafe {
+        sys::PeekMessageW(
+            msg.as_mut_ptr() as *mut c_void,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0, // PM_NOREMOVE
+        );
+    }
+}
+
+/// 轻按一次 Alt（不产生任何字符）：前台锁只认“最近一次用户输入”，
+/// 这一下能让同一个线程紧随其后的 `SetForegroundWindow` 被放行。
+#[cfg(windows)]
+fn nudge_foreground_lock() {
+    unsafe {
+        sys::keybd_event(sys::VK_MENU, 0, 0, 0);
+        sys::keybd_event(sys::VK_MENU, 0, sys::KEYEVENTF_KEYUP, 0);
+    }
+}
+
+/// 投递期间把目标窗口压在其它窗口之上，直到本次粘贴/回车结束才撤销。
+/// 只负责可见性（Z 序），不改前台归属；Drop 时一定恢复 `HWND_NOTOPMOST`。
+#[cfg(windows)]
+pub struct TopmostGuard {
+    hwnd: usize,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl TopmostGuard {
+    pub fn hold(hwnd: usize) -> Self {
+        unsafe {
+            let h = hwnd as sys::HWND;
+            if sys::IsWindow(h) != 0 {
+                sys::SetWindowPos(
+                    h,
+                    sys::HWND_TOPMOST,
+                    0, 0, 0, 0,
+                    sys::SWP_NOMOVE | sys::SWP_NOSIZE | sys::SWP_SHOWWINDOW,
+                );
+            }
+        }
+        Self { hwnd, armed: true }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TopmostGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        unsafe {
+            let h = self.hwnd as sys::HWND;
+            if sys::IsWindow(h) != 0 {
+                sys::SetWindowPos(
+                    h,
+                    sys::HWND_NOTOPMOST,
+                    0, 0, 0, 0,
+                    sys::SWP_NOMOVE | sys::SWP_NOSIZE | sys::SWP_SHOWWINDOW,
+                );
+            }
+        }
+        self.armed = false;
+    }
 }
 
 #[cfg(not(windows))]
@@ -882,6 +997,9 @@ unsafe fn enter_key() {
 #[cfg(windows)]
 pub fn send_text_paste(hwnd: usize, text: &str, press_enter: bool) -> Result<(), String> {
     activate_window(hwnd)?;
+    // 激活后先压在其它窗口之上：粘贴 + 回车这几百毫秒里若有别的窗口抢前台/盖住，
+    // 消息就会落进错误窗口或看不见。Drop 时自动撤销置顶。
+    let _top = TopmostGuard::hold(hwnd);
     unsafe {
         let h = hwnd as sys::HWND;
         if sys::GetForegroundWindow() != h {
@@ -1071,6 +1189,8 @@ pub fn send_text_click_paste(
     if !last_err.is_empty() {
         return Err(format!("{last_err}（点击重试 3 次仍失败）"));
     }
+    // 点击已经拿到焦点，接着粘贴前把窗口压在其它窗口之上，避免中途被遮挡抢走。
+    let _top = TopmostGuard::hold(hwnd);
     unsafe {
         let h = hwnd as sys::HWND;
         if sys::GetForegroundWindow() != h {
@@ -1208,6 +1328,7 @@ pub fn send_text_click_paste_checked(
                 return Err("回车前目标窗口不是前台，重新激活仍失败，已中止发送".into());
             }
         }
+        let _top = TopmostGuard::hold(hwnd);
         enter_key();
     }
 
