@@ -374,3 +374,25 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 5 分钟（Cloudflare 2026-10-30 变更）；本项目每分钟 cron 都会唤醒 DO，所以部署后短时间内
 `/ver` 已经是新 build、DO 里还是旧逻辑。验证新逻辑必须看**新字段/新行为**（如 `orphan`），
 或者用 `wrangler versions deploy <VERSION>@100% --durable-objects-code-update-mode immediate` 立刻生效。
+
+### 11.10 节点卡死：work=busy 与 surface=idle 自相矛盾（2026-11-30 追加）
+
+`wb-win-189` 是最典型的一台：心跳每分钟都来、`work.state=busy`、`work.phase` 停在 `T-FIX-1124`，
+但 `surface.state=idle`、`surface.active_task_id=null`、`surface.queue=1`，31 小时没有交过任何东西，
+重启号 `restart_count=25`。它不是在“跑长任务”，而是**客户端主循环卡在外部投递/执行调用里**，
+状态只活在内存里、没有落盘，于是：既不干活，也不会来 claim；hub 继续给它排单只会把窗口槽位耗光。
+
+服务端这轮补三件事：
+
+- **识别**：`agentStuck(rec)` = 心跳 <10 分钟 + `surface.state=idle` + `surface.active_task_id` 为空
+  + `work.state=busy`。`cron/tick` 里 `flagStuckAgents` 给节点写 `stuck_since_ms`，
+  首次出现发一条 `client_stuck` 管理告警；恢复正常自动清零。返回体带 `stuck.agents[]`。
+- **止损**：`dispatchTaskOrQueue` 遇到卡死节点直接返回 `dispatch_state=stuck_owner`，不再发派单事件。
+- **改派**：`failoverStuckNotifications` 把卡死节点名下「已通知 ≥10 分钟仍不 claim」的 open 单，
+  改派给同类（window/tmux）且完全空闲的在线节点，每 tick 最多 3 件；没有空闲节点就返回
+  `skipped=no_idle_same_kind`，不倒腾。
+
+客户端侧配套（`sdk/rust`）：`SurfacePump` 的外部投递调用如果超过 `SYNAPSE_STALL_EXIT_S`（默认 900s）
+还没返回，看门狗写 `stall_restart.json`、清 `active_task.json` 并 `exit(75)`，由 supervisor 拉起；
+重启时 `consume_stall_marker` 删掉这条任务的待投递消息，避免“重启即卡在同一条上”。
+看门狗只盯「调用在途超时」，正常等用户、跑长任务不会误杀。

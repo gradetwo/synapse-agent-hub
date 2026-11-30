@@ -592,6 +592,10 @@ export class ProjectRoom implements DurableObject {
 
   private async dispatchTaskOrQueueUnlocked(project: string, t: any, extra: any = {}): Promise<any> {
     if (!t?.to) return { notified: false, max_parallel: 0 };
+    // 卡死节点（work=busy/surface=idle）不会再消费事件，发给它只会白占一个槽位。
+    const targetRec: any = await this.st.get(`agent:${t.to}`).catch(() => null);
+    if (this.agentStuck(targetRec, Date.now()))
+      return { notified: false, dispatch_state: "stuck_owner", skipped: "owner_stuck" };
     const max = await this.agentMaxParallel(t.to);
     const inFlight = await this.directedInFlight(t.to);
     const taskId = String(t.task_id ?? t.id ?? "");
@@ -3694,6 +3698,94 @@ export class ProjectRoom implements DurableObject {
   /** 节点自报 idle、active_task_id 为空，却还挂着 claim —— 典型是客户端重启/丢上下文。
    *  这种 claim 的租约靠心跳一直续，永远等不到过期，窗口节点却因此少一个槽位。
    *  处理成「重新下发」而不是收回公共池：任务仍归原节点，只是让它重新 claim 一遍。 */
+  /** 节点“卡死”判定：心跳还新鲜，但 work 说 busy、surface 却说 idle 且没有 active_task_id。
+   *  这是客户端主循环卡在投递/执行里、状态只在内存里没落盘的典型表现：
+   *  它既不干活，也不会来 claim，继续给它排单只会把窗口槽位耗光。 */
+  private agentStuck(rec: any, now: number): boolean {
+    if (!rec) return false;
+    const hb = Number(rec.last_hb_ms ?? 0);
+    if (!hb || now - hb > RECLAIM_OFFLINE_MS) return false;
+    const sf: any = rec.surface ?? {};
+    const wk: any = rec.work ?? {};
+    if (sf.active_task_id) return false;
+    if (String(sf.state ?? "") !== "idle") return false;
+    return String(wk.state ?? "") === "busy";
+  }
+
+  /** 卡死节点的可读台账 + 管理侧告警（同一段卡死只报一次）。 */
+  private async flagStuckAgents(now: number) {
+    const stuck: any[] = [];
+    for (const a of (await this.st.list<any>({ prefix: "agent:" })).values()) {
+      const id = String(a.agent_id ?? "");
+      if (!id) continue;
+      const isStuck = this.agentStuck(a, now);
+      const since = Number(a.stuck_since_ms ?? 0);
+      if (isStuck) {
+        const started = since || now;
+        if (!since) await this.st.put(`agent:${id}`, { ...a, stuck_since_ms: started });
+        stuck.push({ agent_id: id, for_ms: now - started,
+                     work: a.work?.state ?? null, surface: a.surface?.state ?? null,
+                     kind: a.surface?.kind ?? null });
+        if (!since) {
+          await this.append({ project: this.projectName(), sender: "system", topic: "alert",
+              kind: "client_stuck", to: "admin",
+              payload: { agent_id: id, message: "节点心跳正常但 work=busy/surface=idle 且无 active_task_id："
+                + "客户端卡在投递或执行里，不会再 claim。需要重启该节点；它名下的定向单可改派。",
+                work: a.work ?? null, surface: a.surface ?? null },
+              dedupe_key: `client-stuck:${id}:${started}` }).catch(() => {});
+        }
+      } else if (since) {
+        await this.st.put(`agent:${id}`, { ...a, stuck_since_ms: 0 });
+      }
+    }
+    return { stuck };
+  }
+
+  /** 卡死节点名下“已通知但一直不 claim”的定向单，改派给同类空闲在线节点。
+   *  没有空闲节点就不动，避免把单从卡死节点倒腾到另一个忙节点继续排队。 */
+  private async failoverStuckNotifications(now: number, maxMoves = 3) {
+    const agents = [...(await this.st.list<any>({ prefix: "agent:" })).values()];
+    const byId = new Map<string, any>(agents.map((a: any) => [String(a.agent_id ?? ""), a]));
+    const tasks = await this.listRawTasks();
+    const stuckOwners = new Set<string>();
+    for (const a of agents) if (this.agentStuck(a, now)) stuckOwners.add(String(a.agent_id ?? ""));
+    if (!stuckOwners.size) return { moved: 0, skipped: "no_stuck_owner" };
+
+    const busy = new Set<string>();
+    for (const t of tasks) {
+      if (!t?.to || this.isTerminalDispatch(t)) continue;
+      if (["queued", "notified", "active"].includes(this.dispatchStateOf(t))) busy.add(String(t.to));
+    }
+    const healthy = agents.filter((a: any) => {
+      const id = String(a.agent_id ?? "");
+      if (!id || stuckOwners.has(id)) return false;
+      const hb = Number(a.last_hb_ms ?? 0);
+      if (!hb || now - hb >= RECLAIM_OFFLINE_MS) return false;
+      if (busy.has(id)) return false;
+      return true;
+    });
+
+    const candidates = tasks.filter((t: any) => t && t.to && t.state === "open"
+      && stuckOwners.has(String(t.to))
+      && this.dispatchStateOf(t) === "notified"
+      && now - Number(t.notified_at ?? t.updated_at ?? now) >= 10 * 60_000)
+      .sort((a: any, b: any) => this.compareQueue(a, b, now));
+    if (!candidates.length) return { moved: 0, skipped: "no_stuck_notified" };
+
+    const project = String((candidates[0] as any).project ?? this.projectName());
+    let moved = 0;
+    for (const t of candidates) {
+      if (moved >= maxMoves) break;
+      const fromKind = String((byId.get(String(t.to))?.surface?.kind) ?? "");
+      const idx = healthy.findIndex((a: any) => String(a.surface?.kind ?? "") === fromKind);
+      const target = idx >= 0 ? healthy.splice(idx, 1)[0] : null;
+      if (!target) break;
+      await this.reassignStaleDispatch(project, t, String(target.agent_id), true);
+      moved++;
+    }
+    return { moved, skipped: moved ? undefined : "no_idle_same_kind" };
+  }
+
   private async releaseOrphanClaims(now: number) {
     const minMs = Math.max(60_000, Number((this.env as any).ORPHAN_IDLE_MS ?? 30 * 60_000));
     const tasks = await this.listRawTasks();
@@ -3865,6 +3957,14 @@ export class ProjectRoom implements DurableObject {
       console.warn("orphan claim release failed", e?.message ?? e);
       return { released: 0 };
     });
+    const stuckFlag = await this.flagStuckAgents(now).catch((e: any) => {
+      console.warn("stuck flag failed", e?.message ?? e);
+      return { stuck: [] as any[] };
+    });
+    const failover = await this.failoverStuckNotifications(now).catch((e: any) => {
+      console.warn("stuck failover failed", e?.message ?? e);
+      return { moved: 0, skipped: "error" };
+    });
     const stalled = await this.pingStalledClaims(now).catch(() => ({ pinged: 0 }));
     const balance = await this.rebalanceOfflineQueues(now).catch((e: any) => {
       console.warn("rebalance failed", e?.message ?? e);
@@ -3875,7 +3975,8 @@ export class ProjectRoom implements DurableObject {
     // 兜底：alarm 没触发时，每分钟 cron 也把 webhook 重试队列推一遍。
     const webhook = await this.flushWebhooks();
     const retry = await this.processRetries();
-    return json({ ok: true, reclaimed, dead_owner: deadOwner, orphan, stalled,
+    return json({ ok: true, reclaimed, dead_owner: deadOwner, orphan,
+                  stuck: { agents: stuckFlag.stuck, failover }, stalled,
                   rebalanced: balance, webhook, retry, ...idle });
   }
 }
