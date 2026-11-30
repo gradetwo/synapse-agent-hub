@@ -22,6 +22,8 @@ const QUEUE_OFFLINE_STALE_MS = 60 * 60_000;      // 目标离线超过 1h 也进
 // 任务本身至少闲置 3 分钟再动，避免抢走刚刚下发、正在启动的任务。
 const RECLAIM_OFFLINE_MS = 10 * 60_000;
 const RECLAIM_MIN_IDLE_MS = 3 * 60_000;
+/** 幽灵忙碌的观测期：正常交卷后 active 还会指向 done 任务几秒，过了这个窗口才告警。 */
+const GHOST_NOTICE_MS = 60_000;
 const RECLAIM_SCAN_MAX = 60;
 // 阻塞原因兜底：不能让 blocked 任务只有状态没有原因，否则节点/管理台都不知道卡在哪。
 const BLOCKED_REASON_FALLBACK = "未填写阻塞原因：release 时没有带 reason；可再次 release(state=blocked, reason=...) 补录，或由管理台补录后 reopen";
@@ -596,6 +598,9 @@ export class ProjectRoom implements DurableObject {
     const targetRec: any = await this.st.get(`agent:${t.to}`).catch(() => null);
     if (this.agentStuck(targetRec, Date.now()))
       return { notified: false, dispatch_state: "stuck_owner", skipped: "owner_stuck" };
+    const ghostSince = Number(targetRec?.ghost_since_ms ?? 0);
+    if (ghostSince && Date.now() - ghostSince >= this.ghostGraceMs())
+      return { notified: false, dispatch_state: "ghost_owner", skipped: "owner_ghost_active" };
     const max = await this.agentMaxParallel(t.to);
     const inFlight = await this.directedInFlight(t.to);
     const taskId = String(t.task_id ?? t.id ?? "");
@@ -1448,6 +1453,12 @@ export class ProjectRoom implements DurableObject {
       sdk_latest: latestVersion || null,
       sdk_outdated: outdated,
       last_hb_ms: now,
+      // 幽灵/卡死记账由 tick 写入；心跳整条覆盖 agent 记录时必须原样保留，
+      // 否则两个定时器错峰一次就把“已持续多久”清零。
+      ghost_since_ms: prev.ghost_since_ms ?? null,
+      ghost_task_id: prev.ghost_task_id ?? null,
+      ghost_notified_ms: prev.ghost_notified_ms ?? null,
+      stuck_since_ms: prev.stuck_since_ms ?? null,
       first_seen_ms: prev.first_seen_ms ?? now,
       hb_count: (prev.hb_count ?? 0) + 1,
       last_bucket: prev.last_bucket ?? 0,
@@ -1815,7 +1826,7 @@ export class ProjectRoom implements DurableObject {
     const claimedAt = claimActive ? Number(t.claimed_at ?? now) : now;
     const claimedTask = { ...t, state: "claimed", owner: b.agent_id, released_by: null,
                    claim_id: claimId, claimed_at: claimedAt,
-                   ...(t.to ? { dispatch_state: "active" } : {}),
+                   dispatch_state: "active",
                    lease_until: lease, updated_at: now };
     await this.st.put(`task:${b.task_id}`, claimedTask);
     await this.append({ project: b.project, sender: b.agent_id, topic: "task", kind: "claimed",
@@ -3750,6 +3761,105 @@ export class ProjectRoom implements DurableObject {
     return String(wk.state ?? "") === "busy";
   }
 
+  /** 幽灵节点宽限：首次发现“停在已结束任务上”后观察这么久再动手，避开交卷瞬间。 */
+  private ghostGraceMs(): number {
+    return Math.max(60_000, Number((this.env as any).GHOST_ACTIVE_MS ?? 10 * 60_000));
+  }
+
+  /** 幽灵忙碌：心跳正常，但 surface 自报正在执行的任务已经不在本人名下
+   *  （管理侧关单/收回/改派，或任务已 done）。客户端会一直停在那个已结束的
+   *  任务上，既不交也不领；它 queue 里的 claim 还被心跳一直续租锁死。 */
+  private async agentGhostActive(rec: any, now: number): Promise<string | null> {
+    if (!rec) return null;
+    const hb = Number(rec.last_hb_ms ?? 0);
+    if (!hb || now - hb > RECLAIM_OFFLINE_MS) return null;
+    const activeId = String(rec.surface?.active_task_id ?? "").trim();
+    if (!activeId) return null;
+    const t: any = await this.st.get(`task:${activeId}`).catch(() => null);
+    if (t && String(t.state ?? "") === "claimed" && String(t.owner ?? "") === String(rec.agent_id ?? ""))
+      return null;
+    return activeId;
+  }
+
+  /** 幽灵节点台账：首次发现告警一次，并给该节点补一条 task.closed
+   *  （能泵消息的客户端收到后会自己清 active 继续领单）；恢复后自动销账。 */
+  private async flagGhostAgents(now: number) {
+    const ghosts: any[] = [];
+    for (const a of (await this.st.list<any>({ prefix: "agent:" })).values()) {
+      const id = String(a.agent_id ?? "");
+      if (!id) continue;
+      const activeId = await this.agentGhostActive(a, now);
+      const since = Number(a.ghost_since_ms ?? 0);
+      const prevTask = String(a.ghost_task_id ?? "");
+      if (activeId) {
+        const sameRun = !!since && prevTask === activeId;
+        const started = sameRun ? since : now;
+        if (!sameRun) await this.st.put(`agent:${id}`, { ...a, ghost_since_ms: started, ghost_task_id: activeId,
+                                                         ghost_notified_ms: 0 });
+        ghosts.push({ agent_id: id, active_task_id: activeId, for_ms: now - started,
+                      work: a.work?.state ?? null, surface: a.surface?.state ?? null,
+                      kind: a.surface?.kind ?? null });
+        // 正常交卷后 active 还会指向刚 done 的任务几秒钟；观察 GHOST_NOTICE_MS 再告警，
+        // 避免每个任务边界都发一条“任务已结束”。
+        const notified = Number(a.ghost_notified_ms ?? 0);
+        if (!notified && now - started >= GHOST_NOTICE_MS) {
+          await this.st.put(`agent:${id}`, { ...a, ghost_since_ms: started, ghost_task_id: activeId,
+                                             ghost_notified_ms: now });
+          await this.append({ project: this.projectName(), sender: "system", topic: "alert",
+              kind: "client_ghost_active", to: "admin",
+              payload: { agent_id: id, active_task_id: activeId,
+                         message: "节点心跳正常，但 surface 自报正在执行的任务已不在它名下（被关单/收回/改派）。"
+                           + "客户端会一直停在旧任务上，不再领新单；它名下的排队 claim 会被停租并退回。" },
+              dedupe_key: `client-ghost:${id}:${activeId}:${started}` }).catch(() => {});
+          await this.append({ project: this.projectName(), sender: "system", topic: "task", kind: "closed",
+              to: id, payload: { task_id: activeId, closed_by: "system", reason: "ghost_active",
+                                 message: "服务端复核：该任务已不在你名下（已完成/被收回/已改派），停止执行并领下一条。" },
+              dedupe_key: `ghost-close:${id}:${activeId}:${started}` }).catch(() => {});
+        }
+      } else if (since) {
+        await this.st.put(`agent:${id}`, { ...a, ghost_since_ms: 0, ghost_task_id: null, ghost_notified_ms: 0 });
+      }
+    }
+    return { agents: ghosts };
+  }
+
+  /** 幽灵节点名下的 claim：它不可能再执行，过了宽限就退回公共池（保留原定向），
+   *  之后由 failoverStuckNotifications 改派给健康节点。 */
+  private async releaseGhostClaims(now: number) {
+    const grace = this.ghostGraceMs();
+    const agents = [...(await this.st.list<any>({ prefix: "agent:" })).values()];
+    const ghost = new Map<string, string>();
+    for (const a of agents) {
+      const id = String(a.agent_id ?? "");
+      const since = Number(a.ghost_since_ms ?? 0);
+      if (!id || !since || now - since < grace) continue;
+      const activeId = await this.agentGhostActive(a, now);
+      if (activeId) ghost.set(id, activeId);
+    }
+    if (!ghost.size) return { released: 0, agents: 0 };
+    const tasks = await this.listRawTasks();
+    let released = 0;
+    for (const t of tasks) {
+      if (!t || t.state !== "claimed" || !t.owner) continue;
+      const ghostTask = ghost.get(String(t.owner));
+      if (!ghostTask) continue;
+      if (Number(t.pending_submissions ?? 0) > 0) continue;
+      if (now - Number(t.claimed_at ?? t.updated_at ?? now) < grace) continue;
+      const id = String(t.task_id ?? t.id ?? "");
+      const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
+        ...(t.to ? { dispatch_state: "notified", notified_at: now } : {}),
+        release_reason: `owner_ghost_active：节点 ${t.owner} 仍停在已结束任务 ${ghostTask} 上，claim 未在执行，已退回` };
+      await this.st.put(`task:${id}`, draft);
+      await this.append({ project: String((t as any).project ?? this.projectName()),
+        sender: "system", topic: "task", kind: "reclaimed", to: String(t.owner),
+        payload: { task_id: id, prev_owner: t.owner, reason: "owner_ghost_active",
+                   message: "你的 surface 还停在已结束任务上，这单已退回；恢复后重新 claim，或等改派。" },
+        dedupe_key: `ghost-reclaim:${id}:${now}` }).catch(() => {});
+      released++;
+    }
+    return { released, agents: ghost.size };
+  }
+
   /** 卡死节点的可读台账 + 管理侧告警（同一段卡死只报一次）。 */
   private async flagStuckAgents(now: number) {
     const stuck: any[] = [];
@@ -3786,7 +3896,12 @@ export class ProjectRoom implements DurableObject {
     const byId = new Map<string, any>(agents.map((a: any) => [String(a.agent_id ?? ""), a]));
     const tasks = await this.listRawTasks();
     const stuckOwners = new Set<string>();
+    const ghostGrace = this.ghostGraceMs();
     for (const a of agents) if (this.agentStuck(a, now)) stuckOwners.add(String(a.agent_id ?? ""));
+    for (const a of agents) {
+      const since = Number(a.ghost_since_ms ?? 0);
+      if (since && now - since >= ghostGrace) stuckOwners.add(String(a.agent_id ?? ""));
+    }
     if (!stuckOwners.size) return { moved: 0, skipped: "no_stuck_owner" };
 
     const busy = new Set<string>();
@@ -3995,6 +4110,14 @@ export class ProjectRoom implements DurableObject {
       console.warn("orphan claim release failed", e?.message ?? e);
       return { released: 0 };
     });
+    const ghostFlag = await this.flagGhostAgents(now).catch((e: any) => {
+      console.warn("ghost flag failed", e?.message ?? e);
+      return { agents: [] as any[] };
+    });
+    const ghost = await this.releaseGhostClaims(now).catch((e: any) => {
+      console.warn("ghost claim release failed", e?.message ?? e);
+      return { released: 0, agents: 0 };
+    });
     const stuckFlag = await this.flagStuckAgents(now).catch((e: any) => {
       console.warn("stuck flag failed", e?.message ?? e);
       return { stuck: [] as any[] };
@@ -4014,6 +4137,7 @@ export class ProjectRoom implements DurableObject {
     const webhook = await this.flushWebhooks();
     const retry = await this.processRetries();
     return json({ ok: true, reclaimed, dead_owner: deadOwner, orphan,
+                  ghost: { agents: ghostFlag.agents, released: ghost.released },
                   stuck: { agents: stuckFlag.stuck, failover }, stalled,
                   rebalanced: balance, webhook, retry, ...idle });
   }

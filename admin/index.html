@@ -2511,6 +2511,16 @@ function agentRow(a) {
       + `需要重启该节点；名下定向单可在任务页改派。`;
     cells[0].append(" ", badge);
   }
+  if (Number(a.ghost_since_ms ?? 0) > 0) {
+    const badge = document.createElement("span");
+    badge.className = "badge failed";
+    badge.textContent = "幽灵";
+    const forMin = Math.max(1, Math.round((Date.now() - Number(a.ghost_since_ms)) / 60_000));
+    badge.title = `心跳正常，但 surface 自报正在执行 ${decEsc(a.ghost_task_id || a.surface?.active_task_id || "?")}，`
+      + `该任务已不在它名下（已完成/被收回/已改派），已持续 ${forMin} 分钟：`
+      + `客户端会一直停在旧任务上不再领单；名下排队 claim 会被退回并改派。`;
+    cells[0].append(" ", badge);
+  }
   if (Number(a.delivery_health?.consecutive_failures ?? 0) > 0) {
     const badge = document.createElement("span");
     badge.className = "badge failed";
@@ -2545,6 +2555,7 @@ function agentRow(a) {
   const state = String(w.state || "idle");
   cells[2].textContent = a.alive === "alive"
     ? (Number(a.stuck_since_ms ?? 0) > 0 ? "卡死"
+       : Number(a.ghost_since_ms ?? 0) > 0 ? "幽灵"
        : state === "blocked" ? "阻塞" : state === "busy" ? "忙" : state === "idle" ? "空闲" : state)
     : a.alive === "late" ? "迟到" : a.alive === "offline" ? "失联" : "未知";
   cells[3].textContent = a.alive === "alive"

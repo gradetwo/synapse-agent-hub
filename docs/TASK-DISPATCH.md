@@ -417,3 +417,31 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 
 客户端不需要改：它只是在提交时先收到一次任务恢复，随后照常 `submissions`。响应里会带
 `revived_from_blocked=true` 便于回执里注明。
+
+### 11.12 幽灵忙碌：客户端停在已结束的任务上（2026-11-30 追加）
+
+`muse-ext-001` 是最典型的一台：心跳每分钟都来、`surface.state=busy`、
+`surface.active_task_id=T-ISS-MX12SFTK-5599D8-MX12SNDO-ccdb`，但那条任务 11 小时前就被管理侧
+`closed`（`state=done`、`owner=null`）。客户端主循环停在“正在做”的旧上下文里，既不交也不领，
+`surface.queue` 里排着的 `T-FIX-2228`、`T-FIX-1880` 被心跳一直续租，**别人抢不走、自己也做不了**。
+同类还有 `T-FIX-1880`：`dispatch_state=closed`、`to=null` 却仍是 `claimed`——公共池 claim 的
+`dispatch_state` 没有置 `active`，状态自相矛盾。
+
+服务端这轮补四件事：
+
+- **识别**：`agentGhostActive(rec)` = 心跳 <10 分钟 + `surface.active_task_id` 非空
+  + 该任务不是「本人 claimed」。`cron/tick` 里 `flagGhostAgents` 写 `ghost_since_ms/ghost_task_id`，
+  首次发现发 `client_ghost_active` 管理告警，并给该节点补一条 `task.closed`（能泵消息的客户端
+  收到后自己清 active、继续领单）；恢复后自动销账。返回体带 `ghost.agents[]`。
+- **观察期**：正常交卷后 `active_task_id` 还会指向刚 done 的任务几秒，所以首次发现只记 `ghost_since_ms`，
+  超过 `GHOST_NOTICE_MS`（60 秒）才告警/补 `task.closed`，超过 `GHOST_ACTIVE_MS`（默认 10 分钟）才回收 claim。
+- **回收**：`releaseGhostClaims` 对幽灵节点名下 `claimed` 且超过宽限（`GHOST_ACTIVE_MS`，默认 10 分钟）
+  的任务退回 `open`（保留 `to`），写 `release_reason=owner_ghost_active：...`，重新进入改派流程。
+- **改派**：`failoverStuckNotifications` 把幽灵节点视同卡死节点，名下「已通知 ≥10 分钟仍不 claim」
+  的单改派给同类空闲在线节点。
+- **止损**：`dispatchTaskOrQueue` 遇到幽灵节点返回 `dispatch_state=ghost_owner`，不再往死窗口里灌单。
+
+另外 `tasks/claim` 现在无论任务是否有 `to`，都把 `dispatch_state` 置为 `active`，
+公共池认领不再出现「claimed 但 dispatch 已关闭」的矛盾状态。
+
+管理台：agent 行在幽灵态显示红色「幽灵」徽章（悬停给出旧任务 id 与持续分钟数），状态列显示「幽灵」。
