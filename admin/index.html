@@ -2474,6 +2474,7 @@ function agentRow(a) {
   tr.dataset.errors = errCount > 0 ? "1" : "0";
   tr.dataset.sdk = a.sdk_outdated ? "old" : "new";
   tr.dataset.debug = a.debug_enabled ? "1" : "0";
+  tr.dataset.stuck = Number(a.stuck_since_ms ?? 0) > 0 ? "1" : "0";
   tr.dataset.delivery = a.delivery_health?.consecutive_failures > 0 ? "failing"
     : a.delivery_health?.status === "ok" ? "ok" : "unknown";
   tr.dataset.remote = a.remote_control?.auto_forward && a.remote_control.auto_forward !== "inherit"
@@ -2498,6 +2499,16 @@ function agentRow(a) {
     badge.className = "badge released";
     badge.textContent = "投送关";
     badge.title = "最近一次启动未开启窗口/tmux 消息自动投送";
+    cells[0].append(" ", badge);
+  }
+  if (Number(a.stuck_since_ms ?? 0) > 0) {
+    const badge = document.createElement("span");
+    badge.className = "badge failed";
+    badge.textContent = "卡死";
+    const forMin = Math.max(1, Math.round((Date.now() - Number(a.stuck_since_ms)) / 60_000));
+    badge.title = `心跳正常，但 work=${decEsc(w.state || "?")} 而 surface=${decEsc(a.surface?.state || "?")}、`
+      + `active_task_id 为空，已持续 ${forMin} 分钟：客户端主循环卡在投递/执行里，不会再 claim。`
+      + `需要重启该节点；名下定向单可在任务页改派。`;
     cells[0].append(" ", badge);
   }
   if (Number(a.delivery_health?.consecutive_failures ?? 0) > 0) {
@@ -2533,7 +2544,8 @@ function agentRow(a) {
   cells[1].textContent = decEsc(projectName);
   const state = String(w.state || "idle");
   cells[2].textContent = a.alive === "alive"
-    ? (state === "blocked" ? "阻塞" : state === "busy" ? "忙" : state === "idle" ? "空闲" : state)
+    ? (Number(a.stuck_since_ms ?? 0) > 0 ? "卡死"
+       : state === "blocked" ? "阻塞" : state === "busy" ? "忙" : state === "idle" ? "空闲" : state)
     : a.alive === "late" ? "迟到" : a.alive === "offline" ? "失联" : "未知";
   cells[3].textContent = a.alive === "alive"
     ? decEsc(w.phase === "idle" || !w.phase ? (state === "idle" ? "空闲" : (state || "—")) : w.phase)

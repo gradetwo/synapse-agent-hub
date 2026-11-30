@@ -392,6 +392,9 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
   改派给同类（window/tmux）且完全空闲的在线节点，每 tick 最多 3 件；没有空闲节点就返回
   `skipped=no_idle_same_kind`，不倒腾。
 
+管理台：agent 行在卡死时显示红色「卡死」徽章（悬停给出 work/surface 矛盾和已持续分钟数），
+状态列直接显示卡死而不是「忙/空闲」，便于一眼看出哪台需要重启。
+
 客户端侧配套（`sdk/rust`）：`SurfacePump` 的外部投递调用如果超过 `SYNAPSE_STALL_EXIT_S`（默认 900s）
 还没返回，看门狗写 `stall_restart.json`、清 `active_task.json` 并 `exit(75)`，由 supervisor 拉起；
 重启时 `consume_stall_marker` 删掉这条任务的待投递消息，避免“重启即卡在同一条上”。
