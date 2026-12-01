@@ -2457,6 +2457,14 @@ function fmtGb(v) {
   return `${Math.round(n * 10) / 10}G`;
 }
 
+function sdkStateOf(a) {
+  // 三态：未上报 ≠ 旧版。老接口没有 sdk_state 时按 sdk_version/sdk_outdated 回退。
+  if (a?.sdk_state === "unknown" || a?.sdk_state === "outdated" || a?.sdk_state === "current")
+    return a.sdk_state;
+  if (!a?.sdk_version) return "unknown";
+  return a.sdk_outdated ? "outdated" : "current";
+}
+
 function agentRow(a) {
   const w = a.work || {}, l = a.load || {}, dk = primaryDisk(l);
   const disks = Array.isArray(l.disk) ? l.disk : [];
@@ -2475,7 +2483,8 @@ function agentRow(a) {
   tr.dataset.auto = a.launch_summary ? (a.launch_summary.auto === true ? "on" : "off") : "unknown";
   tr.dataset.launch = a.launch_summary ? "1" : "0";
   tr.dataset.errors = errCount > 0 ? "1" : "0";
-  tr.dataset.sdk = a.sdk_outdated ? "old" : "new";
+  const sdkState = sdkStateOf(a);
+  tr.dataset.sdk = sdkState === "outdated" ? "old" : sdkState === "unknown" ? "unknown" : "new";
   tr.dataset.debug = a.debug_enabled ? "1" : "0";
   tr.dataset.stuck = Number(a.stuck_since_ms ?? 0) > 0 ? "1" : "0";
   tr.dataset.delivery = a.delivery_health?.consecutive_failures > 0 ? "failing"
@@ -2490,7 +2499,13 @@ function agentRow(a) {
   const idText = document.createElement("span");
   idText.textContent = decEsc(a.agent_id);
   cells[0].append(idText);
-  if (a.sdk_outdated) {
+  if (sdkState === "unknown") {
+    const badge = document.createElement("span");
+    badge.className = "badge open";
+    badge.textContent = a.sdk_version ? "版本未知" : "版本未上报";
+    badge.title = `当前 SDK ${a.sdk_version ? decEsc(a.sdk_version) : "未上报"}，无法判断新旧；最新 ${decEsc(a.sdk_latest || "未知")}`;
+    cells[0].append(" ", badge);
+  } else if (sdkState === "outdated") {
     const badge = document.createElement("span");
     badge.className = "badge released";
     badge.textContent = "旧版";
@@ -3216,7 +3231,8 @@ async function loadAgents() {
   if (current !== project) return;   // 切项目/切视图后，旧请求只允许静默丢弃
   const rows = (d.agents || []).map((a) => ({ ...a, project: a.project || project }));
   const alive = rows.filter(a => a.alive === "alive").length;
-  const outdated = rows.filter(a => a.sdk_outdated).length;
+  const outdated = rows.filter(a => sdkStateOf(a) === "outdated").length;
+  const sdkUnknown = rows.filter(a => sdkStateOf(a) === "unknown").length;
   const autoOff = rows.filter(a => a.launch_summary && a.launch_summary.auto === false).length;
   const deliveryFailing = rows.filter(a => Number(a.delivery_health?.consecutive_failures ?? 0) > 0).length;
   const withErrors = rows.filter(a => Number(a.error_count ?? 0) > 0).length;
@@ -3237,7 +3253,8 @@ async function loadAgents() {
           (autoOff ? ` · ${autoOff} 投送关` : "") +
           (deliveryFailing ? ` · ${deliveryFailing} 投送异常` : "") +
           (withErrors ? ` · ${withErrors} 有异常` : "") +
-          (outdated ? ` · ${outdated} 个旧版 SDK` : "") + partialNote);
+          (outdated ? ` · ${outdated} 个旧版 SDK` : "") +
+          (sdkUnknown ? ` · ${sdkUnknown} 个版本未上报` : "") + partialNote);
   $("agents").replaceChildren(...(allFailed
     ? [emptyTableRow(10, "名册读取失败，请稍后重试")]
     : rows.length ? rows.map(agentRow) : [emptyTableRow(10, "还没有 agent 接入")]));
@@ -5333,8 +5350,13 @@ function openAgent(id, project, days = detailDays) {
     const role = d.agent?.role || "agent";
     const scopes = scopeList(d.agent?.scopes);
     const live = (window._agents || []).find((a) => a.agent_id === id && (current === "*" || (a.project || current) === current));
-    const sdkNote = live?.sdk_version
-      ? ` · SDK ${live.sdk_version}${live.sdk_outdated ? "（旧版）" : ""}` : "";
+    const liveSdk = live ? sdkStateOf(live) : "";
+    const sdkNote = !live ? ""
+      : liveSdk === "unknown"
+        ? ` · SDK 版本${live.sdk_version ? "未知" : "未上报"}`
+        : live.sdk_version
+          ? ` · SDK ${live.sdk_version}${liveSdk === "outdated" ? "（旧版）" : ""}`
+          : "";
     renderClientLaunch(d.client, d.client_available !== false, live && live.launch_summary);
     renderAgentControl(d.client, live);
     renderAgentDiag(d.client, live, d.client_available !== false);
@@ -5787,6 +5809,7 @@ function bindFilters() {
         { v: "remote:off", label: "远程强制关" },
         { v: "control:pending", label: "控制待应用" },
         { v: "sdk:old", label: "旧版 SDK" },
+        { v: "sdk:unknown", label: "版本未上报" },
       ],
       test: (row, v) => {
         if (v === "all") return true;

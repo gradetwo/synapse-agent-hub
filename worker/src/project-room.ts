@@ -380,7 +380,7 @@ function normalizeLaunch(raw: any, now: number, fallbackVersion: string): any | 
 }
 
 
-/** 取 SDK 版本的核心数字段；无法解析时返回 null（按旧客户端处理）。 */
+/** 取 SDK 版本的核心数字段；无法解析时返回 null（版本未知，不再冒充旧客户端）。 */
 function sdkVersionCore(v: unknown): number[] | null {
   const raw = String(v ?? "").trim().replace(/^v/i, "").split(/[+-]/)[0];
   if (!/^\d+(?:\.\d+)*$/.test(raw)) return null;
@@ -389,17 +389,27 @@ function sdkVersionCore(v: unknown): number[] | null {
   return parts;
 }
 
-/** 客户端版本是否落后于服务端 SDK_VERSION。 */
+/** 客户端版本是否落后于服务端 SDK_VERSION。
+ *  版本缺失/不可解析时返回 false：这是“未知”，不是“旧版”。
+ *  未知版本由 sdk_state="unknown" 单独表达，不能触发升级提醒，避免外部 agent
+ *  刚接入、根本不带 sdk_version 就被误判成旧客户端。 */
 function isSdkOutdated(client: unknown, latest: unknown): boolean {
   const c = sdkVersionCore(client);
   const l = sdkVersionCore(latest);
-  if (!l) return false;
-  if (!c) return true;
+  if (!c || !l) return false;
   for (let i = 0; i < Math.max(c.length, l.length); i++) {
     const a = c[i] ?? 0, b = l[i] ?? 0;
     if (a !== b) return a < b;
   }
   return false;
+}
+
+/** current | outdated | unknown：管理台和心跳都用这一个三态，避免把 null 当旧版。 */
+function sdkVersionState(client: unknown, latest: unknown): "current" | "outdated" | "unknown" {
+  const c = sdkVersionCore(client);
+  const l = sdkVersionCore(latest);
+  if (!c || !l) return "unknown";
+  return isSdkOutdated(client, latest) ? "outdated" : "current";
 }
 
 const msgKey = (n: number) => `msg:${String(n).padStart(10, "0")}`;
@@ -1537,8 +1547,9 @@ export class ProjectRoom implements DurableObject {
     const clientErrors = incomingErrors.length
       ? mergeClientErrors(prev.client_errors, incomingErrors, now)
       : (Array.isArray(prev.client_errors) ? prev.client_errors : []);
-    // 管理员身份不催升级；普通 agent 未上报版本也按旧客户端处理。
-    const outdated = b.role !== "admin" && !!latestVersion && isSdkOutdated(clientVersion, latestVersion);
+    // 管理员身份不催升级；版本缺失是三态里的 unknown，不冒充旧版，也不催升级。
+    const sdkState = sdkVersionState(clientVersion, latestVersion);
+    const outdated = b.role !== "admin" && sdkState === "outdated";
     const rec = {
       agent_id: b.agent_id,
       role: b.role ?? "agent",
@@ -1566,6 +1577,7 @@ export class ProjectRoom implements DurableObject {
       max_active_tasks: prev.max_active_tasks ?? null,
       sdk_version: clientVersion || null,
       sdk_latest: latestVersion || null,
+      sdk_state: sdkState,
       sdk_outdated: outdated,
       last_hb_ms: now,
       last_api_ms: prev.last_api_ms ?? null,
