@@ -2268,7 +2268,7 @@ fn main() {
                      [--min-free-gb N] [--recycle 1] [--dry-run 1]
         查容量 / 按阈值清缓存 / 强制清空所有磁盘回收站；只动临时目录、用户缓存、回收站。
   synapse-agent status | whoami | restore [--backup <file>]\n        status 的 surface_retry 字段显示投递退避/停住现场；retry_halted 非空说明有消息等人工恢复。\n  synapse-agent retry-reset [--seq <n>]\n        清除投递失败的重试账（退避/停住）；WAL 不动，下轮 run 会重新尝试。\n  synapse-agent wait | peek | profile | subs [--mine] | sub-withdraw --submission <id> | get\n  synapse-agent agents | send | broadcast                  # 需 admin token\n  synapse-agent issue --title <t> [--body <s>|--body-file <path>] [--priority low|normal|high|urgent] [--labels <s>] [--self]\n        --self：上报的同时转成 reporter 自己的任务；也可稍后用 issue-take --issue <id> 转换。\n  synapse-agent issue-take --issue <id>                      # reporter 把本人 open Issue 转成自己的任务\n  synapse-agent issues [--status open|closed|merged] [--limit N]  # 需 admin token
-  synapse-agent upgrade [--apply 1] [--platform <tag>]   # 按当前平台选包；默认只检查；升级后首次 run 自动刷新 /ver → /capabilities → /skill\n  init 覆盖已有 config.json 时先写 config.json.bak-<时间>（600）；文档模板值直接拒绝；换 token 需 --force 1。\n\n单机多身份（同一用户同时跑两个 synapse-agent 身份）:\n  所有子命令都可用 --config-dir <路径> 指定状态目录（config.json / cursor.json / run.lock /\n  run.state.json / 本机总线套接字都在该目录下）；也可用环境变量 SYNAPSE_AGENT_DIR 指定。\n  优先级：--config-dir > SYNAPSE_AGENT_DIR > 缺省 ~/.synapse-agent。\n  例：synapse-agent init --config-dir ~/.synapse-agent-2 --endpoint <url> --project <p> --token <t> --agent <id2>\n      synapse-agent run  --config-dir ~/.synapse-agent-2\n  不传覆盖时行为与旧版完全一致；不同目录的实例互不影响，同目录仍只允许一个 run 常驻。\n\n交付（upload/submit 已补齐，deliver 为回合制 agent 一次调用完成）:\n  synapse-agent upload --file <path>                       # 直传 R2，输出 ref\n  synapse-agent submit --kind patch --title <t> --ref <sha>[:<name>] [--ref ...] \\\n                        [--base-sha <sha>] [--repo <owner/repo>] [--checks <json字符串>] [--notes <s>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent deliver --file <path> --kind patch --title <t> [--base-sha <sha>] [--repo <owner/repo>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 0|1]\n        deliver 默认 --next 1：交付成功自动 release 当前任务并领下一件；--next 0 走旧式两步。\n  synapse-agent task-release --task <id> --state done|open|blocked [--reason <s>] [--unblock-when <s>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent task-fail --task <id> --error <s> [--retryable 0|1] [--next 1] [--report-text <s>|--report-file <path>]\n\nLinux/macOS tmux 投递（TUI）:\n  synapse-agent tmux-config --target <session:window.pane>  ★设置默认 pane 并开启（如 %3 或 agent:0.0）\n        tmux-config [--show|--clear] 查看/清除；tmux-config --enable 0 只关开关。\n        tmux-config --verify 0 关闭标记验证：alternate-screen TUI（CodeBuddy/Claude）不回显注入文字，\n                           用 0 改为注入即 ACK，避免标记读不到导致 WAL 每 5 秒重投、同一条消息反复粘贴。\n        也可用环境变量 SYNAPSE_TMUX_TARGET / SYNAPSE_TMUX_FORWARD=1 / SYNAPSE_TMUX_VERIFY=0 临时覆盖。\n  synapse-agent tmux-list                                     # 列出所有 pane，找 TUI 目标\n  synapse-agent tmux-send --target <...> (--text <文字>|--file <文件>|--stdin) [--enter 1] [--verify 1]\n        向 pane 注入文字并回车；--verify 1 用正文里的 [Synapse #seq] 标记验证。\n  synapse-agent run --tmux <target|1|0>                       # 收件后注入配置的 TUI pane，成功才 ACK\n\n本地窗口桥（Windows）:\n  synapse-agent win-config --app <应用名> --conversation <特殊标题标记>\n        ★设置默认目标与会话，写入 config.json（如 win-config --app 豆包 --conversation “◆dou-win-133”）\n        win-config [--show|--clear] 查看/清除默认目标与会话。设置后 win-send/win-read/bridge/run --window 1 自动使用。\n        也可用环境变量 SYNAPSE_WINDOW_APP / SYNAPSE_WINDOW_CONVERSATION 临时覆盖。\n  synapse-agent win-list [--app <应用名>] [--match <标题子串>]\n  synapse-agent uia-dump [--app <应用名>]    # 输出 UIA 控件树，用于排查 composer/输入框定位\n        发现窗口。--app 豆包 会按进程名自动找到豆包窗口（推荐，无需手输标题）。\n  synapse-agent win-send (--app <应用名> | --title <子串>) (--text <文字> | --file <UTF-8文件> | --stdin) [--enter 1] [--verify 1] [--method click|paste|copy|both]\n        向目标窗口发送文字。--app 时自动发现进程与窗口；默认 click=点击输入框再粘贴（对 Electron 豆包最稳，支持中文）。\n        ★发代码 / patch 请用 --file <文件> 或 --stdin（type p.patch | ... --stdin）：整段读 UTF-8，绕开命令行 32767 字符上限与转义。\n        --text / --file / --stdin 三选一（同时给时按此优先级取非空）。\n  synapse-agent win-probe (--app <应用名> | --title <子串>)\n        只读体检：输出会话标题、顶部横幅匹配、侧栏候选、composer 焦点/矩形/长度；不点击、不粘贴。\n  synapse-agent win-raise (--app <应用名> | --title <子串>)\n        只把目标窗口切到前台（不注入文字）：验证前台锁、窗口被遮挡时先抬到最前再投递。\n  synapse-agent win-read (--app <应用名> | --title <子串>) [--diff] [--no-restore]\n        读取目标窗口文本；--diff 输出相对上次的新增行（用于提取“新消息”）。\n  synapse-agent win-bridge --title <子串> --mode in|out [--name <管道名>]\n        把窗口对接到本机消息总线：in=窗口新消息读入总线；out=总线消息写入窗口。\n\n本机消息总线:\n  synapse-agent bus-serve [--name <管道名>]\n        常驻监听命名管道，逐条打印收到的 JSON Lines 消息（供配置程序/agent 读取）。\n  synapse-agent bus-send (--text <文字> | --file <UTF-8文件> | --stdin) [--dir in|out] [--topic <t>] [--sender <s>] [--name <管道名>]\n        向本机消息总线投递一条消息。发长文本同样推荐 --file / --stdin。\n  synapse-agent bridge --title <子串> [--name <管道名>] [--poll 3] [--hub 1|0]\n        一站式桥接：窗口↔总线↔Hub（需已 init）。--hub 1 时窗口新消息会 publish 到 Hub。", env!("CARGO_PKG_VERSION"));
+  synapse-agent upgrade [--apply 1] [--platform <tag>]   # 按当前平台选包；默认只检查；升级后首次 run 自动刷新 /ver → /capabilities → /skill\n  自动升级（run/ws）：启动时检查 /sdk/manifest；同版本按 sha256 识别新构建；升级后用原 config-dir 和原参数重启。SYNAPSE_NO_AUTO_UPGRADE=1 关闭。\n  init 覆盖已有 config.json 时先写 config.json.bak-<时间>（600）；文档模板值直接拒绝；换 token 需 --force 1。\n\n单机多身份（同一用户同时跑两个 synapse-agent 身份）:\n  所有子命令都可用 --config-dir <路径> 指定状态目录（config.json / cursor.json / run.lock /\n  run.state.json / 本机总线套接字都在该目录下）；也可用环境变量 SYNAPSE_AGENT_DIR 指定。\n  优先级：--config-dir > SYNAPSE_AGENT_DIR > 缺省 ~/.synapse-agent。\n  例：synapse-agent init --config-dir ~/.synapse-agent-2 --endpoint <url> --project <p> --token <t> --agent <id2>\n      synapse-agent run  --config-dir ~/.synapse-agent-2\n  不传覆盖时行为与旧版完全一致；不同目录的实例互不影响，同目录仍只允许一个 run 常驻。\n\n交付（upload/submit 已补齐，deliver 为回合制 agent 一次调用完成）:\n  synapse-agent upload --file <path>                       # 直传 R2，输出 ref\n  synapse-agent submit --kind patch --title <t> --ref <sha>[:<name>] [--ref ...] \\\n                        [--base-sha <sha>] [--repo <owner/repo>] [--checks <json字符串>] [--notes <s>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent deliver --file <path> --kind patch --title <t> [--base-sha <sha>] [--repo <owner/repo>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 0|1]\n        deliver 默认 --next 1：交付成功自动 release 当前任务并领下一件；--next 0 走旧式两步。\n  synapse-agent task-release --task <id> --state done|open|blocked [--reason <s>] [--unblock-when <s>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent task-fail --task <id> --error <s> [--retryable 0|1] [--next 1] [--report-text <s>|--report-file <path>]\n\nLinux/macOS tmux 投递（TUI）:\n  synapse-agent tmux-config --target <session:window.pane>  ★设置默认 pane 并开启（如 %3 或 agent:0.0）\n        tmux-config [--show|--clear] 查看/清除；tmux-config --enable 0 只关开关。\n        tmux-config --verify 0 关闭标记验证：alternate-screen TUI（CodeBuddy/Claude）不回显注入文字，\n                           用 0 改为注入即 ACK，避免标记读不到导致 WAL 每 5 秒重投、同一条消息反复粘贴。\n        也可用环境变量 SYNAPSE_TMUX_TARGET / SYNAPSE_TMUX_FORWARD=1 / SYNAPSE_TMUX_VERIFY=0 临时覆盖。\n  synapse-agent tmux-list                                     # 列出所有 pane，找 TUI 目标\n  synapse-agent tmux-send --target <...> (--text <文字>|--file <文件>|--stdin) [--enter 1] [--verify 1]\n        向 pane 注入文字并回车；--verify 1 用正文里的 [Synapse #seq] 标记验证。\n  synapse-agent run --tmux <target|1|0>                       # 收件后注入配置的 TUI pane，成功才 ACK\n\n本地窗口桥（Windows）:\n  synapse-agent win-config --app <应用名> --conversation <特殊标题标记>\n        ★设置默认目标与会话，写入 config.json（如 win-config --app 豆包 --conversation “◆dou-win-133”）\n        win-config [--show|--clear] 查看/清除默认目标与会话。设置后 win-send/win-read/bridge/run --window 1 自动使用。\n        也可用环境变量 SYNAPSE_WINDOW_APP / SYNAPSE_WINDOW_CONVERSATION 临时覆盖。\n  synapse-agent win-list [--app <应用名>] [--match <标题子串>]\n  synapse-agent uia-dump [--app <应用名>]    # 输出 UIA 控件树，用于排查 composer/输入框定位\n        发现窗口。--app 豆包 会按进程名自动找到豆包窗口（推荐，无需手输标题）。\n  synapse-agent win-send (--app <应用名> | --title <子串>) (--text <文字> | --file <UTF-8文件> | --stdin) [--enter 1] [--verify 1] [--method click|paste|copy|both]\n        向目标窗口发送文字。--app 时自动发现进程与窗口；默认 click=点击输入框再粘贴（对 Electron 豆包最稳，支持中文）。\n        ★发代码 / patch 请用 --file <文件> 或 --stdin（type p.patch | ... --stdin）：整段读 UTF-8，绕开命令行 32767 字符上限与转义。\n        --text / --file / --stdin 三选一（同时给时按此优先级取非空）。\n  synapse-agent win-probe (--app <应用名> | --title <子串>)\n        只读体检：输出会话标题、顶部横幅匹配、侧栏候选、composer 焦点/矩形/长度；不点击、不粘贴。\n  synapse-agent win-raise (--app <应用名> | --title <子串>)\n        只把目标窗口切到前台（不注入文字）：验证前台锁、窗口被遮挡时先抬到最前再投递。\n  synapse-agent win-read (--app <应用名> | --title <子串>) [--diff] [--no-restore]\n        读取目标窗口文本；--diff 输出相对上次的新增行（用于提取“新消息”）。\n  synapse-agent win-bridge --title <子串> --mode in|out [--name <管道名>]\n        把窗口对接到本机消息总线：in=窗口新消息读入总线；out=总线消息写入窗口。\n\n本机消息总线:\n  synapse-agent bus-serve [--name <管道名>]\n        常驻监听命名管道，逐条打印收到的 JSON Lines 消息（供配置程序/agent 读取）。\n  synapse-agent bus-send (--text <文字> | --file <UTF-8文件> | --stdin) [--dir in|out] [--topic <t>] [--sender <s>] [--name <管道名>]\n        向本机消息总线投递一条消息。发长文本同样推荐 --file / --stdin。\n  synapse-agent bridge --title <子串> [--name <管道名>] [--poll 3] [--hub 1|0]\n        一站式桥接：窗口↔总线↔Hub（需已 init）。--hub 1 时窗口新消息会 publish 到 Hub。", env!("CARGO_PKG_VERSION"));
         return;
     }
     if argv.iter().any(|a| a == "--version" || a == "-V") {
@@ -2354,6 +2354,20 @@ fn main() {
     } else {
         None
     };
+
+    // 自动升级先于能力发现：新二进制启动后会重新拉 /ver、/capabilities、/skill。
+    // 启动阶段允许直接替换；常驻期间由 watchdog 只在没有未 ACK 消息时做。
+    if matches!(cfg.cmd.as_str(), "run" | "ws") {
+        match auto_upgrade_once(&cfg, &agent, &base, true) {
+            Ok(v) => {
+                if v["update"].as_bool() == Some(true) {
+                    eprintln!("[auto-upgrade] 已准备升级重启");
+                }
+            }
+            Err(e) => eprintln!("[auto-upgrade] 启动检查失败，继续当前版本：{e}"),
+        }
+        spawn_auto_upgrade_watchdog(&cfg, &agent, &base);
+    }
 
     // 能力发现先于收件：升级后的新二进制先读 /ver，按 hash 拉 /capabilities + /skill，
     // 并把结果落到状态目录。失败只提示，不阻塞 run/wait。
@@ -2651,12 +2665,6 @@ fn main() {
                 Ok(man) => {
                     let latest = man["version"].as_str().unwrap_or("").to_string();
                     let mine = env!("CARGO_PKG_VERSION").to_string();
-                    let upd = latest != mine;
-                    if !upd {
-                        println!("{}", json!({"current": mine, "latest": latest, "update": false,
-                                              "platforms": tags}));
-                        return;
-                    }
                     // 旧实现直接取 binaries[0]，Windows/macOS/arm64 会拿到 Linux x64 包。
                     // 这里按当前 OS/ARCH（以及 Linux libc）选，找不到就不升级。
                     let chosen = find_manifest_binary(&man, &tags);
@@ -2684,16 +2692,29 @@ fn main() {
                         eprintln!("manifest 缺少有效 sha256（长度须 64 且为 hex）；拒绝升级");
                         std::process::exit(3);
                     }
-                    if check_only {
-                        println!("{}", json!({"current": mine, "latest": latest, "update": true,
-                                              "platform": platform, "url": url, "sha256": sha,
-                                              "hint": "加 --apply 1 才会真正替换二进制"}));
-                        return;
-                    }
+                    // 同版本重建也要能识别：看 manifest sha 与当前 exe 实际 sha。
                     let current = match std::env::current_exe() {
                         Ok(p) => p,
                         Err(e) => { eprintln!("取当前可执行文件路径失败：{e}"); std::process::exit(1); }
                     };
+                    let (cur_sha, _) = match sha256_file(&current.to_string_lossy()) {
+                        Ok(v) => v,
+                        Err(e) => { eprintln!("计算当前可执行文件 sha256 失败：{e}"); std::process::exit(1); }
+                    };
+                    let decision = auto_upgrade_decision(&latest, &mine, &sha, &cur_sha);
+                    if decision["update"].as_bool() != Some(true) {
+                        println!("{}", json!({"current": mine, "latest": latest, "update": false,
+                                              "reason": decision["reason"].clone(),
+                                              "sha256": cur_sha, "platforms": tags}));
+                        return;
+                    }
+                    if check_only {
+                        println!("{}", json!({"current": mine, "latest": latest, "update": true,
+                                              "reason": decision["reason"].clone(),
+                                              "platform": platform, "url": url, "sha256": sha,
+                                              "hint": "加 --apply 1 才会真正替换二进制"}));
+                        return;
+                    }
                     let tmp = format!("{}.new", current.display());
                     match admin_bytes_public(&agent, &base, &url) {
                         Ok(b) => {
@@ -3596,6 +3617,398 @@ fn admin_bytes_public(agent: &Agent, base: &str, path: &str) -> Result<Vec<u8>, 
     r.into_reader().read_to_end(&mut buf).map_err(|e| format!("{e}"))?;
     Ok(buf)
 }
+
+// ── 客户端自动升级：/sdk/manifest → 下载校验 → 替换 → 用原参数重启 ─────
+//
+// 旧版 upgrade 只在人工执行时工作；Windows 上还会因为运行中的 exe 被锁而退出 6，
+// 让 agent 自己停进程、再手工用 install.ps1 覆盖。这里把这条路径补成客户端自愈：
+//   * run/ws 启动时检查一次；常驻期间每 30 分钟再检查，且只在没有未 ACK 消息时替换；
+//   * 既看版本号，也比 manifest 的 sha256（同版本重建也能升级）；
+//   * 只接受本站 /dl/ 且 sha256 完整的包；
+//   * Windows 写一个 detached PowerShell helper：等旧 PID 退出 → 停/起自启任务 →
+//     覆盖 exe → 用原 config-dir 和原参数重启；Unix 直接 rename + exec。
+// 手工 `upgrade --apply 1` 仍只负责下载/替换，不自动重启；自动重启只发生在常驻 run/ws。
+const AUTO_UPGRADE_STATE_FILE: &str = "auto-upgrade.json";
+const AUTO_UPGRADE_CHECK_MS: u64 = 30 * 60 * 1000;
+const AUTO_UPGRADE_MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTO_UPGRADE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const AUTO_UPGRADE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+fn auto_upgrade_get_json(agent: &Agent, base: &str, path: &str) -> Result<Value, String> {
+    agent.get(&format!("{}{}", base, path))
+        .timeout(AUTO_UPGRADE_MANIFEST_TIMEOUT)
+        .call()
+        .map_err(|e| format!("{e}"))
+        .and_then(|r| r.into_json::<Value>().map_err(|e| format!("{e}")))
+}
+
+fn auto_upgrade_bytes(agent: &Agent, base: &str, path: &str) -> Result<Vec<u8>, String> {
+    let r = agent.get(&format!("{}{}", base, path))
+        .timeout(AUTO_UPGRADE_DOWNLOAD_TIMEOUT)
+        .call()
+        .map_err(|e| format!("{e}"))?;
+    let mut buf: Vec<u8> = Vec::new();
+    r.into_reader().take(AUTO_UPGRADE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut buf).map_err(|e| format!("{e}"))?;
+    if buf.len() > AUTO_UPGRADE_MAX_BYTES {
+        return Err(format!("下载包超过上限 {} 字节", AUTO_UPGRADE_MAX_BYTES));
+    }
+    Ok(buf)
+}
+
+fn auto_upgrade_enabled() -> bool {
+    for k in ["SYNAPSE_NO_AUTO_UPGRADE", "YANSHI_NO_AUTO_UPGRADE"] {
+        if std::env::var(k).ok().map(|v| cfg_truthy(&v)).unwrap_or(false) {
+            return false;
+        }
+    }
+    for k in ["SYNAPSE_AUTO_UPGRADE", "YANSHI_AUTO_UPGRADE"] {
+        if std::env::var(k).ok().map(|v| cfg_falsey(&v)).unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
+fn auto_upgrade_state_path(cfg: &Cfg) -> PathBuf {
+    cfg.dir.join(AUTO_UPGRADE_STATE_FILE)
+}
+
+fn auto_upgrade_due(cfg: &Cfg) -> bool {
+    if std::env::var("SYNAPSE_FORCE_UPGRADE")
+        .ok().map(|v| cfg_truthy(&v)).unwrap_or(false)
+    {
+        return true;
+    }
+    let st = read_json_file(&auto_upgrade_state_path(cfg));
+    let last = st["last_check_ms"].as_u64().unwrap_or(0);
+    last == 0 || (now_ms() as u64).saturating_sub(last) >= AUTO_UPGRADE_CHECK_MS
+}
+
+fn auto_upgrade_record(cfg: &Cfg, patch: Value) {
+    let path = auto_upgrade_state_path(cfg);
+    let mut st = read_json_file(&path);
+    if !st.is_object() {
+        st = json!({});
+    }
+    if let (Some(dst), Some(src)) = (st.as_object_mut(), patch.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    st["updated_at"] = json!(now_ms());
+    atomic_write(&path, serde_json::to_vec_pretty(&st).unwrap_or_default().as_slice());
+}
+
+fn parse_version(v: &str) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    // 允许 `v0.6.1`、`0.6.1-beta`、`0.6.1+build` 等常见写法；预发布/构建后缀不参与比较。
+    let base = v.trim().trim_start_matches('v');
+    let base = base.split(['-', '+']).next().unwrap_or(base);
+    for part in base.split('.') {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() { return None; }
+        out.push(digits.parse::<u64>().ok()?);
+    }
+    // 0.6.1 与 0.6.1.0 视为同一版；否则同版本重建会被误判为更高版本。
+    while out.len() > 1 && out.last() == Some(&0) { out.pop(); }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn version_cmp(latest: &str, mine: &str) -> Option<std::cmp::Ordering> {
+    Some(parse_version(latest)?.cmp(&parse_version(mine)?))
+}
+
+/// 只在 manifest 版本确实更高时自动升级；同版本由 sha256 差异决定。
+#[cfg(test)]
+fn version_gt(latest: &str, mine: &str) -> bool {
+    matches!(version_cmp(latest, mine), Some(std::cmp::Ordering::Greater))
+}
+
+/// 自动升级判定是纯函数，便于单测；真正下载/替换只发生在 update=true 时。
+fn auto_upgrade_decision(latest: &str, mine: &str,
+                         manifest_sha: &str, current_sha: &str) -> Value {
+    match version_cmp(latest, mine) {
+        Some(std::cmp::Ordering::Greater) => {
+            json!({"update": true, "reason": "version"})
+        }
+        Some(std::cmp::Ordering::Equal) => {
+            if manifest_sha.eq_ignore_ascii_case(current_sha) {
+                json!({"update": false, "reason": "same_version_same_hash"})
+            } else {
+                json!({"update": true, "reason": "same_version_new_hash"})
+            }
+        }
+        Some(std::cmp::Ordering::Less) => {
+            json!({"update": false, "reason": "server_older"})
+        }
+        // manifest 版本无法解析时 fail-closed，避免把未知版本当成“更新”装上去。
+        None => json!({"update": false, "reason": "unparsable_version"}),
+    }
+}
+
+fn auto_task_name(agent_id: &str) -> String {
+    let clean: String = agent_id.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    format!("synapse-agent-{}", if clean.is_empty() { "default".to_string() } else { clean })
+}
+
+/// 重启参数：保留原命令行，但去掉明文 token；token 从原 config.json 读取。
+/// 这样 helper 落盘的文件不会多存一份凭据。
+fn strip_token_args(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for a in raw {
+        if skip { skip = false; continue; }
+        if a == "--token" { skip = true; continue; }
+        if a.starts_with("--token=") { continue; }
+        out.push(a);
+    }
+    out
+}
+
+fn auto_restart_args() -> Vec<String> {
+    strip_token_args(std::env::args().skip(1).collect())
+}
+
+fn auto_upgrade_safe(cfg: &Cfg) -> bool {
+    // active_task 是跨重启保留的派单锁，新进程启动后会重新读回；
+    // 真正可能丢投递的是未 ACK 的 WAL，因此这里只拦 WAL 非空。
+    // 旧版把 active_task 也当成禁区，卡在旧任务上的节点会永远等不到升级。
+    journal_load(&cfg.dir).is_empty()
+}
+
+/// 检查并执行一次自动升级。返回的是“已检查/无更新/已延后”的可读结果；
+/// 真正替换成功时 Windows/Unix 都会退出当前进程（Windows 交给 helper，Unix 直接 exec）。
+fn auto_upgrade_step(cfg: &Cfg, agent: &Agent, base: &str,
+                     allow_busy: bool) -> Result<Value, String> {
+    let now = now_ms() as u64;
+    auto_upgrade_record(cfg, json!({"last_check_ms": now, "last_error": null}));
+
+    if !allow_busy && !auto_upgrade_safe(cfg) {
+        return Ok(json!({"checked": true, "update": false, "deferred": "busy"}));
+    }
+
+    let tags = upgrade_platform_tags("");
+    if tags.is_empty() {
+        return Err(format!("当前平台不支持自动升级（{} / {}）",
+                           std::env::consts::OS, std::env::consts::ARCH));
+    }
+    let man = auto_upgrade_get_json(agent, base, "/sdk/manifest")?;
+    let latest = man["version"].as_str().unwrap_or("").trim().to_string();
+    if latest.is_empty() {
+        return Err("/sdk/manifest 缺少 version".into());
+    }
+    let mine = env!("CARGO_PKG_VERSION").to_string();
+    let chosen = find_manifest_binary(&man, &tags)
+        .ok_or_else(|| format!("manifest 没有当前平台包（需要 {}）", tags.join(" / ")))?;
+    let platform = chosen["platform"].as_str().unwrap_or("").to_string();
+    let url = chosen["url"].as_str().unwrap_or("").to_string();
+    if !url.starts_with("/dl/") {
+        return Err(format!("manifest 下载地址不是本站 /dl/：{url}"));
+    }
+    let sha = chosen["sha256"].as_str().unwrap_or("").trim().to_string();
+    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("manifest 缺少有效 sha256（长度须 64 且为 hex）".into());
+    }
+    let current = std::env::current_exe()
+        .map_err(|e| format!("取当前可执行文件路径失败：{e}"))?;
+    let current_text = current.to_string_lossy().to_string();
+    let (cur_sha, _) = sha256_file(&current_text)?;
+    let decision = auto_upgrade_decision(&latest, &mine, &sha, &cur_sha);
+    if decision["update"].as_bool() != Some(true) {
+        return Ok(json!({
+            "checked": true, "update": false, "current": mine, "latest": latest,
+            "sha256": cur_sha, "reason": decision["reason"].clone(),
+        }));
+    }
+
+    // 下载前再确认一次；自动升级不能把正在投递的消息杀掉。
+    if !allow_busy && !auto_upgrade_safe(cfg) {
+        return Ok(json!({"checked": true, "update": false, "deferred": "busy"}));
+    }
+    let tmp = format!("{}.new", current_text);
+    let bytes = auto_upgrade_bytes(agent, base, &url)?;
+    if let Err(e) = fs::write(&tmp, &bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写新二进制失败：{e}"));
+    }
+    let got = match sha256_file(&tmp) {
+        Ok((h, _)) => h,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("读新二进制失败：{e}"));
+        }
+    };
+    if !got.eq_ignore_ascii_case(&sha) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("新二进制 sha256 不匹配：期望 {sha}，实际 {got}"));
+    }
+
+    #[cfg(unix)]
+    {
+        if let Err(e) = apply_upgrade_mode(&tmp, &current) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("设置新二进制权限失败：{e}"));
+        }
+        if let Err(e) = fs::rename(&tmp, &current) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("替换二进制失败：{e}"));
+        }
+        let _ = ensure_executable(&current);
+        // 只有确实替换成功后才写 pending；失败路径不再留下会误导下次启动的标记。
+        mark_upgrade_pending(cfg, &mine, &latest, &platform);
+        eprintln!("[auto-upgrade] {} -> {}（{}），exec 原参数重启", mine, latest, platform);
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&current)
+            .args(auto_restart_args()).exec();
+        eprintln!("[auto-upgrade] exec 失败：{err}；交给 supervisor 拉起");
+        std::process::exit(75);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // 相对 --config-dir 会被 helper 的 PowerShell 工作目录改变；这里统一成绝对路径。
+        let state_dir = fs::canonicalize(&cfg.dir).unwrap_or_else(|_| cfg.dir.clone());
+        let state_path = state_dir.join("upgrade-restart.json");
+        let script_path = state_dir.join("upgrade-restart.ps1");
+        let log_path = state_dir.join("upgrade-restart.log");
+        let state = json!({
+            "pid": std::process::id(),
+            "target": current_text,
+            "new": tmp,
+            "args": auto_restart_args(),
+            "task": auto_task_name(&cfg.agent_id),
+            "log": log_path.to_string_lossy(),
+            "from": mine,
+            "to": latest,
+            "platform": platform,
+            "sha256": sha,
+        });
+        atomic_write(&state_path,
+                     serde_json::to_vec_pretty(&state).unwrap_or_default().as_slice());
+        atomic_write(&script_path, WINDOWS_RESTART_SCRIPT.as_bytes());
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                  "-File", &script_path.to_string_lossy()]);
+        // 不占控制台，也不继承当前窗口；父进程退出后 helper 继续跑。
+        cmd.creation_flags(0x08000000 | 0x00000008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+        match cmd.spawn() {
+            Ok(_) => {
+                // helper 已脱离父进程；先写 pending 再退出，确保新进程启动后重拉 discovery。
+                mark_upgrade_pending(cfg, &mine, &latest, &platform);
+                eprintln!("[auto-upgrade] {} -> {}（{}），已交给 Windows helper 重启",
+                          mine, latest, platform);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("启动升级 helper 失败：{e}"));
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = fs::remove_file(&tmp);
+        Err("当前平台不支持自动替换；请用安装脚本升级".into())
+    }
+}
+
+fn auto_upgrade_once(cfg: &Cfg, agent: &Agent, base: &str,
+                     allow_busy: bool) -> Result<Value, String> {
+    if !auto_upgrade_enabled() || !matches!(cfg.cmd.as_str(), "run" | "ws") {
+        return Ok(json!({"checked": false, "reason": "disabled"}));
+    }
+    if !auto_upgrade_due(cfg) {
+        return Ok(json!({"checked": false, "reason": "cooldown"}));
+    }
+    let out = auto_upgrade_step(cfg, agent, base, allow_busy);
+    match &out {
+        Ok(v) => auto_upgrade_record(cfg, json!({"last_result": v, "last_error": null})),
+        Err(e) => auto_upgrade_record(cfg, json!({"last_error": e, "last_result": null})),
+    }
+    out
+}
+
+/// 常驻期间的检查：只有没有未 ACK 消息（WAL 为空）时才允许替换。
+/// 首次检查在启动路径完成；线程只负责长时间不重启的节点。
+fn spawn_auto_upgrade_watchdog(cfg: &Cfg, agent: &Agent, base: &str) {
+    if !auto_upgrade_enabled() { return; }
+    let cfg = cfg.clone_lite();
+    let agent = agent.clone();
+    let base = base.to_string();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(30 * 60));
+        loop {
+            if auto_upgrade_safe(&cfg) {
+                match auto_upgrade_once(&cfg, &agent, &base, false) {
+                    Ok(v) => {
+                        if v["update"].as_bool() == Some(true) {
+                            eprintln!("[auto-upgrade] 已触发自动升级重启");
+                        }
+                    }
+                    Err(e) => eprintln!("[auto-upgrade] 检查失败，继续当前版本：{e}"),
+                }
+            }
+            thread::sleep(Duration::from_secs(30 * 60));
+        }
+    });
+}
+
+#[cfg(windows)]
+const WINDOWS_RESTART_SCRIPT: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
+$statePath = Join-Path (Split-Path -Parent $PSCommandPath) 'upgrade-restart.json'
+$state = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+$log = [string]$state.log
+function Write-UpgradeLog([string]$msg) {
+  try { Add-Content -LiteralPath $log -Value ("[{0}] {1}" -f (Get-Date).ToString('o'), $msg) -Encoding UTF8 } catch {}
+}
+Write-UpgradeLog ("wait pid={0} target={1}" -f $state.pid, $state.target)
+for ($i = 0; $i -lt 120; $i++) {
+  if (-not (Get-Process -Id ([int]$state.pid) -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Seconds 1
+}
+$task = [string]$state.task
+$taskExists = $false
+if ($task) {
+  schtasks /Query /TN $task *> $null
+  if ($LASTEXITCODE -eq 0) {
+    $taskExists = $true
+    schtasks /End /TN $task *> $null
+  }
+}
+$copied = $false
+for ($i = 0; $i -lt 60; $i++) {
+  try {
+    Copy-Item -LiteralPath ([string]$state.new) -Destination ([string]$state.target) -Force -ErrorAction Stop
+    $copied = $true
+    break
+  } catch { Start-Sleep -Seconds 1 }
+}
+if (-not $copied) {
+  Write-UpgradeLog 'copy failed; old binary kept'
+  if ($taskExists) { schtasks /Run /TN $task *> $null }
+  exit 1
+}
+Remove-Item -LiteralPath ([string]$state.new) -Force
+if ($taskExists) {
+  schtasks /Run /TN $task *> $null
+  if ($LASTEXITCODE -eq 0) { Write-UpgradeLog 'restarted via task'; exit 0 }
+  Write-UpgradeLog 'task /Run failed; fallback direct start'
+}
+$args = @($state.args | ForEach-Object { [string]$_ })
+$quoted = @()
+foreach ($a in $args) {
+  if ($a -match '[\s"]') { $quoted += ('"' + ($a -replace '"','\"') + '"') } else { $quoted += $a }
+}
+$argLine = $quoted -join ' '
+Start-Process -FilePath ([string]$state.target) -ArgumentList $argLine -WindowStyle Hidden
+Write-UpgradeLog 'started directly'
+exit 0
+"#;
 
 // ── 客户端能力发现：/ver → /capabilities → /skill ───────────────
 // 升级二进制本身不会让 agent 知道服务端新增了什么。这里在 run/init 首次启动
@@ -5872,6 +6285,62 @@ mod manifest_tests {
     fn explicit_override_is_single_tag() {
         let tags = upgrade_platform_tags("linux-x86_64-gnu");
         assert_eq!(tags, vec!["linux-x86_64-gnu".to_string()]);
+    }
+
+    #[test]
+    fn auto_upgrade_version_compare_is_numeric() {
+        assert!(version_gt("0.6.2", "0.6.1"));
+        assert!(version_gt("0.7.0", "0.6.99"));
+        assert!(!version_gt("0.6.1", "0.6.1"));
+        assert!(!version_gt("0.6.0", "0.6.1"));
+        assert!(version_gt("0.6.10", "0.6.9"));
+        assert!(!version_gt("0.6.1.0", "0.6.1"));
+        assert!(!version_gt("0.6.1-beta", "0.6.1"));
+        assert!(!version_gt("0.6.1-rc.1", "0.6.1"));
+        assert!(!version_gt("garbage", "0.6.1"));
+    }
+
+    #[test]
+    fn auto_upgrade_decision_prefers_newer_and_detects_rebuild() {
+        let d = auto_upgrade_decision("0.6.2", "0.6.1", "a", "b");
+        assert_eq!(d["update"].as_bool(), Some(true));
+        assert_eq!(d["reason"].as_str(), Some("version"));
+
+        let d = auto_upgrade_decision("0.6.1", "0.6.1", "aa", "AA");
+        assert_eq!(d["update"].as_bool(), Some(false));
+        assert_eq!(d["reason"].as_str(), Some("same_version_same_hash"));
+
+        let d = auto_upgrade_decision("0.6.1", "0.6.1", "new", "old");
+        assert_eq!(d["update"].as_bool(), Some(true));
+        assert_eq!(d["reason"].as_str(), Some("same_version_new_hash"));
+
+        let d = auto_upgrade_decision("0.6.0", "0.6.1", "new", "old");
+        assert_eq!(d["update"].as_bool(), Some(false));
+        assert_eq!(d["reason"].as_str(), Some("server_older"));
+
+        let d = auto_upgrade_decision("not-a-version", "0.6.1", "new", "old");
+        assert_eq!(d["update"].as_bool(), Some(false));
+        assert_eq!(d["reason"].as_str(), Some("unparsable_version"));
+    }
+
+    #[test]
+    fn auto_upgrade_task_name_is_sanitized() {
+        assert_eq!(auto_task_name("dou-win-133"), "synapse-agent-dou-win-133");
+        assert_eq!(auto_task_name("a/b c"), "synapse-agent-a-b-c");
+        assert_eq!(auto_task_name(""), "synapse-agent-default");
+    }
+
+    #[test]
+    fn auto_upgrade_restart_args_drop_plaintext_token() {
+        let got = strip_token_args(vec![
+            "run".into(), "--config-dir".into(), "/tmp/a".into(),
+            "--token".into(), "secret".into(), "--window".into(), "1".into(),
+        ]);
+        assert_eq!(got, vec!["run", "--config-dir", "/tmp/a", "--window", "1"]);
+        let got = strip_token_args(vec![
+            "run".into(), "--token=secret".into(), "--config-dir=/tmp/a".into(),
+        ]);
+        assert_eq!(got, vec!["run", "--config-dir=/tmp/a"]);
     }
 }
 
