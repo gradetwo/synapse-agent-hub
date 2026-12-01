@@ -1,0 +1,54 @@
+name: deploy-worker
+
+# push 到 main 且只改 Worker / 管理台 / 部署配置时，自动部署 Cloudflare Worker。
+# 只发布二进制不会触发这里；二进制走 release.yml 的 tag 工作流。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - "admin/**"
+      - "wrangler.toml"
+      - "VERSION"
+      - "scripts/ci/deploy-worker.sh"
+      - "scripts/ci/check-version.sh"
+      - ".github/workflows/deploy-worker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy Cloudflare Worker
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Require deployment secrets
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          [ -n "$CF_TOKEN" ] || { echo "::error::缺少 secrets.CLOUDFLARE_API_TOKEN"; exit 1; }
+          [ -n "$CF_ACCOUNT" ] || { echo "::error::缺少 secrets.CLOUDFLARE_ACCOUNT_ID"; exit 1; }
+
+      - name: Version consistency
+        run: ./scripts/ci/check-version.sh
+
+      - name: Deploy and verify
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SYNAPSE_ENDPOINT: ${{ vars.SYNAPSE_ENDPOINT || 'https://synapse.wangda.today' }}
+        run: ./scripts/ci/deploy-worker.sh

@@ -1,0 +1,52 @@
+name = "agent-hub"
+main = "worker/src/worker.ts"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+# 自定义域名（需要在账号下有 wangda.today 这个 zone）
+routes = [
+  { pattern = "synapse.wangda.today", custom_domain = true }
+]
+
+# 每项目一个 Durable Object（单线程 ⇒ 递增 seq + 免锁 CAS）
+[[durable_objects.bindings]]
+name = "PROJECT_ROOM"
+class_name = "ProjectRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ProjectRoom"]
+
+# 共享层：项目注册表 / 令牌 / 历史采样 / 交付索引
+[[d1_databases]]
+binding = "DB"
+database_name = "agent_hub"
+database_id = "b84eb2a5-9f84-4f88-9b82-59760a7b2c2e"
+
+# 共享对象存储：p/{project}/artifacts/{sha256}
+[[r2_buckets]]
+binding = "BLOBS"
+bucket_name = "agent-artifacts"
+
+# 每分钟：回收过期租约、催未确认广播、算滞后
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+# Cloudflare Access（在 Zero Trust 面板建应用后填这两个值；留空则用 cookie 网关）
+CF_ACCESS_TEAM_DOMAIN = "bigbangbang.cloudflareaccess.com"
+CF_ACCESS_AUD = "7352439c0ab8c7c97bb318b25441e5a98100984498a78f5c1d826b28cf9a5130"
+# 管理台第二道门：只有这些 Access 邮箱能直接进入；逗号分隔。留空则不做额外限制。
+ADMIN_EMAILS = "gradetwo@gmail.com"
+HEARTBEAT_PERIOD_S = "60"
+HEARTBEAT_LATE_S = "300"
+HEARTBEAT_OFFLINE_S = "600"
+LEASE_TTL_S = "43200"
+MAX_SUBMISSION_MB = "100"
+# S2：交付 base 提交/合入提交的远端存在性检查；留空则只做 patch 结构校验。
+GITHUB_REPO = "gradetwo/synapse-agent-hub"
+
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = true

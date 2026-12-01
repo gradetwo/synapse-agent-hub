@@ -1,0 +1,73 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - "admin/**"
+      - "sdk/rust/**"
+      - "scripts/**"
+      - "wrangler.toml"
+      - "VERSION"
+      - ".github/workflows/ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  worker:
+    name: worker dry-run
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Version consistency
+        run: ./scripts/ci/check-version.sh
+      - name: Worker dry-run
+        run: |
+          npx -y wrangler@4 deploy --dry-run --config wrangler.toml \
+            --outdir /tmp/synapse-worker-dry
+      - name: Dry-run output
+        run: |
+          find /tmp/synapse-worker-dry -maxdepth 1 -type f -print | sort
+          test -n "$(find /tmp/synapse-worker-dry -maxdepth 1 -type f -print -quit)"
+
+  rust:
+    name: rust check + tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sdk/rust -> target
+      - name: cargo test
+        working-directory: sdk/rust
+        run: cargo test --locked --bin synapse-agent
+
+  scripts:
+    name: shell + schema smoke
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash syntax
+        run: |
+          set -e
+          for f in scripts/*.sh scripts/ci/*.sh; do
+            [ -f "$f" ] || continue
+            bash -n "$f"
+            echo "ok $f"
+          done
+      - name: python syntax
+        run: python3 -m py_compile scripts/schema-smoke.py

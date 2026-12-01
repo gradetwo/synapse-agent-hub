@@ -105,8 +105,8 @@ sha256sum dist/synapse-agent-x86_64-linux-musl
 
 | 目标 | 构建 |
 |---|---|
-| macOS Intel | `rustup target add x86_64-apple-darwin`，在 macOS 上 `cargo build --release --target x86_64-apple-darwin`；日常由 `.github/workflows/release-macos.yml` 在 `macos-13` 上产出并发布 |
-| macOS Apple Silicon | `rustup target add aarch64-apple-darwin`，在 `macos-14` 上构建；同一条工作流负责 strip + ad-hoc 签名 + 上传 R2 |
+| macOS Intel | `rustup target add x86_64-apple-darwin`，在 `macos-15-intel` 上 `cargo build --release --target x86_64-apple-darwin`；由 `.github/workflows/release.yml` 统一发布 |
+| macOS Apple Silicon | `rustup target add aarch64-apple-darwin`，在 `macos-14` 上构建；同一个 release 工作流负责 strip + ad-hoc 签名 + 上传 R2 |
 | Linux arm64 | `rustup target add aarch64-unknown-linux-musl`，准备 aarch64 交叉工具链后构建 |
 | Windows x64 | 安装 MSVC Build Tools + Rust target `x86_64-pc-windows-msvc`，在 Windows 上构建 |
 
@@ -117,21 +117,22 @@ Apple 的链接器和 SDK 不能跨平台分发，所以 **macOS 产物只能在
 找不到——不要在这条路上耗时间。正式通道是 GitHub Actions：
 
 ```bash
-# 手工触发（仓库 → Actions → release-macos → Run workflow），或者打 tag 自动跑
-git tag v0.6.0 && git push origin v0.6.0
+# 手工触发（仓库 → Actions → release → Run workflow，选 tag），或者打 tag 自动跑
+git tag v0.6.2 && git push origin v0.6.2
 ```
 
-工作流内容（`.github/workflows/release-macos.yml`）：
+工作流内容（`.github/workflows/release.yml`）：
 
-1. `macos-14` 编 `aarch64-apple-darwin`，`macos-13` 编 `x86_64-apple-darwin`，各自原生编译；
-2. `strip -x` 后 `codesign --force --sign -` 重新做 ad-hoc 签名（**strip 会破坏链接器的签名，
-   Apple Silicon 上无有效签名会被内核直接杀掉**），再 `codesign --verify --strict`；
-3. 生成 `dist/<name>` 与 `dist/<name>.sha256`，跑一次 `--help` 冒烟；
-4. `wrangler r2 object put` 上传 `bin/<name>` + `bin/<name>.sha256`；
-5. 回读 `HEAD /dl/<name>` 必须 200，且 `/sdk/manifest` 里出现该文件名，否则 job 失败。
+1. `ubuntu-22.04` 构建 Linux x64/arm64 的 musl + gnu 四套；arm64 用 `cross`；
+2. `windows-2022` 原生构建 Windows x64 MSVC；
+3. `macos-14` 编 `aarch64-apple-darwin`，`macos-15-intel` 编 `x86_64-apple-darwin`，各自原生编译；
+4. macOS 产物 `strip -x` 后 `codesign --force --sign -` 重新做 ad-hoc 签名
+   （**strip 会破坏链接器的签名，Apple Silicon 上无有效签名会被内核直接杀掉**），再 `codesign --verify --strict`；
+5. 生成 `dist/<name>` 与 `dist/<name>.sha256`，再上传 R2、部署 Worker、回读 `/ver`、`/dl` 和 `/sdk/manifest`；
+6. 创建 GitHub Release 并附上全部二进制与 `SHA256SUMS`。
 
-需要的仓库配置：`secrets.CLOUDFLARE_API_TOKEN`（R2 写）、`secrets.CLOUDFLARE_ACCOUNT_ID`；
-可选 `vars.SYNAPSE_ENDPOINT`、`vars.R2_BUCKET`。没配 token 时只产出 workflow artifact，不碰线上。
+需要的仓库配置：`secrets.CLOUDFLARE_API_TOKEN`（Workers/R2/路由写）、`secrets.CLOUDFLARE_ACCOUNT_ID`；
+可选 `vars.SYNAPSE_ENDPOINT`、`vars.R2_BUCKET`。完整说明见 [`docs/CI-CD.md`](./docs/CI-CD.md)。
 
 在 macOS 本机手工出一份也可以：
 
@@ -199,7 +200,7 @@ curl -fsSL https://synapse.wangda.today/dl/BUILD.txt
 
 `/dl` 应该出现：`install.sh`、`install.ps1`、Linux x64/ARM64（musl + glibc）二进制及 `.sha256`、
 Windows exe 及 `.sha256`、**macOS arm64/x64 二进制及 `.sha256`**、图标、`BUILD.txt`。
-macOS 两套由 `.github/workflows/release-macos.yml` 发布，不要手工上传未签名的产物。
+macOS 两套由 `.github/workflows/release.yml` 统一发布，不要手工上传未签名的产物。
 不要再上传 `yanshi-agent-*` 或旧 `/install*` wrapper。
 
 ## 6. 版本号位置

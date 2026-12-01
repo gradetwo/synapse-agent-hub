@@ -39,6 +39,17 @@ const GHOST_NOTICE_MS = 60_000;
 const BLOCKED_STALE_MS = 72 * 3600_000;
 const BLOCKED_ALERT_EVERY_MS = 7 * 86400_000;
 const RECLAIM_SCAN_MAX = 60;
+// 长占单：前 3 次只 ping；超过 8 小时仍无进展时，二次 claim（节点正在跑别的单）
+// 直接退回公共池，active claim 则升级为管理侧最终告警。避免“ping 满 3 次后永远沉默”。
+const STALLED_FINAL_MS = 8 * 3600_000;
+// 卡死节点告警升级：首次 client_stuck 后每 30 分钟最多再提醒 3 次，避免一次性告警被刷走。
+const STUCK_ESCALATE_MS = 30 * 60_000;
+const STUCK_ESCALATE_MAX = 3;
+// 建单去重：同一 title/body/issue 的活跃任务只保留一条；
+// 管理员确实要重复建单时显式传 allow_duplicate=true（或 dedupe=false）。
+const TASK_DEDUPE_ACTIVE_STATES = ["open", "claimed", "blocked"];
+// 历史重复清理只合并同一批建单（30 分钟桶），避免把不同日期、同正文的周期性任务误关。
+const TASK_DEDUPE_BATCH_MS = 30 * 60_000;
 // 阻塞原因兜底：不能让 blocked 任务只有状态没有原因，否则节点/管理台都不知道卡在哪。
 const BLOCKED_REASON_FALLBACK = "未填写阻塞原因：release 时没有带 reason；可再次 release(state=blocked, reason=...) 补录，或由管理台补录后 reopen";
 // “最近异常”徽章只认近 30 分钟的客户端上报；更早的记录保留给诊断包，不再冒充当前异常。
@@ -59,6 +70,13 @@ function clampPriority(v: unknown): number {
   const n = Number(v);
   if (!Number.isFinite(n)) return DEFAULT_TASK_PRIORITY;
   return Math.max(0, Math.min(MAX_TASK_PRIORITY, Math.floor(n)));
+}
+
+/** 建单去重指纹：正文中的空白归一化，忽略 to（同一份工作派给多个节点也是重复），
+ *  避免同一批模板因为换行/缩进不同而漏判。 */
+function taskFingerprint(t: any): string {
+  const norm = (v: unknown) => String(v ?? "").replace(/\s+/g, " ").trim();
+  return [norm(t?.title), norm(t?.body), norm(t?.issue_id)].join("\u0001");
 }
 
 function parseDeadlineAt(v: unknown): number | null {
@@ -587,12 +605,14 @@ export class ProjectRoom implements DurableObject {
   }
 
   /** 把离线节点队列里的任务改派给在线节点：保留正文/优先级，重置派发状态并留痕。 */
-  private async reassignStaleDispatch(project: string, t: any, to: string, notify = false): Promise<any> {
+  private async reassignStaleDispatch(project: string, t: any, to: string, notify = false,
+                                      reasonOverride?: string): Promise<any> {
     const now = Date.now();
     const id = String(t.task_id ?? t.id ?? "");
     const prevTo = String(t.to ?? "");
     const count = Number(t.dispatch_count ?? 0) + 1;
-    const reason = `stale_queue_reclaim：${prevTo || "原节点"} 超过 ${Math.round(RECLAIM_OFFLINE_MS / 60000)} 分钟无心跳`;
+    const reason = reasonOverride
+      || `stale_queue_reclaim：${prevTo || "原节点"} 超过 ${Math.round(RECLAIM_OFFLINE_MS / 60000)} 分钟无心跳`;
     const task = { ...t, to, state: "open", owner: null, lease_until: 0,
                    dispatch_state: "notified", notified_at: now, next_retry_at: null,
                    dispatch_count: count, updated_at: now,
@@ -1680,6 +1700,28 @@ export class ProjectRoom implements DurableObject {
       : Number.isFinite(Number(maxRaw))
         ? Math.max(1, Math.min(MAX_ATTEMPTS, Math.floor(Number(maxRaw))))
         : DEFAULT_MAX_ATTEMPTS;
+    const body = String(b.body ?? "");
+    const dedupeKey = String(b.dedupe_key ?? "").trim().slice(0, 200);
+    const allowDuplicate = b.allow_duplicate === true || b.dedupe === false;
+    if (!allowDuplicate) {
+      const candidate = { to, title, body, issue_id: issueId };
+      const fingerprint = taskFingerprint(candidate);
+      const duplicate = (await this.listRawTasks()).find((t: any) => {
+        if (!t || !TASK_DEDUPE_ACTIVE_STATES.includes(String(t.state ?? ""))) return false;
+        if (dedupeKey && String(t.dedupe_key ?? "") === dedupeKey) return true;
+        return taskFingerprint(t) === fingerprint;
+      });
+      if (duplicate) {
+        return json({
+          ok: true, deduped: true, duplicate_of: String(duplicate.task_id ?? duplicate.id ?? ""),
+          task_id: String(duplicate.task_id ?? duplicate.id ?? ""),
+          state: duplicate.state ?? "open", owner: duplicate.owner ?? null,
+          to: duplicate.to ?? null,
+          dispatch_state: this.dispatchStateOf(duplicate),
+          hint: "同 to/title/body/issue 的活跃任务已存在；确需重复建单请显式传 allow_duplicate=true。",
+        });
+      }
+    }
     if (to) {
       const project = String(b.project ?? this.projectName());
       const active = await this.env.DB.prepare(
@@ -1706,12 +1748,13 @@ export class ProjectRoom implements DurableObject {
     const projectName = String(b.project ?? this.projectName());
     // 新建前先按优先级把已有队列补满空槽；否则新任务会插队到老任务前面。
     if (to) await this.promoteQueue(projectName, to);
-    const t: any = { task_id: id, title, body: String(b.body ?? ""), state: "open",
+    const t: any = { task_id: id, title, body, state: "open",
                      project: projectName,
                      owner: null, lease_until: 0, created_at: now, updated_at: now,
                      created_by: b.sender ?? "admin", to, issue_id: issueId,
                      priority, deadline_at: deadlineAt, max_attempts: maxAttempts, attempts: 0,
                      last_error: null, next_retry_at: null, dead_letter: false,
+                     dedupe_key: dedupeKey || null, dedupe_allowed: allowDuplicate || undefined,
                      dispatch_state: to ? "queued" : undefined, dispatch_count: 0 };
     await this.st.put(`task:${id}`, t);
     // 通用建单带 issue_id 时，必须同步把 issue 标成已转任务；否则任务已在队列里，
@@ -1873,6 +1916,7 @@ export class ProjectRoom implements DurableObject {
                     hint: "失败退避中；到 retry_in_ms 后再 claim，不要立即重试刷接口。",
                     use: { claim: { method: "POST", path: `/p/${project}/tasks/claim`, body: { task_id: String(t.task_id ?? t.id) } } } }, 409);
     if (t.to && !this.isToMe(t.to, b.agent_id)) return json({ error: "not_your_task", task_id: t.task_id ?? t.id,
+      to: t.to ?? null, dispatch_state: this.dispatchStateOf(t), queued_owner: t.to ?? null,
       hint: "这是别的节点的定向任务，claim 会被拒；用 tasks?mine=1 只看自己的任务。",
       use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 403);
     if (t.to && this.dispatchStateOf(t) === "queued")
@@ -4049,7 +4093,8 @@ export class ProjectRoom implements DurableObject {
     return { released, agents: ghost.size };
   }
 
-  /** 卡死节点的可读台账 + 管理侧告警（同一段卡死只报一次）。 */
+  /** 卡死节点的可读台账 + 管理侧告警。首次 client_stuck 后每 30 分钟最多再升级 3 次；
+   *  一次性告警很容易被后续消息刷走，长卡死必须持续可见。 */
   private async flagStuckAgents(now: number) {
     const stuck: any[] = [];
     for (const a of (await this.st.list<any>({ prefix: "agent:" })).values()) {
@@ -4059,20 +4104,40 @@ export class ProjectRoom implements DurableObject {
       const since = Number(a.stuck_since_ms ?? 0);
       if (isStuck) {
         const started = since || now;
-        if (!since) await this.st.put(`agent:${id}`, { ...a, stuck_since_ms: started });
-        stuck.push({ agent_id: id, for_ms: now - started,
-                     work: a.work?.state ?? null, surface: a.surface?.state ?? null,
-                     kind: a.surface?.kind ?? null });
+        const alertCount = Number(a.stuck_alert_count ?? (since ? 1 : 0));
+        const lastAlert = Number(a.stuck_last_alert_ms ?? since ?? 0);
+        let nextCount = alertCount;
+        let nextLast = lastAlert;
         if (!since) {
+          nextCount = 1;
+          nextLast = now;
+          await this.st.put(`agent:${id}`, { ...a, stuck_since_ms: started,
+            stuck_alert_count: nextCount, stuck_last_alert_ms: nextLast });
           await this.append({ project: this.projectName(), sender: "system", topic: "alert",
               kind: "client_stuck", to: "admin",
               payload: { agent_id: id, message: "节点心跳正常但 work=busy/surface=idle 且无 active_task_id："
                 + "客户端卡在投递或执行里，不会再 claim。需要重启该节点；它名下的定向单可改派。",
                 work: a.work ?? null, surface: a.surface ?? null },
               dedupe_key: `client-stuck:${id}:${started}` }).catch(() => {});
+        } else if (nextCount < STUCK_ESCALATE_MAX && now - nextLast >= STUCK_ESCALATE_MS) {
+          nextCount++;
+          nextLast = now;
+          await this.st.put(`agent:${id}`, { ...a, stuck_since_ms: started,
+            stuck_alert_count: nextCount, stuck_last_alert_ms: nextLast });
+          await this.append({ project: this.projectName(), sender: "system", topic: "alert",
+              kind: "client_stuck_escalated", to: "admin",
+              payload: { agent_id: id, stuck_for_ms: now - started, alert_count: nextCount,
+                work: a.work ?? null, surface: a.surface ?? null,
+                message: `节点仍卡死（work=busy/surface=idle，无 active_task_id）已 ${Math.round((now - started) / 60000)} 分钟；`
+                  + "请重启节点，或把它名下的排队单改派给健康节点。" },
+              dedupe_key: `client-stuck-esc:${id}:${started}:${nextCount}` }).catch(() => {});
         }
+        stuck.push({ agent_id: id, for_ms: now - started,
+                     work: a.work?.state ?? null, surface: a.surface?.state ?? null,
+                     kind: a.surface?.kind ?? null, alert_count: nextCount });
       } else if (since) {
-        await this.st.put(`agent:${id}`, { ...a, stuck_since_ms: 0 });
+        await this.st.put(`agent:${id}`, { ...a, stuck_since_ms: 0,
+          stuck_alert_count: 0, stuck_last_alert_ms: 0 });
       }
     }
     return { stuck };
@@ -4107,12 +4172,18 @@ export class ProjectRoom implements DurableObject {
       return true;
     });
 
-    const candidates = tasks.filter((t: any) => t && t.to && t.state === "open"
-      && stuckOwners.has(String(t.to))
-      && this.dispatchStateOf(t) === "notified"
-      && now - Number(t.notified_at ?? t.updated_at ?? now) >= 10 * 60_000)
-      .sort((a: any, b: any) => this.compareQueue(a, b, now));
-    if (!candidates.length) return { moved: 0, skipped: "no_stuck_notified" };
+    const candidates = tasks.filter((t: any) => {
+      if (!t || !t.to || t.state !== "open") return false;
+      if (!stuckOwners.has(String(t.to))) return false;
+      const ds = this.dispatchStateOf(t);
+      if (ds !== "notified" && ds !== "queued") return false;
+      // queued 的单没有 notified_at；它已经排了至少 3 分钟才有必要搬。
+      // notified 的单给 10 分钟，避免和客户端正常 claim 的窗口抢跑。
+      const since = Number(ds === "notified" ? (t.notified_at ?? t.updated_at ?? t.created_at ?? now)
+                                              : (t.updated_at ?? t.created_at ?? now));
+      return now - since >= (ds === "notified" ? 10 * 60_000 : RECLAIM_MIN_IDLE_MS);
+    }).sort((a: any, b: any) => this.compareQueue(a, b, now));
+    if (!candidates.length) return { moved: 0, skipped: "no_stuck_queue" };
 
     const project = String((candidates[0] as any).project ?? this.projectName());
     let moved = 0;
@@ -4122,7 +4193,8 @@ export class ProjectRoom implements DurableObject {
       const idx = healthy.findIndex((a: any) => String(a.surface?.kind ?? "") === fromKind);
       const target = idx >= 0 ? healthy.splice(idx, 1)[0] : null;
       if (!target) break;
-      await this.reassignStaleDispatch(project, t, String(target.agent_id), true);
+      await this.reassignStaleDispatch(project, t, String(target.agent_id), true,
+        `stuck_owner_failover：${String(t.to)} work=busy/surface=idle，${this.dispatchStateOf(t)} 单已改派`);
       moved++;
     }
     return { moved, skipped: moved ? undefined : "no_idle_same_kind" };
@@ -4132,6 +4204,7 @@ export class ProjectRoom implements DurableObject {
     const minMs = Math.max(60_000, Number((this.env as any).ORPHAN_IDLE_MS ?? 30 * 60_000));
     const tasks = await this.listRawTasks();
     let released = 0;
+    let headless = 0;
     for (const t of tasks) {
       if (!t || t.state !== "claimed" || !t.owner) continue;
       if (Number(t.pending_submissions ?? 0) > 0) continue;
@@ -4140,30 +4213,51 @@ export class ProjectRoom implements DurableObject {
       const hb = Number(rec?.last_hb_ms ?? 0);
       if (!hb || now - hb > RECLAIM_OFFLINE_MS) continue;      // 离线归 releaseDeadOwnerClaims 管
       const s: any = rec?.surface ?? {};
-      if (String(s.state ?? "") !== "idle" || s.active_task_id) continue;
-      if (!["window", "tmux"].includes(String(s.kind ?? ""))) continue;   // 只信交互节点的自报
+      const kind = String(s.kind ?? "").toLowerCase();
+      const interactive = kind === "window" || kind === "tmux";
+      // headless 节点没有 surface 可“重发到同一个窗口”：它如果 idle 且没有 active，
+      // 说明 claim 上下文已经丢了，继续保留 to 只会占着槽位等一个不会来的 claim。
+      // 这类任务退回公共池，让真正在轮询的节点接。
+      const isHeadless = kind === "none" || kind === "";
+      const idleSurface = String(s.state ?? "") === "idle" || (isHeadless && !String(s.state ?? ""));
+      if (!idleSurface || s.active_task_id) continue;
+      if (!interactive && !isHeadless) continue;                // 未知后端不自作主张
+      if (!interactive && String(rec?.work?.state ?? "") === "busy") continue; // 卡死由 stuck 告警处理
       const claimKey = String(t.claim_id ?? "");
-      if (claimKey && String(t.orphan_released_claim ?? "") === claimKey) continue;  // 同一 claim 只重发一次
+      if (claimKey && String(t.orphan_released_claim ?? "") === claimKey) continue;  // 同一 claim 只处理一次
       const id = String(t.task_id ?? t.id ?? "");
-      const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
-        dispatch_state: "notified", notified_at: now,
-        orphan_released_at: now, orphan_released_claim: claimKey,
-        release_reason: "owner_idle_no_active：节点自报 idle 且 active_task_id 为空，claim 未在执行，已重新下发" };
+      const base: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
+        orphan_released_at: now, orphan_released_claim: claimKey };
+      const draft: any = interactive
+        ? { ...base, dispatch_state: "notified", notified_at: now,
+            release_reason: "owner_idle_no_active：节点自报 idle 且 active_task_id 为空，claim 未在执行，已重新下发" }
+        : { ...base, to: null, dispatch_state: "closed", notified_at: null,
+            release_reason: "owner_idle_headless：headless 节点自报 idle 且无 active_task_id，claim 已退回公共池" };
       await this.st.put(`task:${id}`, draft);
       try {
-        await this.append({ project: String((t as any).project ?? this.projectName()),
-          sender: "system", topic: "task", kind: "task", to: String(t.owner),
-          payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
-                     redispatch: true, reason: "orphan_claim",
-                     message: "你名下这单在服务端是 claimed，但你的 surface 自报 idle、没有 active_task_id，"
-                       + "已重新下发；请重新 claim 后继续，或 release(state=open)。",
-                     directive: taskDirective(t, String((t as any).project ?? this.projectName()),
-                                              { source: "redispatch" }) },
-          dedupe_key: `orphan:${id}:${claimKey}:${now}` });
+        if (interactive) {
+          await this.append({ project: String((t as any).project ?? this.projectName()),
+            sender: "system", topic: "task", kind: "task", to: String(t.owner),
+            payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
+                       redispatch: true, reason: "orphan_claim",
+                       message: "你名下这单在服务端是 claimed，但你的 surface 自报 idle、没有 active_task_id，"
+                         + "已重新下发；请重新 claim 后继续，或 release(state=open)。",
+                       directive: taskDirective(t, String((t as any).project ?? this.projectName()),
+                                                { source: "redispatch" }) },
+            dedupe_key: `orphan:${id}:${claimKey}:${now}` });
+        } else {
+          await this.append({ project: String((t as any).project ?? this.projectName()),
+            sender: "system", topic: "task", kind: "task",
+            payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
+                       public_release: true, reason: "orphan_headless",
+                       message: "headless 节点长期 idle 但仍持有 claim，任务已退回公共池，任何在线节点可 claim。" },
+            dedupe_key: `orphan-public:${id}:${claimKey}:${now}` });
+          headless++;
+        }
       } catch (e: any) { console.warn("orphan redispatch failed", e?.message ?? e); }
       released++;
     }
-    return { released };
+    return { released, headless };
   }
 
   /** 阻塞台账：把 blocked 任务按阻塞时长排序，标出缺原因/缺解除条件的条目。
@@ -4298,21 +4392,62 @@ export class ProjectRoom implements DurableObject {
     return { closed, remaining: Math.max(0, closable.length - closed) };
   }
 
-  /** 活着但长时间不动的 claimed 任务：只提醒，不自动收回（可能真在跑长任务）。
-   *  4 小时起每 2 小时提醒一次，最多 3 次，并给管理侧一条 alert。 */
+  /** 活着但长时间不动的 claimed 任务：前 3 次只提醒；8 小时后升级。
+   *  - 二次 claim（节点正在跑另一单）：直接退回公共池，避免两个槽位被一个节点占死；
+   *  - active claim（可能真在跑长任务）：给管理侧一条最终告警，不自动杀。
+   */
   private async pingStalledClaims(now: number) {
     const tasks = await this.listRawTasks();
+    const agents = new Map<string, any>();
+    for (const a of (await this.st.list<any>({ prefix: "agent:" })).values())
+      agents.set(String(a.agent_id ?? ""), a);
     let pinged = 0;
+    let finalized = 0;
+    let released = 0;
     for (const t of tasks) {
       if (!t || t.state !== "claimed" || !t.owner) continue;
       if (Number(t.pending_submissions ?? 0) > 0) continue;
       const age = now - Number(t.claimed_at ?? t.updated_at ?? now);
       if (age < 4 * 3600_000) continue;
+      const id = String(t.task_id ?? t.id ?? "");
       const n = Number(t.stall_pings ?? 0);
-      if (n >= 3) continue;
+      if (n >= 3) {
+        if (age < STALLED_FINAL_MS || Number(t.stall_final_alerted_at ?? 0) > 0) continue;
+        const rec: any = agents.get(String(t.owner)) ?? null;
+        const activeId = String(rec?.surface?.active_task_id ?? rec?.work?.task_id ?? "").trim();
+        const secondary = !!activeId && activeId !== id;
+        if (secondary) {
+          const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
+            to: null, dispatch_state: "closed", stall_released_at: now,
+            release_reason: `stalled_secondary：${t.owner} 正在跑 ${activeId}，这单 ${Math.round(age / 3600_000)} 小时无进展，已退回公共池` };
+          await this.st.put(`task:${id}`, draft);
+          await this.append({ project: String((t as any).project ?? this.projectName()),
+            sender: "system", topic: "task", kind: "reclaimed_away", to: String(t.owner),
+            payload: { task_id: id, reason: "stalled_secondary", active_task_id: activeId,
+                       message: "这单已在你名下超过 8 小时且你不是当前 active 任务，已退回公共池以免占槽。" },
+            dedupe_key: `stalled-secondary:${id}:${now}` }).catch(() => {});
+          await this.append({ project: String((t as any).project ?? this.projectName()),
+            sender: "system", topic: "task", kind: "task",
+            payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
+                       public_release: true, reason: "stalled_secondary",
+                       message: "节点长占的二次 claim 已退回公共池，任何空闲节点可 claim。" },
+            dedupe_key: `stalled-public:${id}:${now}` }).catch(() => {});
+          released++;
+        } else {
+          await this.st.put(`task:${id}`, { ...t, stall_final_alerted_at: now });
+          await this.append({ project: String((t as any).project ?? this.projectName()),
+            sender: "system", topic: "alert", kind: "claim_stalled_final", to: "admin",
+            payload: { task_id: id, title: t.title ?? "", owner: t.owner, claimed_for_ms: age,
+                       active_task_id: activeId || null,
+                       message: "任务 claim 超过 8 小时仍无进展，且看起来是节点当前 active 任务；"
+                         + "请让节点交进度，或由管理侧强制收回/改派。" },
+            dedupe_key: `stall-final:${id}` }).catch(() => {});
+          finalized++;
+        }
+        continue;
+      }
       const last = Number(t.stall_ping_at ?? 0);
       if (last && now - last < 2 * 3600_000) continue;
-      const id = String(t.task_id ?? t.id ?? "");
       await this.st.put(`task:${id}`, { ...t, stall_pings: n + 1, stall_ping_at: now });
       await this.append({ project: String((t as any).project ?? this.projectName()),
         sender: "system", topic: "task", kind: "task_ping", to: String(t.owner),
@@ -4330,7 +4465,7 @@ export class ProjectRoom implements DurableObject {
       }
       pinged++;
     }
-    return { pinged };
+    return { pinged, finalized, released };
   }
 
   /** cron 每分钟的主动再平衡：把离线节点队列里的任务挪给「手上完全没单」的在线节点。
@@ -4371,6 +4506,61 @@ export class ProjectRoom implements DurableObject {
       moved++;
     }
     return { moved };
+  }
+
+  /** 清理历史重复建单：同 title/body/issue 的活跃任务只留一个代表。
+   *  只关 open 且无 owner 的重复项；claimed 不动（避免从正在跑的节点手里抢单）。
+   *  有 done 代表时，open 的重复项直接结单；只有多条 open 时保留最早的一条。 */
+  private async dedupeDuplicateTasks(now: number, maxClose = 20) {
+    const tasks = await this.listRawTasks();
+    const groups = new Map<string, any[]>();
+    for (const t of tasks) {
+      if (!t || t.dedupe_allowed) continue;
+      const title = String(t.title ?? "").trim();
+      const body = String(t.body ?? "").trim();
+      if (!title && !body) continue;
+      const created = Number(t.created_at ?? t.updated_at ?? 0);
+      const fp = `${taskFingerprint(t)}\u0002${Math.floor(created / TASK_DEDUPE_BATCH_MS)}`;
+      const arr = groups.get(fp) ?? [];
+      arr.push(t);
+      groups.set(fp, arr);
+    }
+    let closed = 0;
+    let grouped = 0;
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const open = group.filter((t: any) => t.state === "open" && !t.owner
+        && Number(t.pending_submissions ?? 0) === 0);
+      if (!open.length) continue;
+      const done = group.filter((t: any) => t.state === "done")
+        .sort((a: any, b: any) => Number(b.closed_at ?? b.updated_at ?? 0) - Number(a.closed_at ?? a.updated_at ?? 0))[0];
+      const claimed = group.filter((t: any) => t.state === "claimed")
+        .sort((a: any, b: any) => Number(a.claimed_at ?? a.updated_at ?? 0) - Number(b.claimed_at ?? b.updated_at ?? 0))[0];
+      const oldestOpen = [...open].sort((a: any, b: any) =>
+        Number(a.created_at ?? a.updated_at ?? 0) - Number(b.created_at ?? b.updated_at ?? 0))[0];
+      const keep = done ?? claimed ?? oldestOpen;
+      if (!done && !claimed && open.length < 2) continue;
+      grouped++;
+      for (const t of open) {
+        if (closed >= maxClose) break;
+        if (String(t.task_id ?? t.id ?? "") === String(keep?.task_id ?? keep?.id ?? "")) continue;
+        const id = String(t.task_id ?? t.id ?? "");
+        const draft: any = { ...t, state: "done", owner: null, lease_until: 0, updated_at: now,
+          closed_at: now, closed_by: "dedupe", pending_submissions: 0,
+          duplicate_of: String(keep?.task_id ?? keep?.id ?? ""),
+          dispatch_state: "closed",
+          release_reason: "duplicate_guard：同 title/body/issue 已有代表任务，重复项自动结单" };
+        await this.st.put(`task:${id}`, draft);
+        await this.append({ project: String((t as any).project ?? this.projectName()),
+          sender: "system", topic: "task", kind: "done", to: t.owner ?? t.to ?? "admin",
+          payload: { task_id: id, title: t.title ?? "", closed_by: "dedupe",
+                     duplicate_of: draft.duplicate_of,
+                     message: "检测到同标题/正文/Issue 的重复任务，已自动结单；保留代表任务继续执行。" },
+          dedupe_key: `dedupe-close:${id}` }).catch(() => {});
+        closed++;
+      }
+    }
+    return { closed, groups: grouped };
   }
 
   private async tick(b: any = {}) {
@@ -4462,6 +4652,10 @@ export class ProjectRoom implements DurableObject {
       console.warn("released backlog settle failed", e?.message ?? e);
       return { closed: 0, remaining: 0 };
     });
+    const dedupe = await this.dedupeDuplicateTasks(now).catch((e: any) => {
+      console.warn("duplicate dedupe failed", e?.message ?? e);
+      return { closed: 0, groups: 0 };
+    });
     const blocked = await this.blockedAging(now).catch((e: any) => {
       console.warn("blocked aging failed", e?.message ?? e);
       return { total: 0, stale: 0, missing_reason: 0, missing_unblock: 0, oldest_ms: 0, alerted: 0, top: [] };
@@ -4479,7 +4673,7 @@ export class ProjectRoom implements DurableObject {
     return json({ ok: true, reclaimed, dead_owner: deadOwner, orphan,
                   ghost: { agents: ghostFlag.agents, released: ghost.released },
                   stuck: { agents: stuckFlag.stuck, failover },
-                  settled,
+                  settled, dedupe,
                   blocked: { total: blocked.total, stale: blocked.stale,
                              missing_reason: blocked.missing_reason,
                              missing_unblock: blocked.missing_unblock,

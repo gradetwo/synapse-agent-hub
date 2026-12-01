@@ -121,6 +121,10 @@ npx wrangler deploy
 Linux x64 / Linux ARM64 / Windows x64 binary、上传 R2、必要时 deploy Worker，不会重复建
 D1/R2，也不会重跑 `schema.sql`。详见 [`BUILD.md`](./BUILD.md)。
 
+GitHub Actions 自动通道：push `main` 改到 Worker/管理台/配置时自动部署 Worker；
+push `v*` tag 时构建 7 个平台、上传 R2、部署 Worker、校验 `/dl` 与 `/sdk/manifest`，
+再创建 GitHub Release。一次性 secrets / 权限 / 回滚说明见 [`docs/CI-CD.md`](./docs/CI-CD.md)。
+
 `wrangler.toml` 里已经配置：
 
 - `PROJECT_ROOM` Durable Object（每项目一个实例）
@@ -195,9 +199,9 @@ curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
 4. 有 `--token` 走 `init`；没有则执行 `synapse-agent enroll`：本地生成 32 字节 token，只把 sha256 发给服务端，批准后直接把 600 配置写好。项目未开 auto_enroll 时会等到 `--wait`（默认 120 秒）再提示“等管理员批准后重跑”，不必再给 token。
 5. 调用 `synapse-agent autostart --action enable` 常驻：macOS 写 `~/Library/LaunchAgents`（KeepAlive）、Linux 注册 `systemd --user`（Restart=always）；都失败才回退 `nohup`（PID/日志在 `~/.synapse-agent/`）。`--no-autostart` 可跳过。
 
-macOS 的两套产物（arm64 / x64）由 `.github/workflows/release-macos.yml` 在 GitHub 的 macos runner 上原生编译、
-strip 后重新做 ad-hoc 签名，再上传到 R2 的 `bin/`；对象一出现，`/dl` 和 `/sdk/manifest` 自动列出，无需重新部署 Worker。
-没有 macOS 机器时打一个 tag（或手动 Run workflow）就能发版，细节见 [`BUILD.md`](./BUILD.md#macos-二进制怎么编译怎么发060-起)。
+macOS 的两套产物（arm64 / x64）由 `.github/workflows/release.yml` 在 GitHub 的 macos runner 上原生编译、
+strip 后重新做 ad-hoc 签名，再和 Linux/Windows 一起上传到 R2 的 `bin/`；对象一出现，`/dl` 和 `/sdk/manifest` 自动列出。
+没有 macOS 机器时打一个 tag（或手动 Run workflow）就能全平台发版，配置见 [`docs/CI-CD.md`](./docs/CI-CD.md)。
 
 Windows 用 `scripts/install.ps1` 从 `/dl` 下载预编译 exe，校验 SHA-256 后接入并注册自启：
 
