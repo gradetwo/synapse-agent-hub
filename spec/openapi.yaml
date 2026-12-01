@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Synapse Agent Hub
-  version: 0.6.1
+  version: 0.6.2
   license:
     name: MIT
     url: https://github.com/gradetwo/synapse-agent-hub/blob/main/LICENSE

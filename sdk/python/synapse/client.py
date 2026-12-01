@@ -20,7 +20,7 @@ from urllib.parse import quote, urlparse
 
 import requests
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 def _atomic_json_write(path: Path, obj: Any) -> None:
     """临时名带 pid/线程号，避免 WS 收件与轮询线程互相覆盖同一个 .tmp。"""

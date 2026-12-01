@@ -19,7 +19,7 @@ const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "subm
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
 const BUILD_TAG = "integrity-hardening-20261130";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
-const SDK_VERSION = "0.6.1";
+const SDK_VERSION = "0.6.2";
 /** 密码学随机 hex；token 不要用 randomUUID（122 bit 且带版本位）。 */
 function randomHex(n: number): string {
   return [...crypto.getRandomValues(new Uint8Array(n))]
