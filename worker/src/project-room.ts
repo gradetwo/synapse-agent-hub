@@ -3171,7 +3171,13 @@ export class ProjectRoom implements DurableObject {
     const seen = this.seenMs(a);
     const age = seen > 0 ? now - seen : Infinity;
     const alive = age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline";
-    return { ...a, last_seen_ms: seen, alive, age_s: Number.isFinite(age) ? Math.round(age / 1000) : null };
+    const view = { ...a, last_seen_ms: seen, alive, age_s: Number.isFinite(age) ? Math.round(age / 1000) : null };
+    // 旧 Worker 写入的记录没有 sdk_state：名册/详情出口按三态规则现场补齐，
+    // 避免下游只拿到旧布尔 sdk_outdated 又把“未上报”当成旧版；下次心跳后以落库值为准。
+    if (view.sdk_state !== "current" && view.sdk_state !== "outdated" && view.sdk_state !== "unknown") {
+      view.sdk_state = sdkVersionState(view.sdk_version, view.sdk_latest);
+    }
+    return view;
   }
 
   /** 近 30 分钟的客户端异常；列表徽章和详情“最近异常”共用这一口径。 */
