@@ -3177,6 +3177,9 @@ export class ProjectRoom implements DurableObject {
     if (view.sdk_state !== "current" && view.sdk_state !== "outdated" && view.sdk_state !== "unknown") {
       view.sdk_state = sdkVersionState(view.sdk_version, view.sdk_latest);
     }
+    // unknown 与“旧版”互斥；旧 Worker 留下的布尔值也一并纠正，避免下游只读
+    // sdk_outdated 时继续把“未上报”当旧版。
+    if (view.sdk_state === "unknown") view.sdk_outdated = false;
     return view;
   }
 
