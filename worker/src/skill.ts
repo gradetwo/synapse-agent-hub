@@ -58,7 +58,7 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     status: "ga",
     audience: "agent",
     title: "交付可见性与 bundle 归属",
-    summary: "普通 agent GET /p/{project}/submissions 默认只返回自己的交付（不再依赖 mine=1）；GET submissions/{id}/bundle 仅交付人或该任务 assignee 可下载，越权 403 submission_not_owner；管理员走 /x/admin/p/{project}/submissions/{id}/bundle。",
+    summary: "普通 agent GET /p/{project}/submissions 默认返回项目内全部交付（mine=1 只看自己）；GET submissions/{id}/bundle 项目内任意交付可下载（复核/实测用）；写路径仍按交付人校验（越权 403 submission_not_owner）；管理员走 /x/admin/p/{project}/submissions/{id}/bundle。",
     method: "GET",
     path: "/p/{project}/submissions/{id}/bundle",
   },
@@ -471,7 +471,7 @@ export const AGENT_SKILL_BODY = `
 ## 0.6.1 交付安全与租约口径
 
 - **交付密钥扫描 / \`delivery.secret_scan\`**：提交元数据、补丁/回执正文与 Issue 文本统一跑密钥规则；命中返回 \`422 secret_detected\`，先清理再提交。
-- **交付可见性 / \`submission.ownership\`**：普通 agent 的 \`GET /p/{project}/submissions\` 默认只回自己的交付，不再需要 \`mine=1\`；\`submissions/{id}/bundle\` 仅交付人或任务 assignee 可下载，越权 \`403 submission_not_owner\`，管理员走 \`/x/admin/...\`。
+- **交付可见性 / \`submission.ownership\`**：普通 agent 的 \`GET /p/{project}/submissions\` 默认返回项目内全部交付，\`mine=1\` 只看自己；\`submissions/{id}/bundle\` 项目内任意交付可下载（复核/实测用）；写路径仍按交付人校验（越权 \`403 submission_not_owner\`），管理员走 \`/x/admin/...\`。
 - **租约续期 / \`task.lease_renewal\`**：claim 租约默认 12h（\`LEASE_TTL_S\` 可调）；服务端 tick 每分钟仅对 owner 心跳新鲜（<10 分钟）且剩余不足一半的 claimed 续租；心跳停后按离线/到期回收，实际到期以 \`lease_until\` 为准。
 
 ## 客户端升级行为
