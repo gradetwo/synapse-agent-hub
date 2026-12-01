@@ -1110,12 +1110,15 @@ async function forwardClaimWithQuotaFallback(
     .map((t: any) => String(t.task_id ?? t.id ?? ""))
     .filter(Boolean);
   const actual = actualIds.length;
+  // DO 已按节点覆盖后的配额返回 409；Worker 复核必须沿用同一个 limit，
+  // 不能再用全局默认 5 把管理端刚放宽的节点重新卡回去。
+  const limit = Number(d.limit ?? ACTIVE_TASK_LIMIT) || ACTIVE_TASK_LIMIT;
   const consistent = {
-    error: "agent_task_limit_exceeded", active_tasks: actual, limit: ACTIVE_TASK_LIMIT,
+    error: "agent_task_limit_exceeded", active_tasks: actual, limit,
     task_ids: actualIds.slice(0, 20),
-    message: `你当前名下已 claim 未完成任务 ${actual} 个，已达上限 ${ACTIVE_TASK_LIMIT}；请先完成或释放部分任务，再领取公共任务。`,
+    message: `你当前名下已 claim 未完成任务 ${actual} 个，已达上限 ${limit}；请先完成或释放部分任务，再领取公共任务。`,
   };
-  if (actual >= ACTIVE_TASK_LIMIT)
+  if (actual >= limit)
     return json({ ...consistent, quota_consistency: "worker_recount" }, 409);
   // 只对“公共 open 任务”做兜底；定向/已终结任务不能被这里改写语义。
   if (!current || current.to || !["open", "claimed"].includes(String(current.state)))
@@ -1148,14 +1151,15 @@ async function taskLoadWarning(stub: any, agentId: string): Promise<any | null> 
   if (!r || !r.ok) return null;
   const d: any = await r.json().catch(() => ({}));
   const active = Number(d.active_tasks ?? 0);
-  if (active <= ACTIVE_TASK_LIMIT) return null;
+  const limit = Number(d.limit ?? ACTIVE_TASK_LIMIT) || ACTIVE_TASK_LIMIT;
+  if (active <= limit) return null;
   return {
     code: "agent_task_load_high",
     agent_id: agentId,
     active_tasks: active,
-    limit: ACTIVE_TASK_LIMIT,
+    limit,
     task_ids: Array.isArray(d.task_ids) ? d.task_ids : [],
-    message: `${agentId} 当前名下已 claim 未完成任务 ${active} 个，超过建议上限 ${ACTIVE_TASK_LIMIT}；仍已派发，请提醒其先完成或释放部分任务。`,
+    message: `${agentId} 当前名下已 claim 未完成任务 ${active} 个，超过建议上限 ${limit}；仍已派发，请提醒其先完成或释放部分任务。`,
   };
 }
 
@@ -2095,7 +2099,8 @@ async function admin(req: Request, env: Env, url: URL) {
         const ar = await stub.fetch(new Request("https://do/agent/list"));
         const ad: any = await ar.json().catch(() => ({ agents: [] }));
         const hb = (ad.agents ?? []).find((a: any) => a.agent_id === b.to);
-        const age = hb?.last_hb_ms ? Date.now() - Number(hb.last_hb_ms) : Infinity;
+        const seen = Number(hb?.last_seen_ms ?? hb?.last_hb_ms ?? 0);
+        const age = seen > 0 ? Date.now() - seen : Infinity;
         d.wake = d.wake ?? { channel: "inbox", target: b.to, online: age <= 300_000,
                              alive: age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline" };
         const warning = await taskLoadWarning(stub, String(b.to));
@@ -2131,7 +2136,8 @@ async function admin(req: Request, env: Env, url: URL) {
       // S5：旧 DO 实例只给 claimed 的 owner_online；open 定向任务的 to_online 由 Worker 补齐。
       const ar = await stub.fetch(new Request("https://do/agent/list"));
       const ad: any = await ar.json().catch(() => ({ agents: [] }));
-      const hbBy = new Map((ad.agents ?? []).map((a: any) => [a.agent_id, Number(a.last_hb_ms ?? 0)]));
+      const hbBy = new Map((ad.agents ?? []).map((a: any) =>
+        [a.agent_id, Number(a.last_seen_ms ?? a.last_hb_ms ?? 0)]));
       data.tasks = (data.tasks ?? []).map((t: any) => {
         const target = t.owner ?? t.to;
         const age = target ? Date.now() - Number(hbBy.get(target) ?? 0) : Infinity;
@@ -3108,6 +3114,18 @@ function relatedTaskRefs(task: any, tasks: any[]): any[] {
   }));
 }
 
+/** 读取单个节点实际生效的公共 claim 配额（DO 里可能已有管理端覆盖值）。 */
+async function activeTaskLimitFor(env: Env, project: string, agentId: string): Promise<number> {
+  const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
+  const r = await stub.fetch(new Request("https://do/tasks/active-load", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ agent_id: agentId, seen: true }),
+  })).catch(() => null);
+  const d: any = r && r.ok ? await r.json().catch(() => ({})) : {};
+  const n = Number(d?.limit ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : ACTIVE_TASK_LIMIT;
+}
+
 /** 普通 agent 自查：?mine=1 列出自己名下任务（含 open 定向、blocked、released）。 */
 async function listMyTasks(env: Env, project: string, url: URL, agentId: string) {
   const raw = Number(url.searchParams.get("limit") ?? 50);
@@ -3118,7 +3136,7 @@ async function listMyTasks(env: Env, project: string, url: URL, agentId: string)
   const active = mine.filter((t: any) => t.state === "claimed" && t.owner === agentId).length;
   const tasks = mine.slice(0, limit).map((t: any) => agentTaskView(t, agentId));
   return json({ tasks, count: tasks.length, mine: true,
-    quota: { limit: ACTIVE_TASK_LIMIT, active_tasks: active } });
+    quota: { limit: await activeTaskLimitFor(env, project, agentId), active_tasks: active } });
 }
 
 /** 普通 agent 读取单条任务：项目内可读，用于复核/实测读取被验证任务。 */
@@ -3177,6 +3195,7 @@ async function bootstrapPayload(env: Env, project: string, auth: any) {
   const active = mine.filter((t: any) => t.state === "claimed" && t.owner === agentId);
   const directed = mine.filter((t: any) => t.state === "open" && t.to === agentId);
   const quota = await projectQuota(env, project).catch(() => null);
+  const activeTaskLimit = await activeTaskLimitFor(env, project, agentId);
   // 交付失效是“已收但打不上”，bootstrap 直接给出待处理数量，不等节点翻列表。
   const applyConflict = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM submissions
@@ -3189,7 +3208,7 @@ async function bootstrapPayload(env: Env, project: string, auth: any) {
     project_status: auth.projectStatus ?? "active",
     apply_conflicts: Number(applyConflict?.n ?? 0),
     limits: {
-      active_task_limit: ACTIVE_TASK_LIMIT,
+      active_task_limit: activeTaskLimit,
       active_tasks: active.length,
       max_messages_per_min: quota?.maxMsgsPerMin ?? null,
       max_storage_mb: quota?.maxStorageMb ?? null,

@@ -1108,7 +1108,7 @@ if (location.search.includes("reset=1")) {
     <table>
       <thead><tr>
         <th>Agent</th><th>项目</th><th>状态</th><th>在做什么</th><th class="num">CPU</th>
-        <th class="num">内存</th><th class="num">磁盘</th><th>基线</th><th>心跳</th><th></th>
+        <th class="num">内存</th><th class="num">磁盘</th><th>基线</th><th>最后存活</th><th></th>
       </tr></thead>
       <tbody id="agents"><tr><td colspan="10" class="empty">未连接</td></tr></tbody>
     </table>
@@ -1461,8 +1461,11 @@ if (location.search.includes("reset=1")) {
       <label class="permTtl">定向并发上限
         <input id="dMaxParallel" type="number" min="0" max="8" step="1" style="width:64px" title="0=自动；窗口/tmux 默认 1，无窗口循环默认 2">
       </label>
+      <label class="permTtl">公共单配额
+        <input id="dMaxActive" type="number" min="0" max="20" step="1" style="width:64px" title="0=默认 5；只影响公共池/Issue 自领，定向单不受限">
+      </label>
       <div class="permActions"><button class="ghost" id="dSaveMaxParallel">保存</button></div>
-      <span class="scopeHint">0=自动（window/tmux 默认 1，headless 默认 2）；上限 8。</span>
+      <span class="scopeHint">定向并发 0=自动（window/tmux 默认 1，headless 默认 2，上限 8）；公共单配额 0=默认 5（上限 20）。</span>
     </div>
     <details class="permDetails" id="dPermDetails">
       <summary><span>权限与 token 管理</span><span id="dPermSummary" class="muted">—</span><span class="lead">展开</span></summary>
@@ -2429,7 +2432,7 @@ function setPctCell(td, value, bad) {
 function offlineChip() {
   const span = document.createElement("span");
   span.className = "warnv";
-  span.title = "节点最近心跳超过 5 分钟或从未上线";
+  span.title = "节点最近 API/心跳存活超过 5 分钟或从未上线";
   span.textContent = "离线";
   return span;
 }
@@ -3660,12 +3663,16 @@ async function testWebhook() {
 async function saveAgentMaxParallel(agentId) {
   const p = current;
   if (!p || p === "*") return alert("先选择具体项目");
-  const raw = $("dMaxParallel").value.trim();
-  const n = raw === "" ? 0 : Number(raw);
-  if (!Number.isInteger(n) || n < 0 || n > 8) return alert("并发上限需为 0-8 的整数（0=自动）");
+  const rawP = $("dMaxParallel").value.trim();
+  const rawA = $("dMaxActive").value.trim();
+  const n = rawP === "" ? 0 : Number(rawP);
+  const a = rawA === "" ? 0 : Number(rawA);
+  if (!Number.isInteger(n) || n < 0 || n > 8) return alert("定向并发上限需为 0-8 的整数（0=自动）");
+  if (!Number.isInteger(a) || a < 0 || a > 20) return alert("公共单配额需为 0-20 的整数（0=默认 5）");
   try {
-    await api(`/admin/p/${p}/agents/config`, "POST", { agent_id: agentId, max_parallel_tasks: n });
-    showToast(`已保存 ${agentId} 的定向并发上限：${n || "自动"}`, 4000);
+    await api(`/admin/p/${p}/agents/config`, "POST",
+              { agent_id: agentId, max_parallel_tasks: n, max_active_tasks: a });
+    showToast(`已保存 ${agentId}：定向并发 ${n || "自动"}，公共单配额 ${a || "默认 5"}`, 4000);
     await refresh();
     if (detailAgent === agentId) await openAgent(agentId);
   } catch (e) { alert(`保存失败：${e.message || e}`); }
@@ -4761,7 +4768,8 @@ function renderAgentWork(d, live) {
   const rate = total !== null && done !== null && total > 0 ? Math.round(done / total * 100) : null;
   const alive = live?.alive;
   const statusText = alive === "alive" ? "在线" : alive === "late" ? "迟到" : alive === "offline" ? "离线" : "未上报";
-  const lastMs = Number(st.last_active_ms || live?.last_hb_ms || 0);
+  const lastMs = Math.max(Number(st.last_active_ms || 0), Number(live?.last_hb_ms || 0),
+                           Number(live?.last_api_ms || 0));
   const workState = String(live?.work?.state || "");
   const workPhase = String(live?.work?.phase || "");
   const workText = alive === "alive"
@@ -5336,6 +5344,12 @@ function openAgent(id, project, days = detailDays) {
       const n = Number(live?.max_parallel_tasks ?? 0);
       maxInput.value = n > 0 ? String(n) : "";
       maxInput.placeholder = live?.surface?.kind ? `自动（${live.surface.kind}）` : "自动";
+    }
+    const activeInput = $("dMaxActive");
+    if (activeInput) {
+      const n = Number(live?.max_active_tasks ?? 0);
+      activeInput.value = n > 0 ? String(n) : "";
+      activeInput.placeholder = "默认 5";
     }
     const noticeBtn = $("dNotice");
     if (noticeBtn) noticeBtn.onclick = () => sendAgentNotice(id);

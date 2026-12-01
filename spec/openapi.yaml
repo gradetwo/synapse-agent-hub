@@ -419,7 +419,7 @@ paths:
                   has_more: { type: boolean }
   /p/{project}/heartbeat:
     post:
-      summary: 心跳（覆盖写 + 记录 last_hb_ms + 每 5 分钟采样；租约由 tick 按心跳新鲜度续）
+      summary: 心跳（覆盖写 + 记录 last_hb_ms + 每 5 分钟采样；任意 agent API 调用也会刷新存活水位，租约由 tick 按最后存活时间续）
       parameters:
         - $ref: '#/components/parameters/Project'
       requestBody:

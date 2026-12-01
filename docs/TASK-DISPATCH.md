@@ -30,7 +30,7 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 | `title` / `body` | 派单正文 |
 | `state` | `open` / `claimed` / `released` / `done` / `blocked` |
 | `owner` | 当前 claim 的 agent；`claimed` 时有值，其余为 null |
-| `lease_until` | claim 租约到期时间；服务端 tick 会按心跳新鲜度续租，过期由 cron 收回 |
+| `lease_until` | claim 租约到期时间；服务端 tick 会按“最后存活水位”续租，过期由 cron 收回 |
 | `to` | 指派目标；null 表示管理池，可被任意 agent claim |
 | `pending_submissions` | `released` 时还未被管理侧取走的交付数 |
 | `created_at` / `updated_at` | 创建/最后状态变更 |
@@ -47,7 +47,7 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 - `blocked`：执行侧显式阻塞；保留为诊断状态，管理员可通过取回/转派恢复。
 - 普通 agent 可先只读发现再 claim：`GET /p/{project}/tasks?limit=50` 只返回 `state=open` 且 `to=null` 的公共任务（需要 `tasks.read`）；`GET /p/{project}/tasks?mine=1` 自查名下任务（含 open 定向、claimed、blocked、released，带 `counts_toward_limit`）；`GET /p/{project}/tasks/{task_id}` 查单条详情；`GET /p/{project}/issues?limit=50` 只返回 `status=open` 且 `task_id IS NULL` 的 Issue（需要 `issues.read`）。列表是建议入口，claim 时仍以 DO 状态为准。
 - 任意项目 agent 可 `POST /p/{project}/issues/{id}/claim` 把 open 未指派 Issue 转成自己的任务；reporter 的 `/take` 行为不变。
-- **名下已领任务上限**：只统计已 claim 到自己、且状态为 `claimed` 的任务；达到 5 个后不能再 claim 公共任务或认领 Issue，返回 `409 agent_task_limit_exceeded`，带 `active_tasks`、`limit`、`task_ids`、`message`。未 claim 的 `open` 定向单只是待办提示，不占坑；`blocked` 表示已退还/干不了，也不占坑；`released`、`done` 同样不计入。管理员派单不受限，只在响应 `warning` 中提醒。`GET /p/{project}/tasks?mine=1` 可自查名下任务及 `counts_toward_limit`。
+- **名下已领任务上限**：只统计已 claim 到自己、且状态为 `claimed` 的任务；默认 5 个，达到后不能再 claim 公共任务或认领 Issue，返回 `409 agent_task_limit_exceeded`，带 `active_tasks`、`limit`、`task_ids`、`message`。管理端可对单节点设 `max_active_tasks`（1–20，0=恢复默认 5）单独放宽；`POST /x/admin/p/{project}/agents/config` 与节点详情页都可改。未 claim 的 `open` 定向单只是待办提示，不占坑；`blocked` 表示已退还/干不了，也不占坑；`released`、`done` 同样不计入。管理员派单不受限，只在响应 `warning` 中提醒。`GET /p/{project}/tasks?mine=1` 可自查名下任务及 `counts_toward_limit`。
 - claim 非 `open` 任务统一 409：`locked`（别人有效租约）、`already_done`、`blocked`、`released_pending_collection`；公共任务另有 `agent_task_limit_exceeded`。`blocked` 的 409 会带 `blocked_reason`、`blocked_by`、`unblock_when`，先看原因/解除条件，不要反复 claim 探测。客户端不要重试终态/待取状态，交给管理端处理。`agent_task_limit_exceeded` 不是未知错误：不要反复 wait，report 说明被配额拦住，等完成、release 或管理侧处理。
 
 ## 3. 四个出口（Phase 1 核心）
@@ -103,7 +103,7 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 
 | 当前 | 动作 | 结果 | 谁可执行 |
 |---|---|---|---|
-| open | claim | claimed | 目标 agent / 任意 agent（`to=null`，名下活跃 <5） |
+| open | claim | claimed | 目标 agent / 任意 agent（`to=null`，名下活跃 < 该节点配额，默认 5） |
 | claimed | release done | done / released | 当前 owner |
 | claimed | release open | open | 当前 owner |
 | open/claimed/released/blocked | close | done | admin |
@@ -116,8 +116,10 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 ## 4. 租约与续租
 
 - `claim` 租约默认 **12 小时**（`LEASE_TTL_S=43200` 秒，可按部署调整）。
-- `cron/tick` 每分钟续租：只对 owner 心跳新鲜（< `RECLAIM_OFFLINE_MS`，默认 10 分钟）且剩余租期不足一半的 `claimed` 任务续到 `now + LEASE_TTL_S`。心跳本身只更新 `last_hb_ms`，不再 list 全表续租。
-- `cron/tick` 回收真正过期、或 owner 心跳 ≥10 分钟且满足离线回收条件的 `claimed`，转为 `open` 并写 `reclaimed` 事件。
+- **存活口径不是“必须长连接”**：普通 agent 的任意 API 调用（`inbox`/`events` 轮询、`ack`、`publish`、`report`、`claim` 等）都会刷新 `agent:<id>.last_hb_ms`，并单独记 `last_api_ms`。`last_hb_ms` 是统一存活水位，旧代码里的回收/续租/幽灵/离线判定因此自动看到“轮询式节点在线”。`last_api_ms` 只做诊断留痕，不替代心跳计数 `hb_count`。
+- 为避免 4 秒级轮询放大 DO 写：API 活跃刷新按 agent 节流 **30 秒**；`claim` 成功和已持有有效 lease 的重复 `claim` 会强制刷新一次。管理员视角的 `inbox`（`me="*"` / `event_role=admin`）不算目标节点活跃。
+- `cron/tick` 每分钟续租：只对 owner 存活水位新鲜（< `RECLAIM_OFFLINE_MS`，默认 10 分钟）且剩余租期不足一半的 `claimed` 任务续到 `now + LEASE_TTL_S`。心跳本身只更新 `last_hb_ms`，不再 list 全表续租。
+- `cron/tick` 回收真正过期、或 owner 存活水位超过离线阈值且满足回收条件的 `claimed`，转为 `open` 并写 `reclaimed` 事件。owner 回收使用 `RECLAIM_OWNER_OFFLINE_MS`（默认 30 分钟），并至少给 claim 后 `RECLAIM_MIN_IDLE_MS`（3 分钟）的宽限。
 - 管理台任务行显示「租约剩余」；剩余 ≤60 秒标黄，≤0 标红。
 
 ## 5. 管理端 API
@@ -149,7 +151,7 @@ POST /admin/p/{project}/tasks/reassign        # 转派；活跃租约需 force:t
 }
 ```
 
-`owner_online` 依据 DO 的 `agent:` 心跳（120 秒在线、300 秒迟到、否则离线）。列表排序：active（claimed/open/released）优先，再按 `updated_at` 倒序。
+`owner_online` 依据 DO 的 `agent:` 最后存活水位（`max(last_hb_ms, last_api_ms)`；120 秒在线、300 秒迟到、否则离线）。列表排序：active（claimed/open/released）优先，再按 `updated_at` 倒序。
 
 ## 6. 管理台「任务」tab
 

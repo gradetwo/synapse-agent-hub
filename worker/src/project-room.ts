@@ -9,6 +9,7 @@ const DEDUPE_TTL_MS = 7 * 86400_000;
 const DEDUPE_LEGACY_MAX = 5000;
 const DEFAULT_TASK_LEASE_MS = 12 * 60 * 60_000; // 任务 claim 默认租约 12h；tick 按心跳新鲜度续，LEASE_TTL_S 可调
 export const ACTIVE_TASK_LIMIT = 5;              // 普通 agent 自领公共任务/Issue 时，名下已 claim 未完成任务上限
+const MAX_ACTIVE_TASKS = 20;                     // 单 agent 公共 claim 配额的可配置上限（管理端按节点放宽）
 const DEFAULT_SURFACE_PARALLEL = 1;              // window/tmux 一次只能跑一个任务
 const DEFAULT_HEADLESS_PARALLEL = 2;             // 无窗口/无 tmux 的循环默认允许两件在途任务
 const MAX_PARALLEL_TASKS = 8;
@@ -29,6 +30,9 @@ const RECLAIM_OFFLINE_MS = 10 * 60_000;
 // 10 分钟继续用于队列/幽灵判定，任务 owner 的回收给 30 分钟宽限。
 const RECLAIM_OWNER_OFFLINE_MS = 30 * 60_000;
 const RECLAIM_MIN_IDLE_MS = 3 * 60_000;
+// 轮询式节点的 API 调用也算存活：last_hb_ms 是“最后存活水位”，last_api_ms 单独留痕。
+// 每 30s 最多写一次，避免 4s 轮询把 DO storage 写放大。
+const API_ALIVE_THROTTLE_MS = 30_000;
 /** 幽灵忙碌的观测期：正常交卷后 active 还会指向 done 任务几秒，过了这个窗口才告警。 */
 const GHOST_NOTICE_MS = 60_000;
 /** 阻塞老化：超过 72 小时仍无进展就要提醒管理侧裁决；同一任务每 7 天只提醒一次。 */
@@ -516,6 +520,25 @@ export class ProjectRoom implements DurableObject {
     return hb > 0 ? Math.max(0, now - hb) : Infinity;
   }
 
+  /** 任意 agent API 调用都是一次存活证明：轮询式节点不一定带常驻心跳。
+   *  last_hb_ms 作为统一存活水位（现有回收/续租/幽灵判定都读它），
+   *  last_api_ms 单独留痕，便于管理侧区分“心跳”与“API 活动”。
+   *  30s 节流，避免高频轮询把 DO storage 写放大；force=true 用于 claim 成功等关键点。 */
+  private async markAgentAlive(agentId: string, force = false) {
+    if (!agentId || agentId === "*") return;
+    const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
+    if (!rec) return;
+    const now = Date.now();
+    if (!force && now - Number(rec.last_api_ms ?? 0) < API_ALIVE_THROTTLE_MS) return;
+    await this.st.put(`agent:${agentId}`,
+      { ...rec, last_hb_ms: now, last_api_ms: now });
+  }
+
+  /** 节点最后存活时间：优先取 API 活动，旧记录只有 last_hb_ms。 */
+  private seenMs(rec: any): number {
+    return Math.max(Number(rec?.last_hb_ms ?? 0), Number(rec?.last_api_ms ?? 0));
+  }
+
   /** 认领失败时的诊断数字：告诉节点/管理侧“空单”是没单、还是单都卡在别人队列里。 */
   /** 最近一次 reclaim 没接管的原因，随空单响应返回，省得管理侧靠猜。 */
   private reclaimSkip: string | null = null;
@@ -722,6 +745,14 @@ export class ProjectRoom implements DurableObject {
     const url = new URL(req.url);
     const action = url.pathname.replace(/^\/do\//, "/").replace(/^\/+/, "");
     const body: any = req.method === "GET" ? null : await req.json().catch(() => null);
+    // 所有普通 agent 的 POST 都是一次 API 存活信号（包括 publish/report/ack/claim/release）。
+    // body 由 Worker 注入 sender/role；管理员动作 role=admin 或内部无 role，不在这里记账。
+    const caller = String(body?.agent_id ?? "").trim();
+    const callerRole = String(body?.role ?? "");
+    if (caller && caller !== "*" && caller === String(body?.sender ?? "")
+        && (callerRole === "agent" || callerRole === "observer")) {
+      await this.markAgentAlive(caller);
+    }
     // 双层保险：即使数据面路由漏配，普通 agent（role=agent/observer）也不能
     // 直接调用管理动作。内部 Worker 调用不带 role，不受影响。
     if (body?.role && body.role !== "admin"
@@ -1331,6 +1362,8 @@ export class ProjectRoom implements DurableObject {
   private async inbox(since: number, topics: string | null, limit: number,
                       me: string | null = null, desc = false, project: string | null = null,
                       eventRole: string = "agent") {
+    // 普通 agent 的 inbox/events 轮询就是存活信号；管理员视角（me="*"）不算。
+    if (eventRole === "agent" && me && me !== "*") await this.markAgentAlive(me);
     since = Math.max(0, Number.isFinite(since) ? since : 0);
     limit = Math.max(1, Math.min(500, Number.isFinite(limit) ? limit : 100));
     // 历史键 `msg:87` 是字符串，字典序里 msg:100 < msg:99，since 游标会失效。
@@ -1510,10 +1543,12 @@ export class ProjectRoom implements DurableObject {
       client_max_parallel_tasks: Number.isFinite(Number(b.max_parallel_tasks))
         ? Math.max(0, Math.min(MAX_PARALLEL_TASKS, Math.floor(Number(b.max_parallel_tasks)))) : null,
       max_parallel_tasks: prev.max_parallel_tasks ?? null,
+      max_active_tasks: prev.max_active_tasks ?? null,
       sdk_version: clientVersion || null,
       sdk_latest: latestVersion || null,
       sdk_outdated: outdated,
       last_hb_ms: now,
+      last_api_ms: prev.last_api_ms ?? null,
       // 幽灵/卡死记账由 tick 写入；心跳整条覆盖 agent 记录时必须原样保留，
       // 否则两个定时器错峰一次就把“已持续多久”清零。
       ghost_since_ms: prev.ghost_since_ms ?? null,
@@ -1656,9 +1691,10 @@ export class ProjectRoom implements DurableObject {
       // 只由 Worker 在响应里提醒，不阻断管理员。
       if (b.enforce_agent_limit === true) {
         const load = await this.activeTaskLoad(to);
-        if (load.active_tasks >= ACTIVE_TASK_LIMIT)
+        const limit = await this.activeTaskLimit(to);
+        if (load.active_tasks >= limit)
           return json({ error: "agent_task_limit_exceeded", active_tasks: load.active_tasks,
-                        limit: ACTIVE_TASK_LIMIT, task_ids: load.task_ids,
+                        limit, task_ids: load.task_ids,
                         hint: "先完成或释放部分任务，再认领新任务；定向任务不受这个上限限制。",
                         use: {
                           mine: { method: "GET", path: `/p/${project}/tasks?mine=1` },
@@ -1715,7 +1751,8 @@ export class ProjectRoom implements DurableObject {
     // S5：指派事件至少落一条定向消息（节点 wait/run 下一次拉取即被唤醒）。
     // 离线节点仍收不到，管理台账用 to_online 明确标出，避免“已派单”造成在线错觉。
     const hb: any = to ? await this.st.get(`agent:${to}`).catch(() => null) : null;
-    const targetAge = hb?.last_hb_ms ? now - Number(hb.last_hb_ms) : Infinity;
+    const targetSeen = this.seenMs(hb);
+    const targetAge = targetSeen > 0 ? now - targetSeen : Infinity;
     return json({ task_id: id, state: "open", seq,
                   issue_id: issueId, issue_linked: issueLinked,
                   priority, deadline_at: deadlineAt, max_attempts: maxAttempts, attempts: 0,
@@ -1843,19 +1880,22 @@ export class ProjectRoom implements DurableObject {
                     queue_position: await this.queuePosition(String(t.to), String(t.task_id ?? t.id ?? "")),
                     hint: "定向任务还在该节点的派单队列，等前序任务释放后会自动下发；现在 claim 会被拒。",
                     use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409);
-    if (t.state === "claimed" && t.owner === b.agent_id && Number(t.lease_until ?? 0) > now)
+    if (t.state === "claimed" && t.owner === b.agent_id && Number(t.lease_until ?? 0) > now) {
+      await this.markAgentAlive(b.agent_id, true);
       return json({ ok: true, task_id: String(t.task_id ?? t.id ?? b.task_id), lease_until: t.lease_until,
                     claim_id: t.claim_id ?? null, claimed_at: t.claimed_at ?? null,
                     claim_expires_at: t.lease_until, lease_expires_at: t.lease_until,
                     already: true, task: t, next: this.taskNext(String(b.project ?? t.project ?? this.projectName()),
                                                                  String(t.task_id ?? t.id ?? b.task_id)) });
+    }
     // 自领公共任务前检查名下已 claim 未完成任务；定向任务不受此限（管理员派单只提醒不拦截）。
     // 过期后重领自己原来的任务时，把该任务本身从计数里排除。
     if (!t.to && (t.state === "open" || (t.state === "claimed" && Number(t.lease_until ?? 0) < now))) {
       const load = await this.activeTaskLoad(b.agent_id, String(t.task_id ?? t.id ?? ""));
-      if (load.active_tasks >= ACTIVE_TASK_LIMIT)
+      const limit = await this.activeTaskLimit(b.agent_id);
+      if (load.active_tasks >= limit)
         return json({ error: "agent_task_limit_exceeded", active_tasks: load.active_tasks,
-                      limit: ACTIVE_TASK_LIMIT, task_ids: load.task_ids,
+                      limit, task_ids: load.task_ids,
                       retryable: false,
                       hint: "先完成或释放部分任务，再领取公共任务；不要换 task_id 反复试。",
                       use: {
@@ -1911,6 +1951,7 @@ export class ProjectRoom implements DurableObject {
                    claim_id: claimId, claimed_at: claimedAt,
                    dispatch_state: "active",
                    lease_until: lease, updated_at: now };
+    await this.markAgentAlive(b.agent_id, true);
     await this.st.put(`task:${b.task_id}`, claimedTask);
     await this.append({ project: b.project, sender: b.agent_id, topic: "task", kind: "claimed",
                         payload: { task_id: b.task_id, title: t.title ?? "", body: t.body ?? "",
@@ -1951,6 +1992,7 @@ export class ProjectRoom implements DurableObject {
       hint: "claim-next 必须带真实 agent_id；由 Worker 注入，节点不要自己伪造。" }, 422);
     const project = String(b?.project ?? this.projectName());
     const now = Date.now();
+    await this.markAgentAlive(agentId);
     const tasks = await this.listRawTasks();
     const taskIdOf = (t: any) => String(t?.task_id ?? t?.id ?? "");
     const excluded = new Set<string>(
@@ -2642,6 +2684,15 @@ export class ProjectRoom implements DurableObject {
     });
   }
 
+  /** 公共 claim 配额：默认 5；管理端可按节点单独放宽（max_active_tasks，0=默认）。
+   *  只影响公共池/Issue 自领，定向任务仍走自己的并发队列，不受这个数字限制。 */
+  private async activeTaskLimit(agentId: string): Promise<number> {
+    const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
+    const raw = Number(rec?.max_active_tasks ?? 0);
+    if (Number.isFinite(raw) && raw >= 1) return Math.min(MAX_ACTIVE_TASKS, Math.floor(raw));
+    return ACTIVE_TASK_LIMIT;
+  }
+
   /** 配额只统计“已 claim 到自己”的 claimed 任务。
    * 未 claim 的 open 定向单只是待办提示，不占坑；blocked 是“干不了/已退还”，
    * 同样不占坑，否则节点会被自己的阻塞单永久锁死（ISS-MWUA0IR3-B2C294）。
@@ -2678,7 +2729,11 @@ export class ProjectRoom implements DurableObject {
   private async activeLoad(b: any) {
     const agentId = String(b?.agent_id ?? "").trim();
     if (!agentId) return json({ error: "agent_id_required" }, 422);
-    return json({ agent_id: agentId, ...(await this.activeTaskLoad(agentId)) });
+    // Worker 的 tasks?mine=1 / bootstrap 会带 seen=true：这两条是纯 Worker 路径，
+    // 不走 inbox/events，需要在这里补一次存活水位。
+    if (b?.seen === true) await this.markAgentAlive(agentId);
+    return json({ agent_id: agentId, ...(await this.activeTaskLoad(agentId)),
+                  limit: await this.activeTaskLimit(agentId) });
   }
 
   private async listTasks() {
@@ -2702,8 +2757,10 @@ export class ProjectRoom implements DurableObject {
       list.forEach((t: any, i: number) => queuePos.set(String(t.task_id ?? t.id ?? ""), i + 1));
     }
     const tasks = [...r.values()].map((t: any) => {
-      const ownerAge = t.owner ? now - Number(agents.get(t.owner)?.last_hb_ms ?? 0) : Infinity;
-      const toAge = t.to ? now - Number(agents.get(t.to)?.last_hb_ms ?? 0) : Infinity;
+      const ownerSeen = t.owner ? this.seenMs(agents.get(t.owner)) : 0;
+      const toSeen = t.to ? this.seenMs(agents.get(t.to)) : 0;
+      const ownerAge = ownerSeen > 0 ? now - ownerSeen : Infinity;
+      const toAge = toSeen > 0 ? now - toSeen : Infinity;
       const deadlineAt = Number(t.deadline_at ?? 0) || null;
       return {
         ...t,
@@ -2940,22 +2997,43 @@ export class ProjectRoom implements DurableObject {
     return json({ ok: true });
   }
 
-  /** 管理端修改单个 agent 的定向任务并发上限；0 表示恢复自动默认。 */
+  /** 管理端修改单个 agent 的定向任务并发上限 / 公共 claim 配额；0 表示恢复默认。
+   *  max_parallel_tasks 控制定向队列一次能下发几件；max_active_tasks 控制公共池/Issue
+   *  自领能占几个槽位。两个值分开，避免为了多跑几路并发把定向派单也一起灌爆。 */
   private async setAgentConfig(b: any) {
     const id = String(b?.agent_id ?? "").trim();
     if (!id) return json({ error: "agent_id_required" }, 422);
-    const raw = Number(b?.max_parallel_tasks);
-    if (!Number.isFinite(raw) || raw < 0 || raw > MAX_PARALLEL_TASKS || Math.floor(raw) !== raw)
-      return json({ error: "bad_max_parallel_tasks", min: 0, max: MAX_PARALLEL_TASKS }, 422);
+    const hasParallel = !!b && Object.prototype.hasOwnProperty.call(b, "max_parallel_tasks");
+    const hasActive = !!b && Object.prototype.hasOwnProperty.call(b, "max_active_tasks");
+    if (!hasParallel && !hasActive)
+      return json({ error: "no_config_field", fields: ["max_parallel_tasks", "max_active_tasks"] }, 422);
     const rec: any = await this.st.get(`agent:${id}`);
     if (!rec) return json({ error: "agent_not_found", agent_id: id }, 404);
-    // 0 = 清除覆盖，回到按 surface 类型自动取默认。
-    const next = { ...rec, max_parallel_tasks: raw > 0 ? raw : null, updated_at: Date.now() };
+    const next: any = { ...rec, updated_at: Date.now() };
+    let parallel = Number(rec.max_parallel_tasks ?? 0);
+    let active = Number(rec.max_active_tasks ?? 0);
+    if (hasParallel) {
+      const raw = Number(b.max_parallel_tasks);
+      if (!Number.isFinite(raw) || raw < 0 || raw > MAX_PARALLEL_TASKS || Math.floor(raw) !== raw)
+        return json({ error: "bad_max_parallel_tasks", min: 0, max: MAX_PARALLEL_TASKS }, 422);
+      // 0 = 清除覆盖，回到按 surface 类型自动取默认。
+      parallel = raw;
+      next.max_parallel_tasks = raw > 0 ? raw : null;
+    }
+    if (hasActive) {
+      const raw = Number(b.max_active_tasks);
+      if (!Number.isFinite(raw) || raw < 0 || raw > MAX_ACTIVE_TASKS || Math.floor(raw) !== raw)
+        return json({ error: "bad_max_active_tasks", min: 0, max: MAX_ACTIVE_TASKS }, 422);
+      // 0 = 清除覆盖，回到默认 ACTIVE_TASK_LIMIT。
+      active = raw;
+      next.max_active_tasks = raw > 0 ? raw : null;
+    }
     await this.st.put(`agent:${id}`, next);
-    // 调高上限后要立刻补发排队任务，否则管理员改完看不到任何变化。
-    const promoted = await this.promoteQueue(this.projectName(), id);
-    return json({ ok: true, agent_id: id, max_parallel_tasks: raw,
-                  effective: await this.agentMaxParallel(id), promoted });
+    // 只有定向并发变化才需要补发排队任务；只改公共配额时无需动队列。
+    const promoted = hasParallel ? await this.promoteQueue(this.projectName(), id) : 0;
+    return json({ ok: true, agent_id: id, max_parallel_tasks: parallel, max_active_tasks: active,
+                  effective: await this.agentMaxParallel(id),
+                  effective_active_tasks: await this.activeTaskLimit(id), promoted });
   }
 
   /** 远程参数：只接受可回滚的安全项；不以消息通道下发命令，避免管理端变成远程执行入口。 */
@@ -3034,9 +3112,10 @@ export class ProjectRoom implements DurableObject {
   }
 
   private agentView(a: any, now = Date.now()) {
-    const age = now - Number(a.last_hb_ms ?? 0);
+    const seen = this.seenMs(a);
+    const age = seen > 0 ? now - seen : Infinity;
     const alive = age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline";
-    return { ...a, alive, age_s: Math.round(age / 1000) };
+    return { ...a, last_seen_ms: seen, alive, age_s: Number.isFinite(age) ? Math.round(age / 1000) : null };
   }
 
   /** 近 30 分钟的客户端异常；列表徽章和详情“最近异常”共用这一口径。 */
@@ -3748,9 +3827,11 @@ export class ProjectRoom implements DurableObject {
     const now = Date.now();
     const agentRecs = await this.st.list<any>({ prefix: "agent:" });
     const agents = [...agentRecs.values()].map((a) => {
-      const age = now - a.last_hb_ms;
-      return { ...a, alive: age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline",
-               age_s: Math.round(age / 1000) };
+      const seen = this.seenMs(a);
+      const age = seen > 0 ? now - seen : Infinity;
+      return { ...a, last_seen_ms: seen,
+               alive: age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline",
+               age_s: Number.isFinite(age) ? Math.round(age / 1000) : null };
     });
     const taskRecs = await this.st.list<Task>({ prefix: "task:" });
     return json({ seq, agents, tasks: [...taskRecs.values()] });
@@ -3768,7 +3849,13 @@ export class ProjectRoom implements DurableObject {
       if (Number(t.pending_submissions ?? 0) > 0) continue;        // 有交付待取，先让管理侧收件
       const claimedAt = Number(t.claimed_at ?? t.updated_at ?? now);
       if (now - claimedAt < RECLAIM_MIN_IDLE_MS) continue;         // 刚 claim 的先别动
-      if ((await this.agentHbAge(String(t.owner), now)) < RECLAIM_OWNER_OFFLINE_MS) continue;  // 租约期内先给长任务宽限
+      // claim/claim-next 是一次性调用时不会顺带发心跳；旧逻辑只看心跳，导致这类节点
+      // claim 200 后 3 分钟（RECLAIM_MIN_IDLE_MS）就被当成离线收走。把 claim 时间也作为
+      // 活跃锚点：每次 claim 至少拿到一个完整的 owner 宽限期；有更新的心跳则从心跳算。
+      const hbAge = await this.agentHbAge(String(t.owner), now);
+      const lastLiveAt = Number.isFinite(hbAge) ? now - hbAge : 0;
+      const livenessAnchor = Math.max(claimedAt, lastLiveAt);
+      if (now - livenessAnchor < RECLAIM_OWNER_OFFLINE_MS) continue;
       const prev = String(t.owner);
       const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
                            to: null, dispatch_state: "closed",
