@@ -158,10 +158,19 @@ fn paste_multiline(target: &str, text: &str) -> Result<(), String> {
     pasted.map(|_| ())
 }
 
+fn paste_settle_delay(pane: &PaneInfo) -> Duration {
+    if matches!(pane.command.as_str(), "codex" | "codex-cli") {
+        // Codex can absorb an immediate Enter while processing the injected draft.
+        Duration::from_millis(250)
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// 只注入文字，不负责验证。`enter` 为 true 时末尾发送一次回车。
 /// 有换行的正文走 bracketed paste，避免 tmux 把每个换行直接当成回车。
 pub fn send_text(target: &str, text: &str, enter: bool) -> Result<(), String> {
-    resolve_pane(target)?;
+    let pane = resolve_pane(target)?;
     let cleaned = crate::ops::strip_control_chars(text);
     let text = cleaned.as_str();
     if text.is_empty() {
@@ -173,6 +182,7 @@ pub fn send_text(target: &str, text: &str, enter: bool) -> Result<(), String> {
         send_literal(target, text)?;
     }
     if enter {
+        std::thread::sleep(paste_settle_delay(&pane));
         run(&["send-keys", "-t", target, "Enter"]).map(|_| ())?;
     }
     Ok(())
@@ -186,20 +196,7 @@ pub fn send_text(target: &str, text: &str, enter: bool) -> Result<(), String> {
 /// 本函数不做 capture 回读：tmux 命令本身成功（pane 存在、文字已注入）就返回成功，
 /// 由调用方 mark_surface_delivered + dedupe 防止重复。
 pub fn deliver_no_verify(target: &str, text: &str, enter: bool) -> Result<bool, String> {
-    let _pane = resolve_pane(target)?;
-    let cleaned = crate::ops::strip_control_chars(text);
-    let text = cleaned.as_str();
-    if text.is_empty() {
-        return Err("发送正文为空".into());
-    }
-    if text.contains('\n') {
-        paste_multiline(target, text)?;
-    } else {
-        send_literal(target, text)?;
-    }
-    if enter {
-        run(&["send-keys", "-t", target, "Enter"])?;
-    }
+    send_text(target, text, enter)?;
     Ok(true)
 }
 
@@ -208,7 +205,7 @@ pub fn deliver_no_verify(target: &str, text: &str, enter: bool) -> Result<bool, 
 /// 返回 Ok(true) 表示 pane 里已经看到标记（已投递/本次已上屏）；
 /// 返回 Ok(false) 表示文字没有在 pane 中读到，调用方应保留 WAL 并稍后重试。
 pub fn deliver(target: &str, text: &str, marker: &str, enter: bool) -> Result<bool, String> {
-    let _pane = resolve_pane(target)?;
+    let pane = resolve_pane(target)?;
     let cleaned = crate::ops::strip_control_chars(text);
     let text = cleaned.as_str();
     let before = capture(target, 2000)?;
@@ -237,8 +234,9 @@ pub fn deliver(target: &str, text: &str, marker: &str, enter: bool) -> Result<bo
         send_literal(target, text)?;
     }
     let mut pasted = String::new();
+    let capture_delay = Duration::from_millis(200).max(paste_settle_delay(&pane));
     for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(capture_delay);
         pasted = capture(target, 2000)?;
         if marker.is_empty() || pasted.contains(marker) {
             break;
