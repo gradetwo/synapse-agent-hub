@@ -759,6 +759,9 @@ mod uia {
             return Ok(());
         }
         super::activate_window(hwnd)?;
+        // 会话切换也要点击左侧列表；同 composer 点击一样，先临时置顶，
+        // 否则测试中的其它 APP 盖住目标时，WindowFromPoint 会把点击送给遮挡窗口。
+        let _top = super::TopmostGuard::hold(hwnd);
         if let Some(current) = current_conversation_title(hwnd) {
             if current.contains(want) {
                 eprintln!("[conversation] 当前会话已匹配：{current:?}");
@@ -841,6 +844,8 @@ mod uia {
             return Ok(());
         }
         super::activate_window(hwnd)?;
+        // 同上：会话列表点击前把目标临时压到最上层，避免点到盖住它的测试窗口。
+        let _top = super::TopmostGuard::hold(hwnd);
         if header_shows(hwnd, want) {
             eprintln!("[conversation] 顶部横幅已是目标会话：{want:?}");
             return Ok(());
@@ -1477,6 +1482,10 @@ pub fn find_input_rect(_hwnd: usize) -> Option<(i32, i32, i32, i32)> {
 #[cfg(windows)]
 fn click_composer_once(hwnd: usize, click_x_ratio: f64, click_y_ratio: f64) -> Result<(), String> {
     activate_window(hwnd)?;
+    // 点击前临时置顶：目标成为前台窗口不等于没有被别的置顶/全屏窗口盖住。
+    // 只 SetForegroundWindow 时 GetForegroundWindow 可能已经等于目标，但目标仍在
+    // 遮挡窗口下面，WindowFromPoint 会把点击判给遮挡窗口。guard 在本轮点击结束自动撤销。
+    let _top = TopmostGuard::hold(hwnd);
     unsafe {
         let h = hwnd as sys::HWND;
         // 再校验一次：activate_window 返回成功后，前台窗口仍可能被系统抢走。

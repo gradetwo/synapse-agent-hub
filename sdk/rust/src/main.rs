@@ -1995,11 +1995,30 @@ fn forward_to_window_impl(cfg: &Cfg, m: &Value) -> bool {
     };
     let (app, hwnd, title) = selected;
     // 目标窗口被别的窗口遮挡时它只是“可见但不在前台”，直接粘贴会把文字送进前台窗口。
-    // 这里先显式切一次前台并打日志，失败的重试策略仍由 send_text_click_paste_checked 负责，
-    // 但日志能区分“窗口没切上去”和“切上去了但输入框没吃到文字”。
-    if winmsg::foreground_hwnd() != hwnd {
+    // 这里必须真的切一次前台：后续 ensure_conversation/send 也可能激活，但不能把
+    // “投送前先切前台”寄托在它们身上——会话为空时，投送入口此前只打日志没有动作。
+    // 切不上去就保留 WAL、不 ACK，避免点击/粘贴落到遮挡窗口。
+    let was_foreground = winmsg::foreground_hwnd() == hwnd;
+    if !was_foreground {
         eprintln!(
             "[window] seq={seq} 目标窗口 {title:?}（{app}）不在前台/被遮挡，先切到前台再投递"
+        );
+    }
+    if let Err(e) = winmsg::activate_window(hwnd) {
+        eprintln!(
+            "[window] seq={seq} 目标窗口 {title:?}（{app}）切前台失败，保留 WAL 且不 ACK：{e}"
+        );
+        return false;
+    }
+    if winmsg::foreground_hwnd() != hwnd {
+        eprintln!(
+            "[window] seq={seq} 目标窗口 {title:?}（{app}）激活后仍不是前台，保留 WAL 且不 ACK"
+        );
+        return false;
+    }
+    if !was_foreground {
+        eprintln!(
+            "[window] seq={seq} 已把目标窗口切到前台 {title:?}（{app}）"
         );
     }
     // 目标会话：如果配置了特殊标题，先确保豆包/目标应用已经切到该会话。
