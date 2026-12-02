@@ -5458,7 +5458,7 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
                                 _ => {}
                             }
                         }
-                        let _ = sock.send(Message::Ping(Vec::new()));
+                        let _ = sock.send(Message::Ping(Vec::new().into()));
                         // 重连期间可能漏掉的积压：按游标连续补拉，避免只补 100 条就切到 WS 而留下空洞
                         for _ in 0..10 {
                             match fetch_inbox(&cfg2, &agent2, &base2, cursor_get(&cfg2.dir), 5,
@@ -5515,7 +5515,7 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool {
                                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
                                 {
                                     timeouts += 1;
-                                    let _ = sock.send(Message::Ping(Vec::new()));
+                                    let _ = sock.send(Message::Ping(Vec::new().into()));
                                     if timeouts >= 2 { eprintln!("[ws] 读两次超时，判定断线"); break; }
                                 }
                                 Err(e) => { eprintln!("[ws] 读失败：{e}"); break; }

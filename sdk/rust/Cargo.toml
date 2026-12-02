@@ -8,7 +8,7 @@ edition = "2021"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["json", "native-certs"] }
-tungstenite = { version = "0.21", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 sha2 = "0.10"   # artifact 上传：本地计算内容寻址 SHA256（对齐 Python hashlib）
 getrandom = "0.2"  # token 生成必须走 OS CSPRNG（Windows 不再用 RandomState 兜底）
 
