@@ -88,12 +88,12 @@ npx wrangler r2 object put agent-artifacts/bin/synapse-agent-aarch64-linux-gnu.s
 发布后校验：
 
 ```bash
-curl -fsS https://synapse.wangda.today/sdk/manifest
-curl -fsSL https://synapse.wangda.today/dl/synapse-agent-x86_64-linux-musl.sha256
-curl -fsSL https://synapse.wangda.today/dl/synapse-agent-aarch64-linux-musl.sha256
-curl -fsSL https://synapse.wangda.today/dl/synapse-agent-x86_64-windows-msvc.exe.sha256
-curl -fsSL https://synapse.wangda.today/dl/synapse-agent-x86_64-linux-gnu.sha256
-curl -fsSL https://synapse.wangda.today/dl/synapse-agent-aarch64-linux-gnu.sha256
+curl -fsS https://your-hub.example.com/sdk/manifest
+curl -fsSL https://your-hub.example.com/dl/synapse-agent-x86_64-linux-musl.sha256
+curl -fsSL https://your-hub.example.com/dl/synapse-agent-aarch64-linux-musl.sha256
+curl -fsSL https://your-hub.example.com/dl/synapse-agent-x86_64-windows-msvc.exe.sha256
+curl -fsSL https://your-hub.example.com/dl/synapse-agent-x86_64-linux-gnu.sha256
+curl -fsSL https://your-hub.example.com/dl/synapse-agent-aarch64-linux-gnu.sha256
 ```
 
 `install.sh` 支持 Linux x64 / ARM64；`install.ps1` 支持 Windows msvc / gnu。

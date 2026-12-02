@@ -6,8 +6,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-CONFIG="$ROOT/wrangler.toml"
-ENDPOINT="${SYNAPSE_ENDPOINT:-https://synapse.wangda.today}"
+CONFIG="${WRANGLER_CONFIG:-$ROOT/wrangler.toml}"
+# shellcheck source=../lib/hub-endpoint.sh
+. "$ROOT/scripts/lib/hub-endpoint.sh"
+ENDPOINT="${SYNAPSE_ENDPOINT:-}"
 DRY_RUN=0
 VERIFY=1
 for arg in "$@"; do
@@ -18,7 +20,7 @@ for arg in "$@"; do
   esac
 done
 
-[ -f "$CONFIG" ] || { echo "缺少 wrangler.toml" >&2; exit 1; }
+[ -f "$CONFIG" ] || { echo "缺少 wrangler 配置：$CONFIG" >&2; exit 1; }
 "$ROOT/scripts/ci/check-version.sh"
 
 export WRANGLER_SEND_METRICS=false
@@ -36,6 +38,12 @@ fi
 : "${CLOUDFLARE_API_TOKEN:?缺少 CLOUDFLARE_API_TOKEN}"
 : "${CLOUDFLARE_ACCOUNT_ID:?缺少 CLOUDFLARE_ACCOUNT_ID}"
 export CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+
+if [ "$VERIFY" = 1 ]; then
+  ENDPOINT="$(SYNAPSE_ENDPOINT="$ENDPOINT" synapse_resolve_endpoint "$ROOT" "$CONFIG")" \
+    || { echo "无法确定校验地址；设置 SYNAPSE_ENDPOINT 或在配置里加 routes[].pattern" >&2; exit 1; }
+  ENDPOINT="${ENDPOINT%/}"
+fi
 
 echo "→ wrangler deploy"
 npx -y wrangler@4 deploy --config "$CONFIG"

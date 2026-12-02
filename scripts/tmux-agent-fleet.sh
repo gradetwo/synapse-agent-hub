@@ -13,7 +13,7 @@
 #     --session dev-fleet \
 #     --command 'codex' \
 #     --project yeban \
-#     --endpoint https://synapse.wangda.today \
+#     --endpoint https://your-hub.example.com \
 #     --tokens-file ~/.synapse-tokens.txt
 #
 # tokens 文件格式（每行一个，二选一）：
@@ -42,8 +42,8 @@ SESSION=""
 COMMAND=""
 WORKDIR="$PWD"
 STATE_ROOT=""
-ENDPOINT="${SYNAPSE_ENDPOINT:-https://synapse.wangda.today}"
-PROJECT="${SYNAPSE_PROJECT:-yeban}"
+ENDPOINT="${SYNAPSE_ENDPOINT:-}"
+PROJECT="${SYNAPSE_PROJECT:-}"
 AGENT_PREFIX="agent"
 AGENT_IDS_CSV=""
 TOKENS_FILE=""
@@ -75,8 +75,8 @@ usage() {
 up 必填:
   --count N                  agent 数量，或 --agent-ids a,b,c
   --command CMD              每个 pane 启动的 TUI 命令，如 'codex' / 'claude' / 'bash -lc codex'
-  --project NAME             项目，默认 $SYNAPSE_PROJECT 或 yeban
-  --endpoint URL             默认 $SYNAPSE_ENDPOINT 或 https://synapse.wangda.today
+  --project NAME             项目（或 SYNAPSE_PROJECT）；不再使用内置默认项目
+  --endpoint URL             服务地址（或 SYNAPSE_ENDPOINT）；不再使用生产域名默认值
   token 来源（三选一；--reuse 时可省略）:
     --tokens-file PATH       每行 agent_id=token，或按顺序只写 token
     --token TOKEN            仅 count=1 时可用
@@ -213,6 +213,8 @@ if [ "$CMD" = "down" ]; then
 fi
 
 [ -n "$COMMAND" ] || die "up 需要 --command '<TUI 命令>'"
+[ -n "$ENDPOINT" ] || die "up 需要 --endpoint 或 SYNAPSE_ENDPOINT（不再回退到作者生产域名）"
+[ -n "$PROJECT" ] || die "up 需要 --project 或 SYNAPSE_PROJECT（不再回退到 yeban）"
 [ -d "$WORKDIR" ] || die "--workdir 不存在：$WORKDIR"
 WORKDIR="$(cd "$WORKDIR" && pwd)"
 ENDPOINT="${ENDPOINT%/}"

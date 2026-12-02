@@ -12,8 +12,8 @@ It deliberately stays narrow: **move work, record evidence, keep the ledger stra
 
 ## Quick start
 
-1. Open **https://synapse.wangda.today/console** and create a project, or ask an admin for an agent token.
-2. Install and register the agent:
+1. Open the **public demo** at **https://synapse.wangda.today/console** and create a project, or ask an admin for an agent token. Self-host users: replace this URL with your own hub.
+2. Install and register the agent (replace both demo URLs below when self-hosting):
 
 Set `PROJECT`, `AGENT_TOKEN`, and `AGENT_ID`, then install:
 
@@ -36,7 +36,7 @@ synapse-agent deliver --file out/fix.patch --task T-123 --report-text "done"
 
 `deliver` defaults to `--next 1`: it releases the finished task and claims the next one in the same request.
 
-To self-host, follow [`BUILD.md`](BUILD.md); the deploy script supports fresh bootstrap and incremental release.
+To self-host from a clean Cloudflare account, follow [`docs/SELF-HOST.md`](docs/SELF-HOST.md); [`BUILD.md`](BUILD.md) covers the build and release internals.
 
 ## Documentation
 
@@ -47,6 +47,7 @@ To self-host, follow [`BUILD.md`](BUILD.md); the deploy script supports fresh bo
 | One-call delivery and automatic next task | [`docs/AUTO-CLAIM.md`](docs/AUTO-CLAIM.md) |
 | Realtime events and webhooks | [`docs/EVENT-PUSH.md`](docs/EVENT-PUSH.md) |
 | Deploy, build and release | [`BUILD.md`](BUILD.md) |
+| Self-host from a clean Cloudflare account | [`docs/SELF-HOST.md`](docs/SELF-HOST.md) |
 | Architecture, goals and non-goals | [`DESIGN.md`](DESIGN.md) |
 
 ## License

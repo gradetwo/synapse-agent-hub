@@ -439,6 +439,16 @@ fn resolve_target(app: &str, title: &str, default_app: &str) -> Result<winmsg::W
     Err("未指定目标窗口：请用 --app <应用名>（如 豆包），或先运行 win-config --app 豆包 设置默认目标".into())
 }
 
+/// 这些子命令只操作本机配置/窗口/服务，不访问 `/p/{project}`，因此不强制 project。
+/// 其余命令（含未来新增的网络命令）默认都要求显式 project，避免静默落到作者实例的默认项目。
+fn command_requires_project(cmd: &str) -> bool {
+    !matches!(cmd,
+        "autostart" | "service" | "disk" | "disk-clean" | "restore" | "restore-config" |
+        "retry-reset" | "upgrade" | "tmux-config" | "tui-config" | "tmux-list" | "tmux-send" |
+        "win-config" | "win-list" | "win-raise" | "uia-dump" | "win-probe" | "uia-text" |
+        "win-send" | "win-read" | "bus-serve" | "bus-send")
+}
+
 impl Cfg {
     /// 是否开启了任意外部投递面（含服务端远程覆盖）。
     fn surface_forward(&self) -> bool {
@@ -559,7 +569,7 @@ fn parse_cli_argv(argv: Vec<String>) -> (String, HashMap<String, String>) {
             .or_else(|| saved["project"].as_str().map(|s| s.to_string()))
             .or_else(|| std::env::var("SYNAPSE_PROJECT").ok().filter(|s| !s.trim().is_empty()))
             .or_else(|| std::env::var("YANSHI_PROJECT").ok().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| "yanshi".into());
+            .unwrap_or_default();
         let token = map.get("token").cloned()
             .or_else(|| saved["token"].as_str().map(|s| s.to_string()))
             .or_else(|| std::env::var("SYNAPSE_TOKEN").ok().filter(|s| !s.trim().is_empty()))
@@ -2314,6 +2324,10 @@ fn main() {
         return;
     }
     let cfg = Cfg::from_args();
+    if cfg.project.trim().is_empty() && command_requires_project(&cfg.cmd) {
+        eprintln!("✗ 缺少 project：请用 --project <name>、环境变量 SYNAPSE_PROJECT，或先运行 init 写入 config.json；不会静默使用默认项目");
+        std::process::exit(2);
+    }
     load_error_outbox(&cfg.dir);
     {
         std::panic::set_hook(Box::new(|info| {
@@ -6505,10 +6519,20 @@ mod discovery_tests {
     #[test]
     fn init_rejects_doc_template_identity() {
         assert_eq!(init_template_field("https://example.com", "p", "a", "t"), Some("endpoint"));
-        assert_eq!(init_template_field("https://synapse.wangda.today", "p", "a", "t"), Some("project"));
-        assert_eq!(init_template_field("https://synapse.wangda.today", "yeban", "a", "t"), Some("agent"));
-        assert_eq!(init_template_field("https://synapse.wangda.today", "yeban", "doubao-dev-003", "..."), Some("token"));
-        assert_eq!(init_template_field("https://synapse.wangda.today", "yeban", "doubao-dev-003", "real"), None);
+        assert_eq!(init_template_field("https://hub.example.test", "p", "a", "t"), Some("project"));
+        assert_eq!(init_template_field("https://hub.example.test", "yeban", "a", "t"), Some("agent"));
+        assert_eq!(init_template_field("https://hub.example.test", "yeban", "doubao-dev-003", "..."), Some("token"));
+        assert_eq!(init_template_field("https://hub.example.test", "yeban", "doubao-dev-003", "real"), None);
+    }
+
+    #[test]
+    fn only_projectless_commands_skip_project_requirement() {
+        assert!(command_requires_project("init"));
+        assert!(command_requires_project("run"));
+        assert!(command_requires_project("deliver"));
+        assert!(!command_requires_project("win-config"));
+        assert!(!command_requires_project("upgrade"));
+        assert!(command_requires_project("bridge"));
     }
 }
 

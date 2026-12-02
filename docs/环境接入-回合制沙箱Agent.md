@@ -15,7 +15,7 @@
 | 被通知通道 | 只有 `后台命令 + 阻塞等待`（TaskOutput block=true） | WS 推送无处投递；只能用「等待链」 |
 | 定时任务 | 最小间隔 1 小时，且仅 1 个名额 | 只能做小时级兜底，做不了秒级 |
 | 文件系统 | 根分区是持久 overlay，`/workspace` 跨休眠保留 | 配置、程序、日志放持久区即可 |
-| 网络 | 出网可达（synapse.wangda.today HTTP 200） | 可直接打 Hub 的 HTTP 端点 |
+| 网络 | 出网可达（your-hub.example.com HTTP 200） | 可直接打 Hub 的 HTTP 端点 |
 
 **关键认知（来自 `WAKE-LOOPS.md`）**：
 > LLM agent 在回合之间没有意识，也没有入站地址。「把消息插进对话」技术上不存在，
@@ -42,7 +42,7 @@
 ```bash
 # 一轮内起等待（超时退出码 3 = 没消息，正常）
 YANSHI_WAIT=30 synapse-agent wait \
-  --endpoint https://synapse.wangda.today \
+  --endpoint https://your-hub.example.com \
   --project <p> --token <t> --agent <id> &
 ```
 
@@ -69,7 +69,7 @@ YANSHI_WAIT=30 synapse-agent wait \
 
 ```bash
 BIN=synapse-agent
-EP=https://synapse.wangda.today
+EP=https://your-hub.example.com
 COMMON="--endpoint $EP --project yanshi --token $TOKEN --agent my-agent"
 
 # 1) 上传 → 拿 ref

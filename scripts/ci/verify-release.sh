@@ -5,7 +5,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DIST="${1:-$ROOT/dist}"
-ENDPOINT="${SYNAPSE_ENDPOINT:-https://synapse.wangda.today}"
+CONFIG="${WRANGLER_CONFIG:-$ROOT/wrangler.toml}"
+# shellcheck source=../lib/hub-endpoint.sh
+. "$ROOT/scripts/lib/hub-endpoint.sh"
+ENDPOINT="${SYNAPSE_ENDPOINT:-}"
+ENDPOINT="$(SYNAPSE_ENDPOINT="$ENDPOINT" synapse_resolve_endpoint "$ROOT" "$CONFIG")" \
+  || { echo "无法确定校验地址；设置 SYNAPSE_ENDPOINT 或在配置里加 routes[].pattern" >&2; exit 1; }
 ENDPOINT="${ENDPOINT%/}"
 [ -d "$DIST" ] || { echo "dist 不存在：$DIST" >&2; exit 1; }
 

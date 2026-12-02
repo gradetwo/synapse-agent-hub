@@ -796,8 +796,11 @@ export class Client {
   async upgrade(apply = false) {
     const info = await this.checkUpdate();
     if (!info.update) return { ...info, action: "already-latest" };
+    let installPath = String(info.installUrl ?? "/dl/install.sh").replace(/^https?:\/\/[^/]+/i, "") || "/dl/install.sh";
+    if (!installPath.startsWith("/")) installPath = "/" + installPath;
+    const endpoint = this.opts.endpoint.replace(/\/+$/, "");
     const cmd = process.env.SYNAPSE_UPGRADE_CMD ?? process.env.YANSHI_UPGRADE_CMD ?? "";
-    if (!apply) return { ...info, action: "manual", cmd: cmd || "curl -fsSL <endpoint>/dl/install.sh | sh" };
+    if (!apply) return { ...info, action: "manual", cmd: cmd || `curl -fsSL ${endpoint}${installPath} | sh` };
     if (!cmd) return { ...info, action: "refused", why: "未设置 SYNAPSE_UPGRADE_CMD，拒绝自动执行远程脚本" };
     const r = spawnSync("sh", ["-c", cmd], { stdio: "inherit" });
     return { ...info, action: "ran", rc: r.status ?? 1 };

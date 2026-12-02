@@ -590,12 +590,14 @@ async function accessIdentityFromCookie(req: Request): Promise<string | null> {
   } catch { return null; }
 }
 
-/** 管理台第二道门：Access 邮箱必须命中白名单。默认只允许仓库主，
- *  部署到别的团队时用 ADMIN_EMAILS（逗号分隔）覆盖。 */
+/** 管理台第二道门：Access 邮箱必须显式命中 ADMIN_EMAILS。
+ *  未配置时 fail-closed，避免新部署把管理权落到作者邮箱或任意 Access 用户；
+ *  使用 Access 的实例必须在 wrangler 配置里填写自己的邮箱（逗号分隔）。 */
 function adminEmailAllowed(env: Env, email?: string | null): boolean {
   if (!email) return false;
-  const allow = String(env.ADMIN_EMAILS ?? "gradetwo@gmail.com")
+  const allow = String(env.ADMIN_EMAILS ?? "")
     .split(/[,\s]+/).filter(Boolean).map((e) => e.toLowerCase());
+  if (allow.length === 0) return false;
   return allow.includes(email.toLowerCase());
 }
 
@@ -5641,7 +5643,7 @@ async function sessEpoch(env: Env): Promise<string> {
 async function makeSession(agentId: string, secret: string, ep = "0") {
   if (!secret) throw new Error("session_secret_missing");   // 未配置密钥时不要签发可伪造会话
   const exp = Date.now() + 8 * 3600_000;
-  // 身份必须 base64url 编码：Access 邮箱形如 gradetwo@gmail.com，含 "." 会把
+  // 身份必须 base64url 编码：Access 邮箱形如 user@example.com，含 "." 会把
   // 点分字段切坏（线上实测 session 恒为 false 的根因）。
   const who = b64urlEncode(agentId);
   const payload = `${exp}.${who}.${ep}`;

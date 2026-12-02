@@ -64,7 +64,7 @@ jobs:
       - name: bash syntax
         run: |
           set -e
-          for f in scripts/*.sh scripts/ci/*.sh; do
+          for f in scripts/*.sh scripts/ci/*.sh scripts/lib/*.sh; do
             [ -f "$f" ] || continue
             bash -n "$f"
             echo "ok $f"

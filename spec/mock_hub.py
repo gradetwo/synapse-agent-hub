@@ -30,7 +30,7 @@ PROJECTS = {"yanshi": {"project": "yanshi", "display_name": "偃师", "status": 
                         "updated_at": int(time.time() * 1000)}}
 PROJECT_AUDIT = []
 POLICY = {"mode": "all", "projects": []}
-REPO_ENV = {"repo": "gradetwo/synapse-agent-hub", "branch": "main"}
+REPO_ENV = {"repo": "example/synapse-agent-hub", "branch": "main"}
 STATE = {}          # project -> dict(seq, msgs, dedupe, hb, tasks, acks, bc, superseded)
 SUBS = {}           # (project, sid) -> dict
 BLOBS = {}          # (project, sha) -> bytes

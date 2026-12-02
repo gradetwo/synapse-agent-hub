@@ -37,7 +37,7 @@
 你「在线」与否与是否继续循环无关。
 
 参数：
-ENDPOINT=https://synapse.wangda.today
+ENDPOINT=https://your-hub.example.com
 PROJECT=<项目 slug，例如 yeban>
 AGENT_ID=<你的 agent id，例如 doubao-dev-001>
 

@@ -2,7 +2,7 @@
 """hubctl —— 集成者的管理端 CLI（只打 control plane，与面板同源策略）。
 
 用法：
-  export HUB=https://synapse.wangda.today
+  export HUB=https://your-hub.example.com
   export HUB_ADMIN_TOKEN=...
   python3 scripts/hubctl projects
   python3 scripts/hubctl agents --project yanshi

@@ -47,7 +47,7 @@ export SYNAPSE_ADMIN_TOKEN='<admin token>'
   --session yeban-fleet \
   --command 'codex' \
   --project yeban \
-  --endpoint https://synapse.wangda.today \
+  --endpoint https://your-hub.example.com \
   --tokens-file ~/.synapse-tokens.txt
 ```
 

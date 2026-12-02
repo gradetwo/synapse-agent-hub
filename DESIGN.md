@@ -507,8 +507,8 @@ macOS / Windows 的资源采集是**后续平台补丁**，不是已实现能力
 ### 一条命令
 
 ```bash
-curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
-  --endpoint https://synapse.wangda.today --project yanshi --token '<TOKEN>' --agent doubao-client
+curl -fsSL https://your-hub.example.com/dl/install.sh | sh -s -- \
+  --endpoint https://your-hub.example.com --project yanshi --token '<TOKEN>' --agent doubao-client
 ```
 
 `install.sh`：识别 `uname -s/-m`；当前只接受 `linux-x64`，下载静态 musl 二进制并从 `.sha256` 边车或

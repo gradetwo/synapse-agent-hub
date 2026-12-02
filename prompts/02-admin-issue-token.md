@@ -19,7 +19,7 @@ KEEP_SOURCE=true|false（仅 move 使用）
 ## 签发新 token（同一项目）
 
 ```bash
-export HUB=https://synapse.wangda.today
+export HUB=https://your-hub.example.com
 export HUB_ADMIN_TOKEN="<ADMIN_TOKEN>"
 
 curl -fsS -X POST "$HUB/x/admin/agents" \

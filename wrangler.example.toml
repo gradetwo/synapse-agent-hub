@@ -1,0 +1,69 @@
+# Synapse self-host template.
+#
+# 不要直接提交包含真实 D1 / Access / 邮箱的配置。
+# 生成方式：
+#   cp wrangler.example.toml wrangler.selfhost.toml
+#   然后替换下面所有占位符
+# 或：
+#   ./scripts/selfhost-init.sh --d1-id <id> --admin-email <you@example.com>
+#
+# 部署：
+#   WRANGLER_CONFIG=wrangler.selfhost.toml ./scripts/deploy.sh bootstrap --fresh --yes
+
+name = "synapse-agent-hub"
+main = "worker/src/worker.ts"
+compatibility_date = "2026-11-01"
+
+# 默认走 workers.dev，最容易起一个可访问的实例。
+# 绑定自定义域名时，把 routes 打开并替换 pattern；同时可以把 workers_dev 设为 false。
+workers_dev = true
+# routes = [
+#   { pattern = "hub.yourdomain.com", custom_domain = true }
+# ]
+
+# 每项目一个 Durable Object（单线程 ⇒ 递增 seq + 免锁 CAS）
+[[durable_objects.bindings]]
+name = "PROJECT_ROOM"
+class_name = "ProjectRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ProjectRoom"]
+
+# 共享层：项目注册表 / 令牌 / 历史采样 / 交付索引
+[[d1_databases]]
+binding = "DB"
+database_name = "agent_hub"
+# 创建 D1 后替换：npx wrangler d1 create agent_hub
+database_id = "__D1_DATABASE_ID__"
+
+# 共享对象存储：p/{project}/artifacts/{sha256}
+[[r2_buckets]]
+binding = "BLOBS"
+bucket_name = "__R2_BUCKET__"
+
+# 每分钟：回收过期租约、催未确认广播、算滞后
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+# Cloudflare Access（可选）。使用 Access 时填 team domain 和 application AUD；
+# 不使用时保持空字符串，靠 admin token 登录。
+CF_ACCESS_TEAM_DOMAIN = "__CF_ACCESS_TEAM_DOMAIN__"
+CF_ACCESS_AUD = "__CF_ACCESS_AUD__"
+# 管理台第二道门：只有这些 Access 邮箱能直接进入；逗号分隔。
+# 未配置时 Access 身份一律拒绝（fail-closed），请至少填一个自己的邮箱。
+ADMIN_EMAILS = "__ADMIN_EMAILS__"
+HEARTBEAT_PERIOD_S = "60"
+HEARTBEAT_LATE_S = "300"
+HEARTBEAT_OFFLINE_S = "600"
+LEASE_TTL_S = "43200"
+MAX_SUBMISSION_MB = "100"
+# S2：交付 base 提交/合入提交的远端存在性检查；留空则只做 patch 结构校验。
+# 自部署通常填你自己的 owner/repo；留空不会误用作者的仓库。
+GITHUB_REPO = "__GITHUB_REPO__"
+
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = true

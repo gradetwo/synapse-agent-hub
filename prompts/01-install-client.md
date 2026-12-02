@@ -5,7 +5,7 @@
 ## 输入
 
 ```text
-ENDPOINT=https://synapse.wangda.today
+ENDPOINT=https://your-hub.example.com
 PROJECT=<项目 slug，例如 yanshi>
 TOKEN=<一次性 agent token>
 AGENT_ID=<可选，建议填写稳定 ID，例如 doubao-client>
@@ -38,15 +38,15 @@ set -eu
 test "$(uname -s)" = "Linux"
 test "$(uname -m)" = "x86_64"
 
-curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
-  --endpoint https://synapse.wangda.today \
+curl -fsSL https://your-hub.example.com/dl/install.sh | sh -s -- \
+  --endpoint https://your-hub.example.com \
   --project "<PROJECT>" \
   --token "<TOKEN>" \
   --agent "<AGENT_ID>"
 
 # 校验安装结果；不要打印 config.json 内容
 "$HOME/.local/bin/synapse-agent" status
-curl -fsS https://synapse.wangda.today/ver
+curl -fsS https://your-hub.example.com/ver
 ```
 
 安装脚本的常驻行为只有一个口径：先探测 systemd 用户会话——有则注册 `synapse-agent.service`（开机自启、崩溃自拉）；没有或注册失败，则脱离会话后台启动（优先 `setsid`，无 `setsid` 时才用 `nohup`）。哪条路生效以脚本输出的结论行为准，不要自己猜，也不要另发明一套拉起方式。有 systemd 时检查：

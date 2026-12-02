@@ -1,16 +1,21 @@
 #!/bin/sh
 # synapse-agent 二进制下载辅助（维护者用）
-# 客户端主入口是 https://synapse.wangda.today/dl/install.sh（含 init/token/systemd）
+# 客户端主入口是 <你的 Hub>/dl/install.sh（含 init/token/systemd）
 # 用法：
-#   sh sdk/rust/install.sh
+#   YANSHI_BASE=https://你的-hub  sh sdk/rust/install.sh
 # 可选环境变量：
-#   YANSHI_BASE     服务地址（默认 https://synapse.wangda.today）
+#   YANSHI_BASE     服务地址（必填；也接受 SYNAPSE_ENDPOINT）
 #   YANSHI_BIN_DIR  安装目录（默认 /usr/local/bin，不可写时退到 ~/.local/bin）
 #   YANSHI_VERSION  保留位，当前只发布 latest
 #   YANSHI_LIBC     musl（默认）或 gnu（动态 glibc 版，受限环境用）
 set -eu
 
-BASE="${YANSHI_BASE:-https://synapse.wangda.today}"
+BASE="${YANSHI_BASE:-${SYNAPSE_ENDPOINT:-}}"
+BASE="${BASE%/}"
+[ -n "$BASE" ] || {
+  printf '错误：必须设置 YANSHI_BASE 或 SYNAPSE_ENDPOINT（不再内置生产域名）\n' >&2
+  exit 2
+}
 LIBC="${YANSHI_LIBC:-musl}"
 case "$LIBC" in
   musl|gnu) ;;

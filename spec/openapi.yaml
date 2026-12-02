@@ -10,8 +10,8 @@ info:
     或 Cloudflare Access 会话。`/admin/*` 的浏览器别名是 `/console/admin/*`，CLI 别名是
     `/x/admin/*`。所有时间戳由服务端盖章，`seq` 是唯一排序与续传依据。
 servers:
-  - url: https://synapse.wangda.today
-    description: 生产环境
+  - url: /
+    description: 当前 Hub 实例（同源；自部署时由调用方替换 origin）
   - url: http://127.0.0.1:8787
     description: 本地 mock / wrangler dev
 security:

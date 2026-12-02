@@ -25,7 +25,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-CONFIG="$ROOT/wrangler.toml"
+# shellcheck source=lib/hub-endpoint.sh
+. "$ROOT/scripts/lib/hub-endpoint.sh"
+
+CONFIG="${WRANGLER_CONFIG:-$ROOT/wrangler.toml}"
 STATE_FILE="$ROOT/.deploy-state"
 DIST="$ROOT/dist"
 RUST_DIR="$ROOT/sdk/rust"
@@ -62,7 +65,7 @@ MIGRATION=""
 REUSE_D1=0
 REUSE_R2=0
 DATABASE_ID=""
-ENDPOINT="${SYNAPSE_ENDPOINT:-https://synapse.wangda.today}"
+ENDPOINT="${SYNAPSE_ENDPOINT:-}"
 BUCKET=""
 D1=""
 NO_ADMIN=0
@@ -116,10 +119,14 @@ bootstrap 选项：
   --skip-worker        不执行首次 wrangler deploy（一般不要用）
 
 通用选项：
-  --endpoint URL       默认 https://synapse.wangda.today
-  --bucket NAME        R2 bucket，默认读 wrangler.toml
-  --d1 NAME            D1 database，默认读 wrangler.toml
+  --endpoint URL       默认从 wrangler 配置的 routes[].pattern 推导；无路由时必须显式提供
+  --bucket NAME        R2 bucket，默认读 wrangler 配置
+  --d1 NAME            D1 database，默认读 wrangler 配置
   -h, --help
+
+环境变量：
+  WRANGLER_CONFIG      指定 wrangler 配置，默认 ./wrangler.toml（自部署可用 wrangler.selfhost.toml）
+  SYNAPSE_ENDPOINT     显式公网地址，优先级高于 routes[].pattern
 
 示例：
   # 日常线上更新：自动检测变化，编译/上传五套 binary，必要时 deploy Worker
@@ -322,8 +329,14 @@ init_config() {
   [ -f "$CONFIG" ] || die "找不到 $CONFIG"
   if [ -z "$BUCKET" ]; then BUCKET="$(toml_value bucket_name)"; fi
   if [ -z "$D1" ]; then D1="$(toml_value database_name)"; fi
-  [ -n "$BUCKET" ] || die "无法从 wrangler.toml 读取 bucket_name，用 --bucket 指定"
-  [ -n "$D1" ] || die "无法从 wrangler.toml 读取 database_name，用 --d1 指定"
+  [ -n "$BUCKET" ] || die "无法从 wrangler 配置读取 bucket_name，用 --bucket 指定"
+  [ -n "$D1" ] || die "无法从 wrangler 配置读取 database_name，用 --d1 指定"
+}
+
+resolve_endpoint() {
+  ENDPOINT="$(SYNAPSE_ENDPOINT="$ENDPOINT" synapse_resolve_endpoint "$ROOT" "$CONFIG")" \
+    || die "无法确定 Hub 地址；请用 --endpoint 或 SYNAPSE_ENDPOINT 指定"
+  ENDPOINT="${ENDPOINT%/}"
 }
 
 read_versions() {
@@ -671,9 +684,9 @@ deploy_worker() {
   local dry
   dry="$(mktemp -d "${TMPDIR:-/tmp}/synapse-worker-dry.XXXXXX")"
   info "Worker dry-run：$dry"
-  run_wrangler deploy --dry-run --outdir "$dry"
+  run_wrangler deploy --config "$CONFIG" --dry-run --outdir "$dry"
   info "Worker deploy"
-  run_wrangler deploy
+  run_wrangler deploy --config "$CONFIG"
 }
 
 # ── 线上校验 ─────────────────────────────────────────────────
@@ -682,6 +695,7 @@ verify_release() {
     info "跳过线上校验"
     return 0
   fi
+  resolve_endpoint
   info "校验 $ENDPOINT"
   local ver manifest remote_build remote_commit target name file remote_sha local_sha
   ver="$(curl -fsS --max-time 15 "$ENDPOINT/ver")"
@@ -755,6 +769,9 @@ release_flow() {
 
   if [ "$DRY_RUN" != 1 ]; then
     run_wrangler whoami >/dev/null
+    if [ "$SKIP_VERIFY" = 0 ]; then
+      resolve_endpoint
+    fi
   fi
   confirm release
 
@@ -774,6 +791,7 @@ bootstrap_flow() {
   [ "$FRESH" = 1 ] || die "bootstrap 只用于空账号；确认空账号后加 --fresh"
   check_tools
   init_config
+  resolve_endpoint
   check_versions
   confirm bootstrap
 

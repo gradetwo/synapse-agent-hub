@@ -3,14 +3,14 @@
 # 也支持 -Binary 指定本机已编译的 exe，跳过下载。
 #
 # 一行安装（下载脚本到内存执行，参数走环境变量，绕开 iex 无法传参 + 执行策略）：
-#   $env:SYNAPSE_ENDPOINT="https://synapse.wangda.today"; $env:SYNAPSE_PROJECT="yanshi"; `
-#     iwr "https://synapse.wangda.today/dl/install.ps1" | iex        # 不给 token 也能装：走自助注册
+#   $env:SYNAPSE_ENDPOINT="https://your-hub.example.com"; $env:SYNAPSE_PROJECT="your-project"; `
+#     iwr "https://your-hub.example.com/dl/install.ps1" | iex        # 不给 token 也能装：走自助注册
 #
 # 常规用法（存成文件）：
-#   .\install.ps1 -Endpoint https://synapse.wangda.today -Project yanshi                      # 零手工
-#   .\install.ps1 -Endpoint https://synapse.wangda.today -Project yanshi -Token <TOKEN>
-#   .\install.ps1 -Endpoint https://synapse.wangda.today -Project yanshi -Token <TOKEN> -WindowApp 豆包 -WindowConversation "◆dou-win-133"
-#   .\install.ps1 -Endpoint https://synapse.wangda.today -Project yanshi -Token <TOKEN> -Binary .\synapse-agent.exe
+#   .\install.ps1 -Endpoint https://your-hub.example.com -Project your-project                      # 零手工
+#   .\install.ps1 -Endpoint https://your-hub.example.com -Project your-project -Token <TOKEN>
+#   .\install.ps1 -Endpoint https://your-hub.example.com -Project your-project -Token <TOKEN> -WindowApp 豆包 -WindowConversation "◆dou-win-133"
+#   .\install.ps1 -Endpoint https://your-hub.example.com -Project your-project -Token <TOKEN> -Binary .\synapse-agent.exe
 #
 # 注意：token 只写入本地配置，不打印；配置目录为 $HOME\.synapse-agent。
 param(

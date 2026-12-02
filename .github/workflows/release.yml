@@ -143,19 +143,19 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_BUCKET: ${{ vars.R2_BUCKET || 'agent-artifacts' }}
           R2_RETRIES: "4"
-          SYNAPSE_ENDPOINT: ${{ vars.SYNAPSE_ENDPOINT || 'https://synapse.wangda.today' }}
+          SYNAPSE_ENDPOINT: ${{ vars.SYNAPSE_ENDPOINT }}
         run: ./scripts/ci/publish-r2.sh
 
       - name: Deploy Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          SYNAPSE_ENDPOINT: ${{ vars.SYNAPSE_ENDPOINT || 'https://synapse.wangda.today' }}
+          SYNAPSE_ENDPOINT: ${{ vars.SYNAPSE_ENDPOINT }}
         run: ./scripts/ci/deploy-worker.sh
 
       - name: Verify public downloads
         env:
-          SYNAPSE_ENDPOINT: ${{ vars.SYNAPSE_ENDPOINT || 'https://synapse.wangda.today' }}
+          SYNAPSE_ENDPOINT: ${{ vars.SYNAPSE_ENDPOINT }}
         run: ./scripts/ci/verify-release.sh dist
 
       - name: Create or update GitHub Release

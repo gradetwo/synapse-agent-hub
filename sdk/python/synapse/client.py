@@ -1101,17 +1101,25 @@ class Client:
                 "notes": m.get("notes", [])}
 
     def upgrade(self, run: bool = False) -> dict:
-        """默认只给命令；run=True 且设置了 YANSHI_UPGRADE_CMD 才真正执行。"""
+        """默认只给命令；run=True 且设置了 SYNAPSE_UPGRADE_CMD（兼容 YANSHI_UPGRADE_CMD）才真正执行。"""
         info = self.check_update()
         if not info["update"]:
             return {**info, "action": "already-latest"}
-        cmd = os.environ.get("YANSHI_UPGRADE_CMD") or \
-              "curl -fsSL https://synapse.wangda.today/dl/install.sh | sh"
+        # 升级脚本必须落在当前 Hub，不能回退到作者的生产域名。
+        # 兼容旧服务端返回绝对 URL：只取 path，origin 始终用 self.endpoint。
+        install_path = str(info.get("install_url") or "/dl/install.sh")
+        parsed = urlparse(install_path)
+        if parsed.scheme or parsed.netloc:
+            install_path = parsed.path or "/dl/install.sh"
+        if not install_path.startswith("/"):
+            install_path = "/" + install_path
+        upgrade_cmd = os.environ.get("SYNAPSE_UPGRADE_CMD") or os.environ.get("YANSHI_UPGRADE_CMD")
+        cmd = upgrade_cmd or f"curl -fsSL {self.endpoint}{install_path} | sh"
         if not run:
             return {**info, "action": "manual", "cmd": cmd}
-        if not os.environ.get("YANSHI_UPGRADE_CMD"):
+        if not upgrade_cmd:
             return {**info, "action": "refused",
-                    "why": "未设置 YANSHI_UPGRADE_CMD，拒绝自动执行远程脚本"}
+                    "why": "未设置 SYNAPSE_UPGRADE_CMD（或兼容的 YANSHI_UPGRADE_CMD），拒绝自动执行远程脚本"}
         rc = subprocess.call(cmd, shell=True)            # noqa: S602
         return {**info, "action": "ran", "rc": rc, "cmd": cmd}
 

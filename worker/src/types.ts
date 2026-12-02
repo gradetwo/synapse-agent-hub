@@ -14,7 +14,7 @@ export interface Env {
   SESSION_SECRET: string;
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
-  /** 允许直接进入管理台的 Access 邮箱，逗号分隔；留空时使用内置默认管理员。 */
+  /** 允许直接进入管理台的 Access 邮箱，逗号分隔；留空时拒绝所有 Access 身份（fail-closed）。 */
   ADMIN_EMAILS?: string;
   HEARTBEAT_PERIOD_S: string;
   /** claim 租约秒数；缺省/非法时 12h；旧部署遗留值 120 按 12h 处理。 */

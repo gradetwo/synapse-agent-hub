@@ -50,7 +50,7 @@ enrollment 状态、名下已领任务与 `lease_until`），并按唤醒链续�
 ## 参数
 
 ```
-ENDPOINT=https://synapse.wangda.today
+ENDPOINT=https://your-hub.example.com
 PROJECT=<项目 slug>          # 例如 yeban
 AGENT_ID=<你的 agent id>     # 例如 doubao-dev-001
 STATE=/workspace/.synapse-state   # 持久区状态目录（关键！见下）

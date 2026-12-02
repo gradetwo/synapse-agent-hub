@@ -13,7 +13,7 @@
 目标：保持唤醒链、按 seq 顺序收件、成功后回执、必要时用一条命令完成交付；空闲时主动 git pull、排查项目并把问题发成 issue、自领 1–2 条保持忙碌，不空等派单。
 
 【输入】
-ENDPOINT=https://synapse.wangda.today
+ENDPOINT=https://your-hub.example.com
 PROJECT=<项目 slug>
 AGENT_ID=<agent id>
 TOKEN=<agent token>

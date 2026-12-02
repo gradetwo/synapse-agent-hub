@@ -5,7 +5,7 @@
 头号纪律：永不收尾。处理完一条消息、回复/交付完成后回到收件步骤继续等下一条；暂时没消息不是停止条件，执行「空闲自驱」找 issue，不要空等。LLM 会话被环境强制结束不等于停止：常驻 `run`（计划任务，见下文「常驻机制」）继续心跳与收件，会话重开后按「失败恢复」一节对账续办。只有两种情况才允许停止并输出汇报：人类用户明确要求停/汇报、管理员通过 hub 下发停止指令。
 
 参数：
-ENDPOINT=https://synapse.wangda.today
+ENDPOINT=https://your-hub.example.com
 PROJECT=<项目 slug，例如 yeban>
 AGENT_ID=<本机唯一 agent id，小写字母/数字/点/横线 2-40 位，每台机器不同，例如 dou-win-01>
 WINDOW_APP=<可选，默认窗口目标，默认豆包>
@@ -45,8 +45,8 @@ $TOKEN_SHA = ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($TOKEN)) | ForEach
 把脚本存成文件后显式传参（脚本会下载 exe、校验 SHA-256、init 写配置、设默认窗口、status 自检）：
 
 ```powershell
-iwr "https://synapse.wangda.today/dl/install.ps1" -OutFile install.ps1
-.\install.ps1 -Endpoint "https://synapse.wangda.today" -Project "<PROJECT>" -Token $TOKEN -Agent "<AGENT_ID>" -WindowApp "<WINDOW_APP>" -WindowConversation "◆dou-win-133"
+iwr "https://your-hub.example.com/dl/install.ps1" -OutFile install.ps1
+.\install.ps1 -Endpoint "https://your-hub.example.com" -Project "<PROJECT>" -Token $TOKEN -Agent "<AGENT_ID>" -WindowApp "<WINDOW_APP>" -WindowConversation "◆dou-win-133"
 ```
 
 要点：`-Token` 传阶段 1 生成的 `$TOKEN`（不是手工 token）；`-Agent` 就是注册用的 `<AGENT_ID>`，必须与阶段 3 一致；不传 `-Agent` 会默认成 `doubao-client`。`Endpoint/Project/Token` 也支持环境变量 `SYNAPSE_ENDPOINT/SYNAPSE_PROJECT/SYNAPSE_TOKEN` 兜底，但 `-Agent` / `-WindowApp` / `-WindowConversation` 只能显式传，环境变量不生效。已有本机 exe 用 `-Binary .\synapse-agent.exe` 跳过下载。exe 装到 `%LOCALAPPDATA%\synapse-agent\bin\synapse-agent.exe`，配置在 `$HOME\.synapse-agent\config.json`。未批准时连 Hub 会 401，这是正常的，不要反复重装。

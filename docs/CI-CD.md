@@ -27,7 +27,7 @@
 
 | 名称 | 默认 |
 | --- | --- |
-| `SYNAPSE_ENDPOINT` | `https://synapse.wangda.today` |
+| `SYNAPSE_ENDPOINT` | 必填，或从 `routes[].pattern` 自动推导；不再回退生产域名 |
 | `R2_BUCKET` | `agent-artifacts` |
 
 ### Environment

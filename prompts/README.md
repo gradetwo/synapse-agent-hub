@@ -22,8 +22,8 @@
 - 如果客户端要从零自助注册并直接进入回复循环，直接发 **`06-bootstrap-client.md`** 一整份即可，不需要再发 `01`/`03`/`05`。
 - 回合制沙箱节点（WorkBuddy/CodeBuddy）直接发 **`07-wb-bootstrap.md`** 一整份；Windows 桌面机直接发 **`08-win-bootstrap.md`** 一整份。三类环境机制不同，不要混发。
 - 共享段落（网络口径、任务台账、`hub_reply`、dedupe 纪律、问题上报、空闲自驱）的正本在 `_shared-sections.md`。改共享段落先改正本，再同步到各提示词；各提示词内必须保留全文（自包含，客户端看不到仓库文件），不要改成引用。
-- 服务地址：`https://synapse.wangda.today`
-- 安装入口只有一个：`https://synapse.wangda.today/dl/install.sh`
+- 服务地址：`https://your-hub.example.com`（占位符，换成你的实例）
+- 安装入口只有一个：`https://your-hub.example.com/dl/install.sh`
 - Linux x64 直接下载预编译 musl 二进制；**客户端不执行 pip / cargo / 本机编译**
 - 其它平台由维护者按 `BUILD.md` 编译后，再用 `synapse-agent init` 接入
 - 一个 token 只属于一个项目；同一 agent 加入第二个项目会得到第二个 token

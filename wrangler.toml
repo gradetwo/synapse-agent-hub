@@ -1,3 +1,7 @@
+# 作者生产实例配置。自部署不要直接改这个文件：
+#   cp wrangler.example.toml wrangler.selfhost.toml
+#   WRANGLER_CONFIG=wrangler.selfhost.toml ./scripts/deploy.sh ...
+# 或运行 scripts/selfhost-init.sh 生成到 wrangler.selfhost.toml。
 name = "agent-hub"
 main = "worker/src/worker.ts"
 compatibility_date = "2026-11-01"
@@ -36,7 +40,7 @@ crons = ["* * * * *"]
 # Cloudflare Access（在 Zero Trust 面板建应用后填这两个值；留空则用 cookie 网关）
 CF_ACCESS_TEAM_DOMAIN = "bigbangbang.cloudflareaccess.com"
 CF_ACCESS_AUD = "7352439c0ab8c7c97bb318b25441e5a98100984498a78f5c1d826b28cf9a5130"
-# 管理台第二道门：只有这些 Access 邮箱能直接进入；逗号分隔。留空则不做额外限制。
+# 管理台第二道门：只有这些 Access 邮箱能直接进入；逗号分隔。留空时拒绝所有 Access 身份。
 ADMIN_EMAILS = "gradetwo@gmail.com"
 HEARTBEAT_PERIOD_S = "60"
 HEARTBEAT_LATE_S = "300"

@@ -11,7 +11,7 @@ Synapse 的数据模型是「项目内 agent + 项目 token」：**一个 token 
 或调用：
 
 ```bash
-curl -fsS -X POST https://synapse.wangda.today/x/admin/agents/move \
+curl -fsS -X POST https://your-hub.example.com/x/admin/agents/move \
   -H "Authorization: Bearer $HUB_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"from_project":"yanshi","to_project":"yeban","agent_id":"doubao-client","ttl_days":30,"keep_source":true}'
@@ -30,7 +30,7 @@ curl -fsS -X POST https://synapse.wangda.today/x/admin/agents/move \
 export SYNAPSE_STATE_DIR="$HOME/.synapse-agent/projects/yeban"
 mkdir -p "$SYNAPSE_STATE_DIR"
 python3 -m synapse init \
-  --endpoint https://synapse.wangda.today \
+  --endpoint https://your-hub.example.com \
   --project yeban \
   --token "<TARGET_TOKEN>" \
   --agent doubao-client
@@ -44,7 +44,7 @@ Rust 只从 `HOME` 派生 `~/.synapse-agent`，所以用另一个 `HOME` 隔离�
 ```bash
 mkdir -p /srv/synapse-yeban
 HOME=/srv/synapse-yeban /usr/local/bin/synapse-agent init \
-  --endpoint https://synapse.wangda.today \
+  --endpoint https://your-hub.example.com \
   --project yeban \
   --token "<TARGET_TOKEN>" \
   --agent doubao-client

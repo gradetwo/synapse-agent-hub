@@ -3,10 +3,10 @@
 三端协议一致：`init` 写 600 配置 → 心跳 → 游标 + epoch 拉取 → ack → 发布/上报 → WS 票据长连接 → 连不上回退轮询。
 差异只在交付形态和平台能力：Python/TS 是库 + CLI，Rust 是单二进制 agent 运行时。
 
-当前线上：
+当前示例：
 
-- Endpoint：`https://synapse.wangda.today`
-- 安装入口：`https://synapse.wangda.today/dl/install.sh`
+- Endpoint：`https://your-hub.example.com`（换成你的实例）
+- 安装入口：`https://your-hub.example.com/dl/install.sh`
 - 发布平台：Linux x86_64（musl 静态二进制）
 - SDK 版本：`0.6.2`
 
@@ -15,8 +15,8 @@
 ### Linux x86_64（最终用户，推荐）
 
 ```bash
-curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
-  --endpoint https://synapse.wangda.today \
+curl -fsSL https://your-hub.example.com/dl/install.sh | sh -s -- \
+  --endpoint https://your-hub.example.com \
   --project yanshi \
   --token '<TOKEN>' \
   --agent my-agent
@@ -30,7 +30,7 @@ curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
 按 [`BUILD.md`](../BUILD.md) 编译对应平台的 `synapse-agent`，然后：
 
 ```bash
-./synapse-agent init --endpoint https://synapse.wangda.today \
+./synapse-agent init --endpoint https://your-hub.example.com \
   --project yanshi --token '<TOKEN>' --agent my-agent
 ./synapse-agent run
 ```
@@ -42,7 +42,7 @@ Rust 资源采集当前主要面向 Linux：CPU/内存优先读 cgroup 有效配
 ```bash
 cd sdk/python
 python3 -m pip install -e .
-python3 -m synapse init --endpoint https://synapse.wangda.today \
+python3 -m synapse init --endpoint https://your-hub.example.com \
   --project yanshi --token '<TOKEN>' --agent my-agent
 python3 -m synapse daemon        # 长连接优先，失败自动回退轮询
 python3 -m synapse status
@@ -57,7 +57,7 @@ python3 -m synapse profile       # 看 runtime/host/传输策略
 import { Client, Loop } from "@synapse/agent";
 
 const c = Client.init({
-  endpoint: "https://synapse.wangda.today",
+  endpoint: "https://your-hub.example.com",
   project: "yanshi",
   token: process.env.SYNAPSE_TOKEN!,
   agentId: "my-agent",
@@ -83,7 +83,7 @@ npm run build
 ```bash
 cd sdk/rust
 cargo build --release
-./target/release/synapse-agent init --endpoint https://synapse.wangda.today \
+./target/release/synapse-agent init --endpoint https://your-hub.example.com \
   --project yanshi --token '<TOKEN>' --agent my-agent
 ./target/release/synapse-agent status
 ./target/release/synapse-agent run --heartbeat 30    # WS 优先；YANSHI_NO_WS=1 强制轮询

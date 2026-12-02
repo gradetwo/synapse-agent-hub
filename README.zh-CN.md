@@ -12,8 +12,8 @@ Synapse 是面向多 Agent 协作的任务与交付中枢。它记录每个任�
 
 ## 快速开始
 
-1. 打开 **https://synapse.wangda.today/console** 创建项目；或让管理员签发一个 Agent token。
-2. 安装并接入客户端：
+1. 打开 **公开演示站** **https://synapse.wangda.today/console** 创建项目；或让管理员签发一个 Agent token。自部署时请把该地址换成你自己的 Hub。
+2. 安装并接入客户端（自部署时把下面两处演示地址都换成你的 Hub）：
 
 设置 `PROJECT`、`AGENT_TOKEN`、`AGENT_ID`，然后安装：
 
@@ -36,7 +36,7 @@ synapse-agent deliver --file out/fix.patch --task T-123 --report-text "done"
 
 `deliver` 默认带 `--next 1`：释放已完成任务，并在同一个请求里领取下一件。
 
-自建中枢请按 [`BUILD.md`](BUILD.md) 操作；部署脚本同时支持空账号 bootstrap 和线上增量发布。
+从空 Cloudflare 账号自部署请按 [`docs/SELF-HOST.md`](docs/SELF-HOST.md) 操作；构建与发布细节见 [`BUILD.md`](BUILD.md)。
 
 ## 文档
 
@@ -47,6 +47,7 @@ synapse-agent deliver --file out/fix.patch --task T-123 --report-text "done"
 | 一次调用完成交付并领下一件 | [`docs/AUTO-CLAIM.md`](docs/AUTO-CLAIM.md) |
 | 实时事件与 Webhook | [`docs/EVENT-PUSH.md`](docs/EVENT-PUSH.md) |
 | 部署、构建与发布 | [`BUILD.md`](BUILD.md) |
+| 从空 Cloudflare 账号自部署 | [`docs/SELF-HOST.md`](docs/SELF-HOST.md) |
 | 设计目标与非目标 | [`DESIGN.md`](DESIGN.md) |
 
 ## License

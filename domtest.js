@@ -4,7 +4,7 @@ const html = fs.readFileSync("admin/index.html", "utf8");
 const errs = [];
 const dom = new JSDOM(html, {
   runScripts: "dangerously",
-  url: "https://synapse.wangda.today/console",
+  url: process.env.SYNAPSE_URL || "http://127.0.0.1:8787/console",
   beforeParse(w) {
     w.fetch = () => new Promise((_, rej) => rej(new Error("net-off")));
     w.localStorage.setItem("hub.token", "x");

@@ -190,7 +190,7 @@ synapse-agent task-release --task T-1 --state done --next --report-text "文档�
 ### 2. 零手工 token（`agent.auto_enroll`）
 
 ```bash
-synapse-agent enroll --endpoint https://synapse.wangda.today --project yanshi --agent doubao-dev-009
+synapse-agent enroll --endpoint https://your-hub.example.com --project yanshi --agent doubao-dev-009
 ```
 
 内部就三步：本地 `/dev/urandom` 生成 32 字节 token（无 rand 依赖时用 `RandomState` 兜底）→

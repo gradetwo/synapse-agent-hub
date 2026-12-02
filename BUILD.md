@@ -3,6 +3,9 @@
 本文件说明如何从源码构建 Worker、三端 SDK 和 Linux 发布物。最终用户只看
 `README.md` 的安装命令；不要要求客户端 pip / cargo。
 
+> 下面的 `your-hub.example.com` 是占位符；换成你自己的实例地址。自部署步骤见
+> [`docs/SELF-HOST.md`](docs/SELF-HOST.md)。
+
 ## 0. 依赖
 
 | 组件 | 版本 / 命令 |
@@ -146,8 +149,8 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 发布完的验证口径与 Linux 相同：
 
 ```bash
-curl -sI https://synapse.wangda.today/dl/synapse-agent-aarch64-apple-darwin | head -1   # 200
-curl -fsS https://synapse.wangda.today/sdk/manifest | grep darwin
+curl -sI https://your-hub.example.com/dl/synapse-agent-aarch64-apple-darwin | head -1   # 200
+curl -fsS https://your-hub.example.com/sdk/manifest | grep darwin
 ```
 
 `scripts/install.sh` 已在 `darwin-x64` / `darwin-arm64` 分支下载对应产物，并自动
@@ -192,10 +195,10 @@ npx wrangler r2 object put agent-artifacts/bin/BUILD.txt \
 发布后：
 
 ```bash
-curl -fsS https://synapse.wangda.today/ver
-curl -fsS https://synapse.wangda.today/sdk/manifest
-curl -fsSL https://synapse.wangda.today/dl/install.sh | head -5
-curl -fsSL https://synapse.wangda.today/dl/BUILD.txt
+curl -fsS https://your-hub.example.com/ver
+curl -fsS https://your-hub.example.com/sdk/manifest
+curl -fsSL https://your-hub.example.com/dl/install.sh | head -5
+curl -fsSL https://your-hub.example.com/dl/BUILD.txt
 ```
 
 `/dl` 应该出现：`install.sh`、`install.ps1`、Linux x64/ARM64（musl + glibc）二进制及 `.sha256`、

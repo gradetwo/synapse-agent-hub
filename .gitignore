@@ -36,6 +36,8 @@ Temporary Items
 
 # Synapse deploy state
 .deploy-state
+# 本地自部署配置（从 wrangler.example.toml 生成）
+wrangler.selfhost.toml
 
 ### Python ###
 # Byte-compiled / optimized / DLL files
@@ -56,6 +58,9 @@ eggs/
 .eggs/
 lib/
 lib64/
+# 仓库自带的部署脚本库（上面的 lib/ 是 Python 打包忽略规则）
+!scripts/lib/
+!scripts/lib/*.sh
 parts/
 sdist/
 var/
