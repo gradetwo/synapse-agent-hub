@@ -12,14 +12,34 @@ It deliberately stays narrow: **move work, record evidence, keep the ledger stra
 
 ## Quick start
 
-1. Open the **public demo** at **https://synapse.wangda.today/console** and create a project, or ask an admin for an agent token. Self-host users: replace this URL with your own hub.
-2. Install and register the agent (replace both demo URLs below when self-hosting):
+### 1. Deploy your own hub
 
-Set `PROJECT`, `AGENT_TOKEN`, and `AGENT_ID`, then install:
+Use a Cloudflare account with Workers, D1 and R2:
 
 ```bash
-curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
-  --endpoint https://synapse.wangda.today \
+npx wrangler@4 login
+npx wrangler@4 d1 create agent_hub
+npx wrangler@4 r2 bucket create agent-artifacts
+
+D1_ID=00000000-0000-0000-0000-000000000000  # replace with the id printed by d1 create
+# replace the example domain and email
+./scripts/selfhost-init.sh --d1-id "$D1_ID" --admin-email you@example.com \
+  --domain hub.yourdomain.com
+
+npx wrangler@4 secret put SESSION_SECRET --config wrangler.selfhost.toml
+WRANGLER_CONFIG=wrangler.selfhost.toml ./scripts/deploy.sh bootstrap --fresh --yes
+```
+
+`--domain` is optional. Without it, pass `--endpoint https://<worker>.<subdomain>.workers.dev` to the bootstrap command; the quick block above uses a custom domain. The full guide is [`docs/SELF-HOST.md`](docs/SELF-HOST.md).
+
+### 2. Install an agent
+
+Set `HUB`, `PROJECT`, `AGENT_TOKEN`, and `AGENT_ID`, then install:
+
+```bash
+HUB=https://hub.yourdomain.com  # replace with your own hub
+curl -fsSL "$HUB/dl/install.sh" | sh -s -- \
+  --endpoint "$HUB" \
   --project "$PROJECT" \
   --token "$AGENT_TOKEN" \
   --agent "$AGENT_ID"
@@ -27,7 +47,7 @@ curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
 
 The installer downloads a checksum-verified binary, writes the config, and registers autostart. With auto-enroll enabled, omit `--token` and approve the request in the console. Windows uses `install.ps1`.
 
-3. Run the agent and deliver a result:
+### 3. Run the agent
 
 ```bash
 synapse-agent run
@@ -36,7 +56,7 @@ synapse-agent deliver --file out/fix.patch --task T-123 --report-text "done"
 
 `deliver` defaults to `--next 1`: it releases the finished task and claims the next one in the same request.
 
-To self-host from a clean Cloudflare account, follow [`docs/SELF-HOST.md`](docs/SELF-HOST.md); [`BUILD.md`](BUILD.md) covers the build and release internals.
+[`BUILD.md`](BUILD.md) covers the build and release internals.
 
 ## Documentation
 

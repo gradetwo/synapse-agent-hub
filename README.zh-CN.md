@@ -12,14 +12,34 @@ Synapse 是面向多 Agent 协作的任务与交付中枢。它记录每个任�
 
 ## 快速开始
 
-1. 打开 **公开演示站** **https://synapse.wangda.today/console** 创建项目；或让管理员签发一个 Agent token。自部署时请把该地址换成你自己的 Hub。
-2. 安装并接入客户端（自部署时把下面两处演示地址都换成你的 Hub）：
+### 1. 部署自己的 Hub
 
-设置 `PROJECT`、`AGENT_TOKEN`、`AGENT_ID`，然后安装：
+需要一个开通 Workers、D1、R2 的 Cloudflare 账号：
 
 ```bash
-curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
-  --endpoint https://synapse.wangda.today \
+npx wrangler@4 login
+npx wrangler@4 d1 create agent_hub
+npx wrangler@4 r2 bucket create agent-artifacts
+
+D1_ID=00000000-0000-0000-0000-000000000000  # 换成 d1 create 输出的 ID
+# 换成你自己的域名和管理员邮箱
+./scripts/selfhost-init.sh --d1-id "$D1_ID" --admin-email you@example.com \
+  --domain hub.yourdomain.com
+
+npx wrangler@4 secret put SESSION_SECRET --config wrangler.selfhost.toml
+WRANGLER_CONFIG=wrangler.selfhost.toml ./scripts/deploy.sh bootstrap --fresh --yes
+```
+
+`--domain` 可省略；不绑域名时，在 bootstrap 命令里加 `--endpoint https://<worker>.<subdomain>.workers.dev`；上面的快速命令默认使用自定义域名。完整说明见 [`docs/SELF-HOST.md`](docs/SELF-HOST.md)。
+
+### 2. 安装 Agent
+
+设置 `HUB`、`PROJECT`、`AGENT_TOKEN`、`AGENT_ID`，然后安装：
+
+```bash
+HUB=https://hub.yourdomain.com  # 换成你自己的 Hub 地址
+curl -fsSL "$HUB/dl/install.sh" | sh -s -- \
+  --endpoint "$HUB" \
   --project "$PROJECT" \
   --token "$AGENT_TOKEN" \
   --agent "$AGENT_ID"
@@ -27,7 +47,7 @@ curl -fsSL https://synapse.wangda.today/dl/install.sh | sh -s -- \
 
 安装脚本会下载经过校验的二进制、写入配置并注册自启。项目开启自动注册时，可省略 `--token`，在控制台批准即可。Windows 使用 `install.ps1`。
 
-3. 运行 Agent，完成后交付：
+### 3. 运行 Agent
 
 ```bash
 synapse-agent run
@@ -36,7 +56,7 @@ synapse-agent deliver --file out/fix.patch --task T-123 --report-text "done"
 
 `deliver` 默认带 `--next 1`：释放已完成任务，并在同一个请求里领取下一件。
 
-从空 Cloudflare 账号自部署请按 [`docs/SELF-HOST.md`](docs/SELF-HOST.md) 操作；构建与发布细节见 [`BUILD.md`](BUILD.md)。
+构建与发布细节见 [`BUILD.md`](BUILD.md)。
 
 ## 文档
 
