@@ -1170,6 +1170,7 @@ fn fetch_events(cfg: &Cfg, agent: &Agent, base: &str) -> Option<Vec<Value>> {
         let r = match agent.get(&url)
             .set("authorization", &format!("Bearer {}", cfg.token))
             .set("connection", "close")
+            .timeout(Duration::from_secs(40))
             .call() {
             Ok(r) => r,
             Err(e) => {
@@ -1551,11 +1552,27 @@ impl SurfacePump {
                 if is_task_lifecycle(&m) {
                     // 非 close 的 claimed/updated 也必须从内存队列摘掉；只删 WAL 会让
                     // idx 回 0 后反复扫到同一条，主线程投递停摆。
+                    // 先按当前下标精确移除：即使消息缺 seq/dedupe、same_message 无法匹配，
+                    // 也保证本轮一定前进；再按内容清掉重复项。
+                    if idx < self.pending.len() { self.pending.remove(idx); }
                     self.pending.retain(|p| !same_message(p, &m));
                     let tid = lifecycle_task_id(&m).map(|s| s.to_string());
-                    let closes = matches!(m["kind"].as_str(),
-                        Some("done" | "released" | "blocked" | "open" | "reclaimed"
-                             | "reassigned_away" | "reclaimed_away" | "closed"));
+                    let kind = m["kind"].as_str().unwrap_or("<missing>");
+                    let closes = matches!(kind,
+                        "done" | "released" | "blocked" | "open" | "reclaimed"
+                             | "reassigned_away" | "reclaimed_away" | "closed");
+                    let known_non_close = matches!(kind,
+                        "claimed" | "updated" | "task.updated" | "task.claimed"
+                             | "task.released" | "task.dispatched" | "task.queued"
+                             | "task.created" | "task.reopened" | "task.retried"
+                             | "task.retry_scheduled" | "task.failed" | "task.dead_lettered"
+                             | "task.merged" | "reassigned" | "requeued" | "dead_lettered");
+                    // 未知生命周期不能静默吞：出队后必须留下可检索的告警，否则协议
+                    // 升级新增的 kind 会以“队列只进不出/status 冻结”的形式复发。
+                    if !closes && !known_non_close {
+                        eprintln!("[surface] 未知任务生命周期消息 kind={kind} seq={} task={:?}，已出队；请升级客户端或检查协议",
+                                  seq, tid);
+                    }
                     if let Some(id) = &tid {
                         if active.as_deref() == Some(id.as_str()) {
                             active_task_clear(&self.cfg, Some(id));
@@ -1677,7 +1694,9 @@ fn dedupe_key_of(m: &Value) -> Option<&str> {
 fn same_message(a: &Value, b: &Value) -> bool {
     match (dedupe_key_of(a), dedupe_key_of(b)) {
         (Some(x), Some(y)) => x == y,
-        _ => seq_of(a).is_some() && seq_of(a) == seq_of(b),
+        // 没有 seq/dedupe 的本地构造消息（测试、旧协议）也要能按内容摘除；
+        // 否则 SurfacePump 遇到这类生命周期消息会原地重扫，重新变成死循环。
+        _ => (seq_of(a).is_some() && seq_of(a) == seq_of(b)) || a == b,
     }
 }
 
@@ -2929,7 +2948,7 @@ fn main() {
             return;
         }
         "claim-next" | "task-claim-next" => {
-            match admin_post(&cfg, &agent, &base, &format!("/p/{}/tasks/claim-next", cfg.project), json!({})) {
+            match admin_post_retry(&cfg, &agent, &base, &format!("/p/{}/tasks/claim-next", cfg.project), json!({}), 3) {
                 Ok(v) => {
                     if let Some(id) = v["task_id"].as_str() {
                         let seq = v["task"]["seq"].as_u64().or_else(|| v["seq"].as_u64()).unwrap_or(0);
@@ -2945,8 +2964,8 @@ fn main() {
         "task-claim" => {
             let id = args_map.get("task").or_else(|| args_map.get("task-id")).cloned().unwrap_or_default();
             if id.trim().is_empty() { eprintln!("task-claim 需要 --task <id>"); std::process::exit(2); }
-            match admin_post(&cfg, &agent, &base, &format!("/p/{}/tasks/claim", cfg.project),
-                             json!({ "task_id": id })) {
+            match admin_post_retry(&cfg, &agent, &base, &format!("/p/{}/tasks/claim", cfg.project),
+                             json!({ "task_id": id }), 3) {
                 Ok(v) => {
                     let claimed = v["task"]["task_id"].as_str()
                         .or_else(|| v["task_id"].as_str()).unwrap_or(&id);
@@ -4237,22 +4256,67 @@ fn refresh_discovery_on_start(cfg: &Cfg, agent: &Agent, base: &str) {
 
 fn admin_get(cfg: &Cfg, agent: &Agent, base: &str, path: &str) -> Result<Value, String> {
     let url = format!("{}{}", base, path);
-    agent.get(&url)
+    let resp = agent.get(&url)
         .set("authorization", &format!("Bearer {}", cfg.token))
-        .call()
-        .map_err(|e| format!("{e}"))
-        .and_then(|r| r.into_json::<Value>().map_err(|e| format!("{e}")))
-        .map_err(|e| if cfg.token.is_empty() { "缺少 --token".to_string() } else { e })
+        .timeout(Duration::from_secs(30))
+        .call();
+    match resp {
+        Ok(r) => r.into_json::<Value>().map_err(|e| format!("{e}")),
+        Err(ureq::Error::Status(code, r)) => {
+            let (_, text, j) = resp_parts(r);
+            let detail = j.map(|v| v.to_string()).unwrap_or(text);
+            Err(format!("HTTP {code}: {}", detail.chars().take(1200).collect::<String>()))
+        }
+        Err(e) => Err(format!("{e}")),
+    }
+    .map_err(|e| if cfg.token.is_empty() { "缺少 --token".to_string() } else { e })
 }
 
 fn admin_post(cfg: &Cfg, agent: &Agent, base: &str, path: &str, body: Value) -> Result<Value, String> {
     let url = format!("{}{}", base, path);
-    agent.post(&url)
+    let resp = agent.post(&url)
         .set("authorization", &format!("Bearer {}", cfg.token))
         .set("content-type", "application/json")
-        .send_json(body)
-        .map_err(|e| format!("{e}"))
-        .and_then(|r| r.into_json::<Value>().map_err(|e| format!("{e}")))
+        .timeout(Duration::from_secs(30))
+        .send_json(body);
+    match resp {
+        Ok(r) => r.into_json::<Value>().map_err(|e| format!("{e}")),
+        Err(ureq::Error::Status(code, r)) => {
+            // ureq 把 4xx/5xx 当成 Err(Status)，旧实现只 format!("{e}") 丢掉响应体，
+            // 于是 task_not_dispatched/agent_busy 在 CLI 里只剩“status code 409”。
+            let (_, text, j) = resp_parts(r);
+            let detail = j.map(|v| v.to_string()).unwrap_or(text);
+            Err(format!("HTTP {code}: {}", detail.chars().take(1200).collect::<String>()))
+        }
+        Err(e) => Err(format!("{e}")),
+    }
+}
+
+/// 只对“请求可能没到达服务端”的瞬断重试；HTTP 4xx（业务拒绝）不重试。
+/// claim/claim-next 是幂等的：同一 agent 重复 claim 会命中 already，不会领两件。
+fn admin_post_retry(cfg: &Cfg, agent: &Agent, base: &str, path: &str, body: Value,
+                    attempts: u32) -> Result<Value, String> {
+    let mut last = String::new();
+    for i in 0..attempts.max(1) {
+        match admin_post(cfg, agent, base, path, body.clone()) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let lower = e.to_lowercase();
+                let transient = [
+                    "unexpected eof", "unexpected_eof", "connection reset", "connection aborted",
+                    "broken pipe", "timed out", "timeout", "temporarily unavailable",
+                    "connection refused", "network is unreachable", "tls",
+                    "http 500", "http 502", "http 503", "http 504",
+                ].iter().any(|m| lower.contains(m))
+                    && !lower.contains("certificate verif")
+                    && !lower.contains("hostname mismatch");
+                last = e;
+                if !transient || i + 1 >= attempts.max(1) { break; }
+                std::thread::sleep(Duration::from_millis(500 * (i as u64 + 1)));
+            }
+        }
+    }
+    Err(format!("{last}（已尝试 {} 次）", attempts.max(1)))
 }
 
 /// 当前平台在 /sdk/manifest 里的 platform 候选。
@@ -4477,11 +4541,44 @@ fn fetch_inbox(cfg: &Cfg, agent: &Agent, base: &str, mut since: u64, max_pages: 
     loop {
         let url = format!("{}/p/{}/inbox?since={}&limit=20&agent={}", base, cfg.project, since,
                           urlencode(&cfg.agent_id));
-        let r = agent.get(&url)
-            .set("authorization", &format!("Bearer {}", cfg.token))
-            .set("connection", "close")
-            .call().ok()?;
-        let v: Value = r.into_json().ok()?;
+        // 事件拉取是 CLI run/claim 的关键路径：旧实现 `.ok()?` 把 TLS EOF、401、5xx
+        // 全部静默折叠成“没有消息”，主循环看起来在跑但永远领不到下一件
+        // （ISS-MX4IUXPO）。这里对瞬断做有限重试，最终失败必须响亮打印并返回。
+        let mut last_err = String::new();
+        let mut got: Option<Value> = None;
+        for attempt in 0..3u32 {
+            let resp = agent.get(&url)
+                .set("authorization", &format!("Bearer {}", cfg.token))
+                .set("connection", "close")
+                .timeout(Duration::from_secs(40))
+                .call();
+            match resp {
+                Ok(r) => {
+                    match r.into_json::<Value>() {
+                        Ok(v) => { got = Some(v); break; }
+                        Err(e) => {
+                            last_err = format!("响应 JSON 解析失败: {e}");
+                        }
+                    }
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    let (_, text, j) = resp_parts(r);
+                    let detail = j.map(|v| v.to_string()).unwrap_or(text);
+                    last_err = format!("HTTP {code}: {}", detail.chars().take(800).collect::<String>());
+                    // 401/403/404 是配置/权限问题，重试不会变好；5xx 才退避重试。
+                    if code < 500 { break; }
+                }
+                Err(e) => { last_err = format!("{e}"); }
+            }
+            if attempt < 2 { std::thread::sleep(Duration::from_millis(700 * (attempt as u64 + 1))); }
+        }
+        let v: Value = match got {
+            Some(v) => v,
+            None => {
+                eprintln!("[inbox] 拉取事件失败（已尝试 3 次）：{last_err}");
+                return None;
+            }
+        };
         let ep = v["epoch"].as_str().unwrap_or("").to_string();
         if page == 0 && !ep.is_empty() && epoch_get(&cfg.dir) != ep {
             if !reset_done {

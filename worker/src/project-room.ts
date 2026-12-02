@@ -1769,6 +1769,19 @@ export class ProjectRoom implements DurableObject {
                      dedupe_key: dedupeKey || null, dedupe_allowed: allowDuplicate || undefined,
                      dispatch_state: to ? "queued" : undefined, dispatch_count: 0 };
     await this.st.put(`task:${id}`, t);
+    // want_next 自动派单：claim-next 空手时登记过等待意愿的在线节点，优先接新公共任务。
+    // 没有等待者就保持公共池；有等待者才转成定向并走单飞队列，避免所有新单都盲广播。
+    let dispatchTo = to;
+    let dispatchTask: any = t;
+    if (!to) {
+      const waiter = await this.pickWantNextAgent(projectName);
+      if (waiter) {
+        dispatchTo = waiter;
+        dispatchTask = { ...t, to: waiter, dispatch_state: "queued" };
+        await this.st.put(`task:${id}`, dispatchTask);
+        await this.setWantNext(waiter, false);
+      }
+    }
     // 通用建单带 issue_id 时，必须同步把 issue 标成已转任务；否则任务已在队列里，
     // issue 仍因 task_id IS NULL 留在“待认领”池，管理员会反复看到同一问题的多份报告。
     // 绑定只针对 open 且尚未绑定的 issue，重复建单/历史已关闭的 issue 不改状态。
@@ -1799,22 +1812,22 @@ export class ProjectRoom implements DurableObject {
     }
     // 定向任务先经过单飞队列：没有槽位时只登记排队，不往窗口/循环里发消息。
     // 公共池任务不排队，仍然按原逻辑广播，agent 自己 claim。
-    const dispatch = to
-      ? await this.dispatchTaskOrQueue(projectName, t)
+    const dispatch = dispatchTo
+      ? await this.dispatchTaskOrQueue(projectName, dispatchTask)
       : { notified: false, max_parallel: 0 };
     const seq = dispatch.seq ?? createdSeq ?? null;
     // S5：指派事件至少落一条定向消息（节点 wait/run 下一次拉取即被唤醒）。
     // 离线节点仍收不到，管理台账用 to_online 明确标出，避免“已派单”造成在线错觉。
-    const hb: any = to ? await this.st.get(`agent:${to}`).catch(() => null) : null;
+    const hb: any = dispatchTo ? await this.st.get(`agent:${dispatchTo}`).catch(() => null) : null;
     const targetSeen = this.seenMs(hb);
     const targetAge = targetSeen > 0 ? now - targetSeen : Infinity;
-    return json({ task_id: id, state: "open", seq,
+    return json({ task_id: id, state: "open", seq, to: dispatchTo,
                   issue_id: issueId, issue_linked: issueLinked,
                   priority, deadline_at: deadlineAt, max_attempts: maxAttempts, attempts: 0,
-                  dispatch_state: dispatch.dispatch_state ?? (to ? "queued" : "closed"),
+                  dispatch_state: dispatch.dispatch_state ?? (dispatchTo ? "queued" : "closed"),
                   queue_position: dispatch.queue_position ?? 0,
                   max_parallel_tasks: dispatch.max_parallel ?? 0,
-                  wake: to ? { channel: "inbox", target: to,
+                  wake: dispatchTo ? { channel: "inbox", target: dispatchTo,
                                online: targetAge <= 300_000,
                                alive: targetAge <= 120_000 ? "alive" : targetAge <= 300_000 ? "late" : "offline" } : null });
   }
@@ -1931,11 +1944,34 @@ export class ProjectRoom implements DurableObject {
       to: t.to ?? null, dispatch_state: this.dispatchStateOf(t), queued_owner: t.to ?? null,
       hint: "这是别的节点的定向任务，claim 会被拒；用 tasks?mine=1 只看自己的任务。",
       use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 403);
-    if (t.to && this.dispatchStateOf(t) === "queued")
-      return json({ error: "task_not_dispatched", task_id: t.task_id ?? t.id,
-                    queue_position: await this.queuePosition(String(t.to), String(t.task_id ?? t.id ?? "")),
-                    hint: "定向任务还在该节点的派单队列，等前序任务释放后会自动下发；现在 claim 会被拒。",
-                    use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409);
+    if (t.to && this.dispatchStateOf(t) === "queued") {
+      // 队列头不再是一堵“等前序释放”的墙：目标节点有真实空闲槽位时允许直接
+      // claim 队首（claim-next/want_next 也走这里）。槽位真满时返回可读的
+      // agent_busy + active_task_ids + queue_position，管理侧不必靠猜。
+      const load = await this.activeTaskLoad(b.agent_id, String(t.task_id ?? t.id ?? ""));
+      const limit = await this.activeTaskLimit(b.agent_id);
+      if (load.active_tasks >= limit) {
+        return json({
+          error: "agent_busy",
+          reason: "target_at_capacity",
+          task_id: t.task_id ?? t.id,
+          state: t.state,
+          queue_position: await this.queuePosition(String(t.to), String(t.task_id ?? t.id ?? "")),
+          active_tasks: load.active_tasks,
+          active_task_ids: load.task_ids,
+          limit,
+          retryable: true,
+          hint: `该任务已在你名下排队，但当前有 ${load.active_tasks}/${limit} 件 active claim；`
+            + "先完成或释放其中一件，再 claim 队首；不要换 task_id 反复试。",
+          use: {
+            mine: { method: "GET", path: `/p/${project}/tasks?mine=1` },
+            release: { method: "POST", path: `/p/${project}/tasks/release`, required_scope: "tasks.release",
+                       body_template: { task_id: "<task_id>", state: "open", note: "<reason>" } },
+          },
+        }, 409);
+      }
+      // 槽位未满：继续走下面的状态校验与 claim 落库，不再返回 task_not_dispatched。
+    }
     if (t.state === "claimed" && t.owner === b.agent_id && Number(t.lease_until ?? 0) > now) {
       await this.markAgentAlive(b.agent_id, true);
       return json({ ok: true, task_id: String(t.task_id ?? t.id ?? b.task_id), lease_until: t.lease_until,
@@ -1968,11 +2004,13 @@ export class ProjectRoom implements DurableObject {
         hint: "任务已完成，不能再次 claim；直接领下一个。",
         use: { claim_next: { method: "POST", path: `/p/${project}/tasks/claim-next`, required_scope: "tasks.claim" } } }, 409);
     if (t.state === "blocked") {
-      const reason = String(t.blocked_reason ?? "").trim().slice(0, 200);
+      const rawReason = String(t.blocked_reason ?? "").trim().slice(0, 200);
+      const reason = rawReason || BLOCKED_REASON_FALLBACK;
       const unblockWhen = String(t.unblock_when ?? "").trim().slice(0, 200);
       return json({ error: "blocked", state: t.state,
         blocked_at: Number(t.blocked_at ?? 0),
-        blocked_reason: reason || null,
+        blocked_reason: reason,
+        blocked_reason_missing: !rawReason || rawReason.startsWith("未填写阻塞原因"),
         blocked_by: t.blocked_by ?? t.released_by ?? null,
         unblock_when: unblockWhen || null,
         hint: reason
@@ -2016,6 +2054,7 @@ export class ProjectRoom implements DurableObject {
                                    deadline_at: t.deadline_at ?? null },
                         dedupe_key: `claim:${b.task_id}:${b.agent_id}:${claimId}` });
     const claimProject = String(b.project ?? t.project ?? this.projectName());
+    await this.setWantNext(String(b.agent_id), false);
     return json({ ok: true, task_id: b.task_id, lease_until: lease,
                   claim_id: claimId, claimed_at: claimedAt, claim_expires_at: lease,
                   lease_expires_at: lease, task: claimedTask,
@@ -2039,6 +2078,68 @@ export class ProjectRoom implements DurableObject {
                       body: { task_id: taskId, state: "open" } },
       claim_next: { method: "POST", path: `/p/${project}/tasks/claim-next`, required_scope: "tasks.claim" },
     };
+  }
+
+  /** 记录/清除“我现在没单，下一件到了直接派给我”的意愿。
+   *  这是 want_next 从“一次性 claim”升级为自动派单的关键：claim-next 空手而归时
+   *  留一个短期标记，createTask 新建公共任务时优先定向给仍在线的等待者。 */
+  private async setWantNext(agentId: string, on: boolean): Promise<void> {
+    if (!agentId) return;
+    const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
+    const now = Date.now();
+    await this.st.put(`agent:${agentId}`, {
+      ...(rec ?? { agent_id: agentId }),
+      agent_id: agentId,
+      want_next: on,
+      want_next_at: on ? now : 0,
+      ...(on ? {} : { want_next_cleared_at: now }),
+    }).catch(() => {});
+  }
+
+  /** 从 recent 的 want_next 等待者里挑一个仍有槽位、未卡死的节点。 */
+  private async pickWantNextAgent(project: string): Promise<string | null> {
+    const now = Date.now();
+    const waiters = [...(await this.st.list<any>({ prefix: "agent:" })).values()]
+      .filter((a: any) => a && a.agent_id && a.want_next === true
+        && Number(a.want_next_at ?? 0) > now - 15 * 60_000)
+      .sort((a: any, b: any) => Number(a.want_next_at ?? 0) - Number(b.want_next_at ?? 0));
+    for (const a of waiters) {
+      const id = String(a.agent_id);
+      const hb = Number(a.last_hb_ms ?? 0);
+      if (!hb || now - hb > RECLAIM_OWNER_OFFLINE_MS) continue;
+      if (this.agentStuck(a, now)) continue;
+      const active = await this.env.DB.prepare(
+        `SELECT 1 FROM agents WHERE project = ? AND agent_id = ? AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?) LIMIT 1`
+      ).bind(project, id, now).first<any>().catch(() => null);
+      if (!active) continue;
+      const load = await this.activeTaskLoad(id);
+      const limit = await this.activeTaskLimit(id);
+      if (load.active_tasks >= limit) continue;
+      return id;
+    }
+    return null;
+  }
+
+  /** 只读判断：释放当前任务后，是否还有本节点可领的下一件。
+   *  用于 `want_next` 在空队列时避免把已交付任务改成 `released`（被误读成“没交付”）。
+   *  这里不落库、不占槽；真正的 claim 仍由 claimNext 原子完成。 */
+  private async hasClaimableNext(agentId: string, excludeTaskId: string): Promise<boolean> {
+    if (!agentId) return false;
+    const now = Date.now();
+    const tasks = await this.listRawTasks();
+    return tasks.some((t: any) => {
+      const id = String(t?.task_id ?? t?.id ?? "");
+      if (!id || id === excludeTaskId || t.dead_letter === true) return false;
+      if (!this.retryReady(t, now)) return false;
+      const state = String(t.state ?? "");
+      if (t.to === agentId) {
+        if (state === "open") return true;               // 含 queued 队首；释放当前后槽位会空出
+        return state === "claimed" && Number(t.lease_until ?? 0) < now;
+      }
+      if (t.to) return false;
+      return state === "open" || (state === "claimed" && Number(t.lease_until ?? 0) < now);
+    });
   }
 
   /** 一次调用领取一个可执行任务：优先定向给本节点的，再取公共池；DO 单线程保证选择+claim 原子。 */
@@ -2076,8 +2177,9 @@ export class ProjectRoom implements DurableObject {
       if (t.to === agentId) {
         if (state === "claimed" && t.owner === agentId) return true;
         if (state !== "open") return false;
-        // queued 定向任务还没轮到本节点，不能提前 claim；notified/active 可以。
-        return this.dispatchStateOf(t) !== "queued";
+        // queued 队首允许 claim-next 直接领取：claim() 会按真实 active 槽位
+        // 判断，够槽就落库，不够就返回 agent_busy，而不是让它无限空转。
+        return true;
       }
       if (t.to) return false;                       // 别的节点的定向任务
       if (state === "open") return true;            // 公共池
@@ -2129,9 +2231,10 @@ export class ProjectRoom implements DurableObject {
       }
       last = { status: rr.status, body: rd };
     }
+    await this.setWantNext(agentId, true);
     return json({
       error: "no_task_available",
-      hint: "当前没有你已收到或可领取的任务；服务端已尝试从离线节点队列接管，仍未拿到。"
+      hint: "当前没有你已收到或可领取的任务；服务端已登记你的 want_next 意愿，下一件公共任务创建时会优先定向给你。"
         + "先 GET /p/{project}/tasks?mine=1 核对名下任务，GET /p/{project}/tasks?state=blocked 看阻塞原因；"
         + "没有单就先做自驱工作（排查/上报 issue），再 wait，不要空转刷接口。",
       diagnostics: diag,
@@ -2323,8 +2426,10 @@ export class ProjectRoom implements DurableObject {
     }
     let release: any = { state: t.state, already: false };
     if (t.state === "claimed") {
+      // 先只读判断有没有下一件：空队列时 release(done) 不能再被降成 released。
+      const hasNext = await this.hasClaimableNext(agentId, taskId);
       const rr = await this.release({ ...b, project, agent_id: agentId, task_id: taskId,
-                                     state: "done", want_next: false });
+                                     state: "done", want_next: false, no_next: !hasNext });
       const rd: any = await rr.json().catch(() => ({ error: "release_bad_payload" }));
       if (!rr.ok) {
         return { attempted: true, auto_release: rd, next_task: null,
@@ -2425,13 +2530,20 @@ export class ProjectRoom implements DurableObject {
     const project = b.project ?? t.project ?? "";
     const pending = await this.pendingDeliveries(project, b.task_id);
     const pendingReview = await this.pendingReview(project, b.task_id);
-    // 联动：目标是 done 时先看交付——还有没取走的，任务只进 released（已交付待取），
-    // 不许直接 done。最后一件被取走时由 submissionSettled 收成 done。
-    if (want === "done" && pending > 0) state = "released";
+    // 联动：目标是 done 时先看交付——还有没取走的，任务通常进 released（已交付待取）。
+    // 例外：want_next 已确认队列为空时，交给 no_next 保持 done；否则 `released`
+    // 会被执行侧误读成“没交付/被放弃”，与真实结算状态相反（ISS-MX4FZVWG）。
+    // autoNext 会显式传 no_next；直接 release(want_next=true) 也要在这里补一次
+    // 只读判断，避免绕过 autoNext 的客户端在空队列仍把 done 降成 released。
+    if (want === "done" && pending > 0 && b.no_next !== true && b.want_next === true) {
+      b.no_next = !(await this.hasClaimableNext(String(b.agent_id), String(b.task_id)));
+    }
+    if (want === "done" && pending > 0) state = b.no_next === true ? "done" : "released";
     const now = Date.now();
     const patch: any = { state, owner: null, lease_until: 0, pending_submissions: pending,
                          pending_review: pendingReview,
                          updated_at: now, released_by: b.agent_id,
+                         empty_queue_done: state === "done" && pending > 0 && b.no_next === true,
                          next_retry_at: null,
                          ...(t.to ? { dispatch_state: "closed" } : {}),
                          // 离开 blocked 时必须清掉旧原因，避免管理台/agent 看到过期状态。
@@ -2755,9 +2867,13 @@ export class ProjectRoom implements DurableObject {
    * released（已交付待管理侧取件）和 done 也不再占用名额。 */
   private async activeTaskLoad(agentId: string, excludeTaskId = ""): Promise<{ active_tasks: number; task_ids: string[] }> {
     const rows = await this.st.list<any>({ prefix: "task:" });
+    const now = Date.now();
     const ids: string[] = [];
     for (const t of rows.values()) {
       if (!t || t.state !== "claimed" || t.owner !== agentId) continue;
+      // 过期租约不再占并发槽；否则队首 claim 会一直返回 agent_busy，
+      // 直到 cron 把过期任务收回，形成另一种“队列头阻塞”。
+      if (Number(t.lease_until ?? 0) <= now) continue;
       if (excludeTaskId && String(t.task_id ?? t.id ?? "") === excludeTaskId) continue;
       ids.push(String(t.task_id ?? t.id ?? ""));
     }
@@ -2891,6 +3007,57 @@ export class ProjectRoom implements DurableObject {
     }
   }
 
+  /** 统一回收审计：所有会把 claimed 任务退回池子的路径都必须落一条 `reclaimed`
+   *  管理事件。payload 固定带 reason/trigger/actor/action/lease_until，管理侧不必
+   *  再从 `reclaimed_away`、public task 或任务字段里猜“为什么被收回”。
+   *
+   *  这是审计事件，不是给 owner 的指令；owner 的 `reclaimed_away`/`closed` 通知
+   *  由各回收路径单独发送，避免把“管理侧证据”和“执行侧指令”混在一条消息里。 */
+  private async appendReclaimAudit(project: string, t: any, o: {
+    reason: string;
+    trigger: string;
+    action: string;
+    actor?: string;
+    forced?: boolean;
+    extra?: Record<string, any>;
+  }): Promise<void> {
+    const id = String(t?.task_id ?? t?.id ?? "");
+    if (!id) return;
+    const now = Date.now();
+    const leaseUntil = Number(t?.lease_until ?? 0);
+    try {
+      await this.append({
+        project: project || String(t?.project ?? this.projectName()),
+        sender: "system", topic: "task", kind: "reclaimed", to: "admin",
+        payload: {
+          task_id: id,
+          title: t?.title ?? "",
+          prev_state: t?.state ?? null,
+          prev_owner: t?.owner ?? null,
+          prev_to: t?.to ?? null,
+          prev_claim_id: t?.claim_id ?? null,
+          prev_claimed_at: t?.claimed_at ?? null,
+          reason: o.reason,
+          trigger: o.trigger,
+          actor: o.actor ?? "system:cron",
+          action: o.action,
+          forced: o.forced === true,
+          lease_until: leaseUntil,
+          lease_remaining_ms: leaseUntil ? Math.max(0, leaseUntil - now) : 0,
+          before_expiry: leaseUntil > now,
+          reclaimed_at: now,
+          ...(o.extra ?? {}),
+          message: `任务回收：${o.reason}（trigger=${o.trigger}，action=${o.action}）`,
+        },
+        max_per_min: 1000,
+        dedupe_key: `reclaim-audit:${id}:${o.trigger}:${now}`,
+      });
+    } catch (e: any) {
+      // 回收本身已经落库；审计写失败不能把任务留在半状态，但必须让日志响亮。
+      console.error("reclaim audit append failed", id, o.trigger, e?.message ?? e);
+    }
+  }
+
   private taskIdOf(b: any): string | null {
     const id = String(b?.task_id ?? "").trim();
     return id || null;
@@ -2941,22 +3108,35 @@ export class ProjectRoom implements DurableObject {
     // DO 是单线程，activeLease 检查与后面的 put 之间不会被其他 claim 穿插。
     if (this.activeLease(t, now) && !forced) return this.leaseConflict(t, "取回");
     const reason = this.adminReason(b);
+    const auditReason = reason || "admin_reclaim：管理侧未填写原因";
     const prevOwner = t.owner ?? null;
     const prevTo = t.to ?? null;
+    const leaseUntil = Number(t.lease_until ?? 0);
     const pending = await this.pendingDeliveries(project, t.task_id ?? t.id);
     const task = { ...t, state: "open", owner: null, lease_until: 0, to: null,
                    pending_submissions: pending, updated_at: now, reclaimed_at: now,
                    reclaimed_from: prevOwner, forced_reclaim: forced,
+                   reclaim_trigger: "admin",
+                   release_reason: auditReason,
                    ...(prevTo ? { dispatch_state: "closed" } : {}),
                    blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null };
     await this.st.put(`task:${t.task_id ?? t.id}`, task);
-    if (prevOwner) await this.notifyLeaseEvicted(project, t, null, reason, forced, "reclaimed_away");
+    if (prevOwner) await this.notifyLeaseEvicted(project, t, null, auditReason, forced, "reclaimed_away");
     await this.append({ project, sender: "admin", topic: "task", kind: "reclaimed",
                         to: prevOwner ?? prevTo ?? undefined,
                         payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", body: t.body ?? "",
                                    prev_state: t.state, prev_owner: prevOwner,
-                                   prev_to: t.to ?? null, reason, forced },
+                                   prev_to: t.to ?? null, reason: auditReason, forced,
+                                   trigger: "admin", actor: String(b?.actor ?? b?.sender ?? "admin"),
+                                   action: "admin_reclaim", lease_until: leaseUntil,
+                                   lease_remaining_ms: Math.max(0, leaseUntil - now),
+                                   before_expiry: leaseUntil > now,
+                                   message: `管理侧收回任务：${auditReason}` },
                         dedupe_key: `admin-reclaim:${t.task_id ?? t.id}:${now}` });
+    await this.appendReclaimAudit(project, t, {
+      reason: auditReason, trigger: "admin", action: "admin_reclaim",
+      actor: String(b?.actor ?? b?.sender ?? "admin"), forced,
+    });
     const promoted = await this.promoteQueue(project, prevTo);
     return json({ ok: true, task, promoted });
   }
@@ -3922,15 +4102,22 @@ export class ProjectRoom implements DurableObject {
       const livenessAnchor = Math.max(claimedAt, lastLiveAt);
       if (now - livenessAnchor < RECLAIM_OWNER_OFFLINE_MS) continue;
       const prev = String(t.owner);
+      const leaseUntil = Number(t.lease_until ?? 0);
+      const reason = `owner_offline：${prev} 超过 ${Math.round(RECLAIM_OWNER_OFFLINE_MS / 60000)} 分钟无心跳，任务收回公共池`;
       const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
                            to: null, dispatch_state: "closed",
                            released_from_dead: prev, released_from_dead_at: now,
-                           release_reason: `owner_offline：${prev} 超过 ${Math.round(RECLAIM_OWNER_OFFLINE_MS / 60000)} 分钟无心跳，任务收回公共池` };
+                           reclaimed_at: now, reclaimed_from: prev,
+                           reclaim_trigger: "owner_offline",
+                           release_reason: reason };
       await this.st.put(`task:${String(t.task_id ?? t.id ?? "")}`, draft);
       try {
         await this.append({ project: String((t as any).project ?? this.projectName()),
           sender: "system", topic: "task", kind: "reclaimed_away", to: prev,
           payload: { task_id: t.task_id ?? t.id, reason: "owner_offline",
+                     trigger: "cron:dead_owner", actor: "system:cron",
+                     action: "release_to_pool", lease_until: leaseUntil,
+                     lease_remaining_ms: Math.max(0, leaseUntil - now), before_expiry: leaseUntil > now,
                      message: "你这个节点已离线，任务已收回公共池；恢复后重新 claim 即可。" },
           dedupe_key: `dead-owner:${String(t.task_id ?? t.id ?? "")}:${now}` });
         // 收回公共池后必须广播一次，否则当时在线的空闲节点根本不知道有单可领
@@ -3939,9 +4126,16 @@ export class ProjectRoom implements DurableObject {
           sender: "system", topic: "task", kind: "task",
           payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", body: t.body ?? "",
                      work_item: true, public_release: true, priority: clampPriority(t.priority),
+                     reason: "owner_offline", trigger: "cron:dead_owner",
                      message: "任务已从离线节点收回公共池，任何空闲节点可 claim。" },
           dedupe_key: `public-release:${String(t.task_id ?? t.id ?? "")}:${now}` });
       } catch (e: any) { console.warn("dead owner event failed", e?.message ?? e); }
+      // 审计失败或 owner 通知失败都不能让这次回收从管理时间线上消失。
+      await this.appendReclaimAudit(String((t as any).project ?? this.projectName()), t, {
+        reason: `owner_offline：owner=${prev} 超过 ${Math.round(RECLAIM_OWNER_OFFLINE_MS / 60000)} 分钟无心跳`,
+        trigger: "cron:dead_owner", action: "release_to_pool", actor: "system:cron",
+        extra: { owner_last_hb_age_ms: Number.isFinite(hbAge) ? hbAge : null },
+      });
       released++;
     }
     return { released };
@@ -4100,15 +4294,26 @@ export class ProjectRoom implements DurableObject {
       if (Number(t.pending_submissions ?? 0) > 0) continue;
       if (now - Number(t.claimed_at ?? t.updated_at ?? now) < grace) continue;
       const id = String(t.task_id ?? t.id ?? "");
+      const leaseUntil = Number(t.lease_until ?? 0);
+      const reason = `owner_ghost_active：节点 ${t.owner} 仍停在已结束任务 ${ghostTask} 上，claim 未在执行，已退回`;
       const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
         ...(t.to ? { dispatch_state: "notified", notified_at: now } : {}),
-        release_reason: `owner_ghost_active：节点 ${t.owner} 仍停在已结束任务 ${ghostTask} 上，claim 未在执行，已退回` };
+        reclaimed_at: now, reclaimed_from: t.owner, reclaim_trigger: "owner_ghost_active",
+        release_reason: reason };
       await this.st.put(`task:${id}`, draft);
       await this.append({ project: String((t as any).project ?? this.projectName()),
         sender: "system", topic: "task", kind: "reclaimed", to: String(t.owner),
         payload: { task_id: id, prev_owner: t.owner, reason: "owner_ghost_active",
+                   trigger: "cron:ghost_active", actor: "system:cron", action: "release_to_pool",
+                   lease_until: leaseUntil, lease_remaining_ms: Math.max(0, leaseUntil - now),
+                   before_expiry: leaseUntil > now, ghost_task_id: ghostTask,
                    message: "你的 surface 还停在已结束任务上，这单已退回；恢复后重新 claim，或等改派。" },
         dedupe_key: `ghost-reclaim:${id}:${now}` }).catch(() => {});
+      await this.appendReclaimAudit(String((t as any).project ?? this.projectName()), t, {
+        reason: `owner_ghost_active：owner=${t.owner} 停在已结束任务 ${ghostTask}`,
+        trigger: "cron:ghost_active", action: "release_to_pool", actor: "system:cron",
+        extra: { ghost_task_id: ghostTask },
+      });
       released++;
     }
     return { released, agents: ghost.size };
@@ -4247,20 +4452,38 @@ export class ProjectRoom implements DurableObject {
       const claimKey = String(t.claim_id ?? "");
       if (claimKey && String(t.orphan_released_claim ?? "") === claimKey) continue;  // 同一 claim 只处理一次
       const id = String(t.task_id ?? t.id ?? "");
+      const leaseUntil = Number(t.lease_until ?? 0);
+      const orphanReason = interactive
+        ? "owner_idle_no_active：节点自报 idle 且 active_task_id 为空，claim 未在执行，已重新下发"
+        : "owner_idle_headless：headless 节点自报 idle 且无 active_task_id，claim 已退回公共池";
       const base: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
-        orphan_released_at: now, orphan_released_claim: claimKey };
+        orphan_released_at: now, orphan_released_claim: claimKey,
+        reclaimed_at: now, reclaimed_from: t.owner,
+        reclaim_trigger: "owner_idle_no_active" };
       const draft: any = interactive
         ? { ...base, dispatch_state: "notified", notified_at: now,
-            release_reason: "owner_idle_no_active：节点自报 idle 且 active_task_id 为空，claim 未在执行，已重新下发" }
+            release_reason: orphanReason }
         : { ...base, to: null, dispatch_state: "closed", notified_at: null,
-            release_reason: "owner_idle_headless：headless 节点自报 idle 且无 active_task_id，claim 已退回公共池" };
+            reclaim_trigger: "owner_idle_headless", release_reason: orphanReason };
       await this.st.put(`task:${id}`, draft);
       try {
         if (interactive) {
+          // 先发 reclaimed 让客户端的 active 锁释放，再发 task；否则旧 active_task.json
+          // 会把重派任务当“已有任务在跑”一直压在 SurfacePump 里（无声停摆）。
+          await this.append({ project: String((t as any).project ?? this.projectName()),
+            sender: "system", topic: "task", kind: "reclaimed", to: String(t.owner),
+            payload: { task_id: id, prev_owner: t.owner, reason: "owner_idle_no_active",
+                       trigger: "cron:orphan_idle", action: "redispatch", lease_until: leaseUntil,
+                       lease_remaining_ms: Math.max(0, leaseUntil - now),
+                       before_expiry: leaseUntil > now,
+                       message: "服务端判定 claim 未在执行，已重新下发；先释放旧 active 锁再 claim。" },
+            dedupe_key: `orphan-reclaim:${id}:${claimKey}:${now}` }).catch(() => {});
           await this.append({ project: String((t as any).project ?? this.projectName()),
             sender: "system", topic: "task", kind: "task", to: String(t.owner),
             payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
                        redispatch: true, reason: "orphan_claim",
+                       trigger: "cron:orphan_idle", action: "redispatch",
+                       lease_until: leaseUntil, lease_remaining_ms: Math.max(0, leaseUntil - now),
                        message: "你名下这单在服务端是 claimed，但你的 surface 自报 idle、没有 active_task_id，"
                          + "已重新下发；请重新 claim 后继续，或 release(state=open)。",
                        directive: taskDirective(t, String((t as any).project ?? this.projectName()),
@@ -4271,11 +4494,22 @@ export class ProjectRoom implements DurableObject {
             sender: "system", topic: "task", kind: "task",
             payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
                        public_release: true, reason: "orphan_headless",
+                       trigger: "cron:orphan_idle", action: "release_to_pool",
+                       lease_until: leaseUntil, lease_remaining_ms: Math.max(0, leaseUntil - now),
                        message: "headless 节点长期 idle 但仍持有 claim，任务已退回公共池，任何在线节点可 claim。" },
             dedupe_key: `orphan-public:${id}:${claimKey}:${now}` });
           headless++;
         }
       } catch (e: any) { console.warn("orphan redispatch failed", e?.message ?? e); }
+      // 审计不能在 try 内：owner 通知失败时，管理侧仍必须能看到这次回收及原因。
+      await this.appendReclaimAudit(String((t as any).project ?? this.projectName()), t, {
+        reason: orphanReason,
+        trigger: "cron:orphan_idle",
+        action: interactive ? "redispatch" : "release_to_pool",
+        actor: "system:cron",
+        extra: { owner_surface_state: String(s.state ?? ""), claim_id: claimKey || null,
+                 redispatch_to_owner: interactive },
+      });
       released++;
     }
     return { released, headless };
@@ -4295,7 +4529,8 @@ export class ProjectRoom implements DurableObject {
         blocked_for_ms: Math.max(0, now - since),
         blocked_at: since || null,
         blocked_by: t.blocked_by ?? t.released_by ?? null,
-        blocked_reason: reason || null,
+        blocked_reason: reason || BLOCKED_REASON_FALLBACK,
+        blocked_reason_missing: !reason || reason === "unspecified" || reason.startsWith("未填写阻塞原因"),
         unblock_when: unblock || null,
         // release 不带 reason 时服务端会写一条固定的占位文案，它等于“没写”，不能算已补录。
         reason_missing: !reason || reason === "unspecified" || reason.startsWith("未填写阻塞原因"),
@@ -4438,19 +4673,32 @@ export class ProjectRoom implements DurableObject {
         const activeId = String(rec?.surface?.active_task_id ?? rec?.work?.task_id ?? "").trim();
         const secondary = !!activeId && activeId !== id;
         if (secondary) {
+          const leaseUntil = Number(t.lease_until ?? 0);
+          const reason = `stalled_secondary：${t.owner} 正在跑 ${activeId}，这单 ${Math.round(age / 3600_000)} 小时无进展，已退回公共池`;
           const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
             to: null, dispatch_state: "closed", stall_released_at: now,
-            release_reason: `stalled_secondary：${t.owner} 正在跑 ${activeId}，这单 ${Math.round(age / 3600_000)} 小时无进展，已退回公共池` };
+            reclaimed_at: now, reclaimed_from: t.owner, reclaim_trigger: "stalled_secondary",
+            release_reason: reason };
           await this.st.put(`task:${id}`, draft);
           await this.append({ project: String((t as any).project ?? this.projectName()),
             sender: "system", topic: "task", kind: "reclaimed_away", to: String(t.owner),
             payload: { task_id: id, reason: "stalled_secondary", active_task_id: activeId,
+                       trigger: "cron:stalled_secondary", actor: "system:cron",
+                       action: "release_to_pool", lease_until: leaseUntil,
+                       lease_remaining_ms: Math.max(0, leaseUntil - now),
+                       before_expiry: leaseUntil > now,
                        message: "这单已在你名下超过 8 小时且你不是当前 active 任务，已退回公共池以免占槽。" },
             dedupe_key: `stalled-secondary:${id}:${now}` }).catch(() => {});
+          await this.appendReclaimAudit(String((t as any).project ?? this.projectName()), t, {
+            reason: `stalled_secondary：owner=${t.owner} 正在跑 ${activeId}，本单 ${Math.round(age / 3600_000)} 小时无进展`,
+            trigger: "cron:stalled_secondary", action: "release_to_pool", actor: "system:cron",
+            extra: { active_task_id: activeId, claimed_for_ms: age },
+          });
           await this.append({ project: String((t as any).project ?? this.projectName()),
             sender: "system", topic: "task", kind: "task",
             payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
                        public_release: true, reason: "stalled_secondary",
+                       trigger: "cron:stalled_secondary", action: "release_to_pool",
                        message: "节点长占的二次 claim 已退回公共池，任何空闲节点可 claim。" },
             dedupe_key: `stalled-public:${id}:${now}` }).catch(() => {});
           released++;
@@ -4592,6 +4840,31 @@ export class ProjectRoom implements DurableObject {
     const hbBy = new Map<string, number>();
     for (const a of (await this.st.list<any>({ prefix: "agent:" })).values())
       hbBy.set(String(a.agent_id ?? ""), Number(a.last_hb_ms ?? 0));
+    // blocked 旧数据补录：历史上有些 release(blocked) 没带 reason，管理侧只能逐单猜。
+    // 这里给空原因补一条可读兜底；blockedAgingRows 的 reason_missing 继续为 true，
+    // 页面可以筛出来要求 owner/管理台补录真实原因。
+    for (const [k, t] of r) {
+      if (t.state !== "blocked") continue;
+      const reason = String((t as any).blocked_reason ?? "").trim();
+      if (reason && reason !== BLOCKED_REASON_FALLBACK && !reason.startsWith("未填写阻塞原因")) continue;
+      const next = {
+        ...t,
+        blocked_at: Number((t as any).blocked_at ?? 0) || now,
+        blocked_reason: reason || BLOCKED_REASON_FALLBACK,
+        blocked_reason_missing: true,
+        blocked_by: (t as any).blocked_by ?? (t as any).released_by ?? null,
+        updated_at: now,
+      };
+      await this.st.put(k, next);
+      await this.append({
+        project: String((t as any).project ?? this.projectName()),
+        sender: "system", topic: "alert", kind: "blocked_reason_backfilled", to: "admin",
+        payload: { task_id: (t as any).task_id ?? (t as any).id,
+                   blocked_reason: next.blocked_reason, blocked_by: next.blocked_by,
+                   message: "blocked 任务缺少可读原因，已补兜底文案；请 owner/管理台补录真实原因。" },
+        dedupe_key: `blocked-reason-backfill:${(t as any).task_id ?? (t as any).id}:${now}`,
+      }).catch(() => {});
+    }
     // 租约续期改到 tick：只对“剩余租期不足一半 + owner 心跳仍新鲜”的 claimed 任务续。
     // 离线 owner 绝不能续租，否则 releaseDeadOwnerClaims 永远等不到过期。
     const renewBefore = now + Math.floor(this.taskLeaseMs() / 2);
@@ -4630,8 +4903,12 @@ export class ProjectRoom implements DurableObject {
     for (const [k, t] of r) {
       if (t.state === "claimed" && t.lease_until < now) {
         const prevOwner = t.owner;
+        const leaseUntil = Number(t.lease_until ?? 0);
         const draft: any = { ...t, state: "open", owner: null, lease_until: 0,
                              updated_at: now, reclaimed_at: now, reclaimed_from: prevOwner,
+                             reclaim_trigger: "lease_expired",
+                             release_reason: `lease_expired：${prevOwner ?? "unknown"} 的租约已于 `
+                               + `${new Date(leaseUntil).toISOString()} 到期，任务退回公共池`,
                              // 定向任务过期后仍占着原目标的槽位，避免自动把下一条灌给
                              // 可能已经失联的同一个窗口；管理员 reclaim 后再放行。
                              ...(t.to ? { dispatch_state: "notified" } : {}) };
@@ -4639,9 +4916,18 @@ export class ProjectRoom implements DurableObject {
         await this.append({ project: (t as any).project ?? this.projectName(),
                             sender: "system", topic: "task", kind: "reclaimed",
                             to: prevOwner ?? (t as any).to ?? undefined,
-                            payload: { task_id: (t as any).task_id ?? (t as any).id, prev_owner: prevOwner },
+                            payload: { task_id: (t as any).task_id ?? (t as any).id, prev_owner: prevOwner,
+                                       reason: "lease_expired", trigger: "cron:tick", actor: "system:cron",
+                                       action: "release_to_pool", lease_until: leaseUntil,
+                                       lease_remaining_ms: 0, before_expiry: false,
+                                       reclaimed_at: now },
                             max_per_min: 1000,
                             dedupe_key: `reclaim:${(t as any).task_id ?? (t as any).id}:${now}` });
+        await this.appendReclaimAudit(String((t as any).project ?? this.projectName()), t, {
+          reason: `lease_expired：租约到期（原至 ${new Date(leaseUntil).toISOString()}）`,
+          trigger: "cron:tick", action: "release_to_pool", actor: "system:cron",
+          extra: { expired_at: leaseUntil },
+        });
         reclaimed++;
       }
     }

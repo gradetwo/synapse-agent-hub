@@ -1127,6 +1127,31 @@ class Client:
             raise RuntimeError(f"DELETE {path} -> {r.status_code}: {r.text[:120]}")
         return r.json()
 
+    @staticmethod
+    def _transient_tls_error(e: BaseException) -> bool:
+        """TLS unexpected EOF/连接中途断开与证书/握手失败要分开。
+
+        Python requests 把 ``UNEXPECTED_EOF_WHILE_READING`` 包成 ``SSLError``，
+        而 ``SSLError`` 又是 ``ConnectionError`` 的子类；旧逻辑先捕获 SSLError
+        并当成证书错误直接抛出，导致 4 次重试被完全绕过（ISS-MX4IUXPO）。
+        """
+        text = f"{type(e).__name__}: {e}".lower()
+        transient_markers = (
+            "unexpected_eof", "unexpected eof", "eof occurred",
+            "connection reset", "connection aborted", "broken pipe",
+            "timed out", "timeout", "temporarily unavailable",
+            "bad record mac", "decryption failed or bad record mac",
+            "ssl3_get_record", "wrong version number",
+        )
+        fatal_markers = (
+            "certificate verify failed", "hostname mismatch", "certificate is not valid",
+            "self signed certificate", "self-signed certificate", "unknown ca",
+            "unable to get local issuer", "certificate has expired",
+        )
+        if any(m in text for m in fatal_markers):
+            return False
+        return any(m in text for m in transient_markers)
+
     def _post(self, path: str, payload: dict, retry: bool = True) -> dict:
         # 心跳/回执/发布都有幂等键；TLS EOF 或连接重置时重试 2 次。
         # Issue 上报没有服务端幂等键，重试可能生成重复 Issue，所以 report_issue 走 retry=False。
@@ -1138,10 +1163,17 @@ class Client:
                                   headers=self._headers(), timeout=30)
                 break
             except requests.exceptions.SSLError as e:
-                # 证书/握手错误不是瞬断：重试只会掩盖 MITM/证书过期告警，直接失败。
-                raise requests.ConnectionError(
-                    f"POST {path} TLS 证书/握手失败，已停止重试：{e}") from e
-            except requests.ConnectionError as e:
+                if not self._transient_tls_error(e):
+                    # 证书/握手错误不是瞬断：重试只会掩盖 MITM/证书过期告警，直接失败。
+                    raise requests.ConnectionError(
+                        f"POST {path} TLS 证书/握手失败，已停止重试：{e}") from e
+                last = e
+                if i >= attempts - 1:
+                    raise requests.ConnectionError(
+                        f"POST {path} TLS 瞬断（unexpected EOF/连接重置），"
+                        f"已尝试 {attempts} 次仍失败：{e}") from e
+                time.sleep(1.5 * (i + 1))
+            except (requests.ConnectionError, requests.Timeout) as e:
                 last = e
                 if i >= attempts - 1:
                     # 保持 requests.RequestException 类型：heartbeat/publish/drain_outbox
@@ -1150,7 +1182,7 @@ class Client:
                         f"POST {path} 网络失败（已尝试 {attempts} 次）：{e}") from e
                 time.sleep(1.5 * (i + 1))
         else:
-            raise requests.ConnectionError(f"POST {path} 网络失败：{last}")
+            raise requests.ConnectionError(f"POST {path} 网络失败（已尝试 {attempts} 次）：{last}")
         if r.status_code >= 400:
             try: body = r.json()
             except Exception: body = {"error": f"http_{r.status_code}", "text": r.text[:300]}
@@ -1160,7 +1192,8 @@ class Client:
     def _get(self, path: str) -> dict:
         # GET 幂等：网络瞬断（IPv6 黑洞/TLS EOF）重试 2 次
         last = None
-        for i in range(4):
+        attempts = 4
+        for i in range(attempts):
             try:
                 r = self._sess.get(f"{self.endpoint}{path}", headers=self._headers(), timeout=40)
                 if r.status_code >= 400:
@@ -1169,18 +1202,23 @@ class Client:
                     raise SynapseAPIError(r.status_code, body)
                 return r.json()
             except requests.exceptions.SSLError as e:
-                # 证书/握手错误不是瞬断，重试会掩盖 MITM 告警。
-                raise requests.ConnectionError(
-                    f"GET {path} TLS 证书/握手失败，已停止重试：{e}") from e
+                if not self._transient_tls_error(e):
+                    # 证书/握手错误不是瞬断，重试会掩盖 MITM 告警。
+                    raise requests.ConnectionError(
+                        f"GET {path} TLS 证书/握手失败，已停止重试：{e}") from e
+                last = e
+                if i < attempts - 1:
+                    time.sleep(0.6 * (i + 1))
             except (requests.ConnectionError, requests.Timeout,
                     requests.exceptions.ChunkedEncodingError,
                     requests.exceptions.ContentDecodingError) as e:
                 # S6：服务端重启/连接中途断开时，chunked 传输会抛 ChunkedEncodingError；
                 # GET 幂等，按退避重试，避免管理侧首拉直接失败。
                 last = e
-                if i < 3:
+                if i < attempts - 1:
                     time.sleep(0.6 * (i + 1))
-        raise last
+        raise requests.ConnectionError(
+            f"GET {path} 网络失败（已尝试 {attempts} 次）：{last}") from last
 
     # ── 内部：本地状态 ───────────────────────────────────────
     def _cursor_path(self) -> Path:

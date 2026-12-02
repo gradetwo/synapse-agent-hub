@@ -42,13 +42,13 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 
 - `open`：可 claim；`to` 为空是公共池，`to` 有值是定向给某节点。
 - `claimed`：有 owner 和 lease；只有 owner 能 release。
-- `released`：执行侧已完成、但有交付未被管理侧取走；不是终态。
+- `released`：执行侧已完成、但有交付未被管理侧取走；不是终态。0.6.2 起，`want_next` 已确认队列为空时不再降级为 `released`，保持 `done` 并写 `empty_queue_done=true`（ISS-MX4FZVWG）。
 - `done`：终态，不再可 claim/release/reassign。
 - `blocked`：执行侧显式阻塞；保留为诊断状态，管理员可通过取回/转派恢复。
 - 普通 agent 可先只读发现再 claim：`GET /p/{project}/tasks?limit=50` 只返回 `state=open` 且 `to=null` 的公共任务（需要 `tasks.read`）；`GET /p/{project}/tasks?mine=1` 自查名下任务（含 open 定向、claimed、blocked、released，带 `counts_toward_limit`）；`GET /p/{project}/tasks/{task_id}` 查单条详情；`GET /p/{project}/issues?limit=50` 只返回 `status=open` 且 `task_id IS NULL` 的 Issue（需要 `issues.read`）。列表是建议入口，claim 时仍以 DO 状态为准。
 - 任意项目 agent 可 `POST /p/{project}/issues/{id}/claim` 把 open 未指派 Issue 转成自己的任务；reporter 的 `/take` 行为不变。
 - **名下已领任务上限**：只统计已 claim 到自己、且状态为 `claimed` 的任务；默认 5 个，达到后不能再 claim 公共任务或认领 Issue，返回 `409 agent_task_limit_exceeded`，带 `active_tasks`、`limit`、`task_ids`、`message`。管理端可对单节点设 `max_active_tasks`（1–20，0=恢复默认 5）单独放宽；`POST /x/admin/p/{project}/agents/config` 与节点详情页都可改。未 claim 的 `open` 定向单只是待办提示，不占坑；`blocked` 表示已退还/干不了，也不占坑；`released`、`done` 同样不计入。管理员派单不受限，只在响应 `warning` 中提醒。`GET /p/{project}/tasks?mine=1` 可自查名下任务及 `counts_toward_limit`。
-- claim 非 `open` 任务统一 409：`locked`（别人有效租约）、`already_done`、`blocked`、`released_pending_collection`；公共任务另有 `agent_task_limit_exceeded`。`blocked` 的 409 会带 `blocked_reason`、`blocked_by`、`unblock_when`，先看原因/解除条件，不要反复 claim 探测。客户端不要重试终态/待取状态，交给管理端处理。`agent_task_limit_exceeded` 不是未知错误：不要反复 wait，report 说明被配额拦住，等完成、release 或管理侧处理。
+- claim 非 `open` 任务统一 409：`locked`（别人有效租约）、`already_done`、`blocked`、`released_pending_collection`；公共任务另有 `agent_task_limit_exceeded`。定向 queued 队首不再返回 `task_not_dispatched`：目标槽位未满直接 claim，满了返回 `agent_busy`（带 `active_task_ids/queue_position/limit/retryable`）。`blocked` 的 409 会带 `blocked_reason`、`blocked_by`、`unblock_when`，先看原因/解除条件，不要反复 claim 探测。客户端不要重试终态/待取状态，交给管理端处理。`agent_task_limit_exceeded` 不是未知错误：不要反复 wait，report 说明被配额拦住，等完成、release 或管理侧处理。
 
 ## 3. 四个出口（Phase 1 核心）
 
@@ -188,7 +188,7 @@ S1–S6 来自 `docs/REQUIREMENTS-20261122.md` 的当日实证补充，已在本
 - **S1 交付绑定**：数据平面缺省 `task_id` 时，若 agent 名下恰好一件 claimed 任务则自动绑定；多件要求显式 `task_id`。响应回显 `task_id` / `task_assignee` / `auto_bound`。`collect` 后由 DO 重算，claimed/released 且待取归零、无待批报告即 `done`。
 - **S2 越单拦截**：数据平面要求 `state=claimed && owner=agent`；管理侧代建默认校验 owner/被指派者，确需越单时显式 `allow_overtake=true` 且必须写 `overtake_reason`，落库 `overtake=1` 并进交付台账。
 - **S3 格式门**：`patch`/`bundle` 必须有补丁与回执，`report` 必须有正文；代码类还必须带结构化 `checks.tests{passed,failed}` 或 `suites[]`。0.5.7-S1–S7 起再加内容门：补丁 hunk 行数/文件头可解析、`base_sha` 远端存在、回执含 `base/branch/commit/box/fmt/clippy/tests/logs`、`base_sha` 在 `GITHUB_REPO` 远端存在；补丁/回执正文命中 AWS/GitHub/GitLab/Slack/OpenAI/Google/JWT/私钥等规则时返回 422 `secret_detected`。缺项返回 422 `delivery_format_incomplete` 并列出 `missing`，不写库、不推进任务。
-- **交付可见性（0.6.1）**：普通 agent `GET /p/{project}/submissions` 默认返回项目内全部交付，`mine=1` 只看自己；管理侧看全项目走 `/x/admin/p/{project}/submissions`。`GET /p/{project}/submissions/{id}/bundle` 项目内任意交付可下载（复核/实测用），写路径仍按交付人校验（越权返回 403 `submission_not_owner`）；管理员走 `/x/admin/p/{project}/submissions/{id}/bundle`。内存打包上限 40MB。
+- **交付可见性（0.6.1）**：普通 agent `GET /p/{project}/submissions` 默认返回项目内全部交付，`mine=1` 只看自己；管理侧看全项目走 `/x/admin/p/{project}/submissions`。`GET /p/{project}/submissions/{id}/bundle` 项目内任意交付可下载（复核/实测用），写路径仍按交付人校验（越权返回 403 `submission_not_owner`）；管理员走 `/x/admin/p/{project}/submissions/{id}/bundle`。流式 ZIP，默认上限 512MB（至少 80MB），正文边读 R2 边发，详见 `docs/MECHANISM-FIX-20261202.md`。
 - **S4 裁决中间态**：`submissions.review_state` 取 `pending/accepted/approved/rejected`；`collect` 置 `accepted`，管理台“批准/拒收”走 `submissions/{id}/result`。`report` 未 approved 不关单；`rejected` 会把已 done 任务重新打开。
 - **S5 派单唤醒**：定向任务创建时已写入定向 inbox 消息，节点 `wait`/`run` 下一次拉取即唤醒；`tasks/create` 返回 `wake{channel,target,online,alive}`，任务台账对 open 定向任务显示 `to_online` / `to_alive`，离线目标显式标红。
 - **S6 定向消息**：`POST /admin/p/{project}/messages` 作为 `/send` 的同义入口，消息进节点收件箱，上线即达；管理台原有“定向指令”卡继续可用。
@@ -232,7 +232,8 @@ POST /submissions { task_id, files, checks, want_next:true }
 
 `claim-next` 默认 `single_flight=true`：节点已有有效 `claimed` 任务时直接返回该任务本身，
 `next_source="already_active"`，不会再领第二件。重复提交同一个 `submission_id` 也走这条单飞，
-因此网络重试不会造成重复认领。
+因此网络重试不会造成重复认领。**2026-12-02 起**，`claim-next` 空手而归会在 `agent:<id>` 登记
+15 分钟 `want_next` 意愿；新建公共任务时优先定向给仍在线的等待者，不再完全依赖管理侧巡查催领。
 
 `want_next` 服务端默认 `false`，旧客户端不传时行为不变；新 SDK 的 `deliver` 默认开启，
 Rust 可用 `--next 0` 关闭。完整响应字段、错误码与三端 SDK 用法见 `docs/AUTO-CLAIM.md`。

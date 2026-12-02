@@ -2575,10 +2575,45 @@ async function admin(req: Request, env: Env, url: URL) {
       const effectiveRepo = repoOverride || await taskRepoOverride(env, project, bind.task);
       const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha), b.checks, effectiveRepo);
       if (contentMissing.length) return deliveryFormatError(project, kind, contentMissing);
+      const receiptBase = await submissionReceiptBase(env, project, norm.refs);
+      const submittedBase = String(b.base_sha).trim().toLowerCase();
+      // 回执 base 与提交 base 已由内容门校验为前缀关系；存更长的那一版，
+      // 让 submissions.base_sha 与正文可逐字对齐（短 SHA 仍可被 git 解析）。
+      const storedBase = receiptBase && (receiptBase.startsWith(submittedBase) || submittedBase.startsWith(receiptBase))
+        ? (receiptBase.length >= submittedBase.length ? receiptBase : submittedBase)
+        : submittedBase;
       const taskId = bind.taskId;
       const crossTaskRevision = rev.crossTask === true;
       const sid = String(b.submission_id).trim();
       const now = Date.now();
+      // 传输层幂等（同 submission_id）之外，再加一层内容幂等：CLI 在“服务端已落库
+      // 但响应丢失”后重试，可能带新的 submission_id；同 agent/task/base/kind/产物
+      // 哈希/checks 必须命中同一条交付，而不是生成第二份可审批副本。
+      const contentDup = await findContentDuplicate(env, project, {
+        agentId, taskId, baseSha: storedBase, kind,
+        title: String(b.title ?? ""), refs: norm.refs, checks: b.checks ?? {},
+        supersedesId: rev.row?.submission_id ?? null,
+      });
+      if (contentDup) {
+        return json({
+          submission_id: contentDup.submission_id,
+          state: contentDup.state, review_state: contentDup.review_state,
+          deduped: true, dedupe_reason: "same_content",
+          duplicate_of: contentDup.submission_id,
+          task_id: contentDup.task_id ?? taskId,
+          task_assignee: contentDup.task_assignee ?? bind.assigneeAtSubmit ?? null,
+          auto_bound: bind.autoBound,
+          base_sha: contentDup.base_sha ?? storedBase,
+          base_sha_receipt: receiptBase,
+          base_sha_source: "normalized_receipt",
+          want_next: b.want_next === true,
+          auto_release: null, next_task: null, next_error: "duplicate_submission",
+          next_directive: continueDirective(null, project, "duplicate_submission"),
+          report: null, report_error: null,
+          next: submissionNext(project, contentDup.submission_id,
+                               contentDup.task_id ?? taskId, contentDup.state),
+        });
+      }
       const res = await env.DB.prepare(
         `INSERT OR IGNORE INTO submissions
          (project, submission_id, agent_id, task_id, task_assignee, overtake, overtake_reason,
@@ -2587,7 +2622,7 @@ async function admin(req: Request, env: Env, url: URL) {
       ).bind(project, sid, agentId, taskId,
              bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, bind.overtake ? 1 : 0,
              bind.overtake ? overtakeReason : null,
-             b.base_sha, kind, b.title ?? "",
+             storedBase, kind, b.title ?? "",
              JSON.stringify(norm.refs), JSON.stringify(b.checks ?? {}),
              rev.row?.submission_id ?? null, now, now).run();
       if (res.meta.changes === 0) {
@@ -2633,7 +2668,7 @@ async function admin(req: Request, env: Env, url: URL) {
         body: JSON.stringify({ project, sender: agentId, topic: "artifact", kind,
                                payload: { submission_id: sid, task_id: taskId,
                                           task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null,
-                                          kind, title: b.title ?? "", base_sha: b.base_sha,
+                                          kind, title: b.title ?? "", base_sha: storedBase,
                                           review_state: "pending",
                                           refs: norm.refs,
                                           supersedes_id: rev.row?.submission_id ?? null,
@@ -2650,7 +2685,8 @@ async function admin(req: Request, env: Env, url: URL) {
                              task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, auto_bound: bind.autoBound,
                              revision_of: rev.row?.submission_id ?? null,
                              revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
-                             base_sha: b.base_sha, apply_state: "unknown",
+                             base_sha: storedBase, base_sha_receipt: receiptBase,
+                             base_sha_source: "normalized_receipt", apply_state: "unknown",
                              overtake: bind.overtake, seq: seqBody,
                              report: report?.report_id ? { report_id: report.report_id, seq: report.seq ?? null } : null,
                              report_error: report?.error ?? null,
@@ -2962,6 +2998,97 @@ function zipStore(files: { name: string; data: Uint8Array }[]): Uint8Array {
   let pos = 0;
   for (const c of chunks) { out.set(c, pos); pos += c.length; }
   return out;
+}
+
+/** 流式 ZIP 条目：data 用于 PROVENANCE 这类小文件，open 用于 R2 大对象。
+ *  流式 ZIP 不把全部文件读进 isolate 内存；每个条目用 data descriptor 携带 CRC/大小。 */
+type ZipEntry = {
+  name: string;
+  bytes: number;
+  data?: Uint8Array;
+  open?: () => Promise<ReadableStream<Uint8Array>>;
+};
+
+function bytesConcat(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+
+function crc32Update(crc: number, u8: Uint8Array): number {
+  let c = (crc ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** 生成 STORE 模式 ZIP 的字节流。ZIP 的 central directory 需要每件的 CRC/大小，
+ *  但数据本身可以边读边发；条目头用 bit 3 + data descriptor，不在内存中聚合整个包。
+ *  兼容 Python zipfile / unzip：它们都支持流式 data descriptor。 */
+function zipStream(entries: ZipEntry[]): ReadableStream<Uint8Array> {
+  const enc = new TextEncoder();
+  const u16 = (n: number) => new Uint8Array([n & 0xff, (n >>> 8) & 0xff]);
+  const u32 = (n: number) => new Uint8Array([n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff]);
+  const central: Uint8Array[] = [];
+  async function* chunks(): AsyncGenerator<Uint8Array> {
+    let offset = 0;
+    for (const e of entries) {
+      const name = enc.encode(e.name || "artifact.bin");
+      const local = bytesConcat([
+        u32(0x04034b50), u16(20), u16(0x0808), u16(0), u16(0), u16(0x21),
+        u32(0), u32(0), u32(0), u16(name.length), u16(0),
+      ]);
+      const localOffset = offset;
+      const head = bytesConcat([local, name]);
+      yield head; offset += head.length;
+      let crc = 0;
+      let size = 0;
+      if (e.data) {
+        crc = crc32(e.data); size = e.data.length;
+        yield e.data; offset += e.data.length;
+      } else if (e.open) {
+        const stream = await e.open();
+        const reader = stream.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || !value.length) continue;
+            crc = crc32Update(crc, value); size += value.length;
+            yield value; offset += value.length;
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+      // data descriptor: signature + crc + compressed size + uncompressed size
+      const desc = bytesConcat([u32(0x08074b50), u32(crc), u32(size), u32(size)]);
+      yield desc; offset += desc.length;
+      central.push(bytesConcat([
+        u32(0x02014b50), u16(20), u16(20), u16(0x0808), u16(0), u16(0), u16(0x21),
+        u32(crc), u32(size), u32(size), u16(name.length), u16(0), u16(0), u16(0), u16(0),
+        u32(0), u32(localOffset), name,
+      ]));
+    }
+    const cdStart = offset;
+    let cdSize = 0;
+    for (const c of central) { yield c; offset += c.length; cdSize += c.length; }
+    yield bytesConcat([u32(0x06054b50), u16(0), u16(0), u16(entries.length), u16(entries.length),
+                       u32(cdSize), u32(cdStart), u16(0)]);
+  }
+  const iterator = chunks();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await iterator.next();
+        if (done) controller.close(); else if (value) controller.enqueue(value);
+      } catch (e) {
+        controller.error(e);
+      }
+    },
+    async cancel() { try { await iterator.return(undefined); } catch {} },
+  });
 }
 
 /** 普通 agent 的公共任务池：只读、只返回 open 且无 to 的任务，按创建时间先到先得。 */
@@ -3413,7 +3540,8 @@ async function settleWithdrawnTask(env: Env, project: string, taskId: string, ag
 async function withdrawSubmission(env: Env, project: string, sid: string, agentId: string, isAdmin: boolean) {
   if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sid)) return err(422, "bad_submission_id");
   const row = await env.DB.prepare(
-    `SELECT submission_id, agent_id, task_id, state, review_state
+    `SELECT submission_id, agent_id, task_id, task_assignee, base_sha, kind, title,
+            refs_json, checks_json, supersedes_id, state, review_state
        FROM submissions WHERE project = ? AND submission_id = ?`
   ).bind(project, sid).first<any>();
   if (!row) return err(404, "submission_not_found", {
@@ -3424,6 +3552,47 @@ async function withdrawSubmission(env: Env, project: string, sid: string, agentI
     hint: "只能撤回自己提交的交付；管理员可以代撤。",
     use: { method: "GET", path: `/p/${project}/submissions?mine=1` },
   });
+  // 重复交付的兜底撤回：内容相同、同 agent/task/base/kind/产物哈希的另一份仍在，
+  // 即使这一份已被 collected/approved，也允许归档重复件。只撤“有同内容副本”的
+  // 那一份，不会给唯一已裁决交付开后门。
+  let rowRefs: any[] = [];
+  let rowChecks: any = {};
+  try { rowRefs = JSON.parse(row.refs_json ?? "[]"); } catch { rowRefs = []; }
+  try { rowChecks = JSON.parse(row.checks_json ?? "{}"); } catch { rowChecks = {}; }
+  const contentTwin = await findContentDuplicate(env, project, {
+    agentId: row.agent_id, taskId: row.task_id, baseSha: row.base_sha,
+    kind: row.kind, title: row.title, refs: rowRefs, checks: rowChecks,
+    supersedesId: row.supersedes_id ?? null,
+  }, sid);
+  if (contentTwin) {
+    const nowDup = Date.now();
+    await env.DB.prepare(
+      `UPDATE submissions SET state = 'archived', review_state = 'withdrawn',
+         reviewed_at = ?, reviewed_by = ?, updated_at = ?
+       WHERE project = ? AND submission_id = ? AND state <> 'archived'`
+    ).bind(nowDup, isAdmin ? "admin" : agentId, nowDup, project, sid).run();
+    // 归档重复件后重算任务待取数，但不走 settleWithdrawnTask 的“重开给提交人”分支：
+    // 保留副本仍在，任务不能因为撤掉重复件被误 reopen。
+    let taskLink: any = null;
+    if (row.task_id) {
+      const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
+      const rr = await stub.fetch(new Request("https://do/tasks/submission-settled", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ project, task_id: row.task_id, sender: isAdmin ? "admin" : agentId,
+                               reopen_on_withdraw: false, closed_by: "duplicate_withdraw" }),
+      })).catch(() => null);
+      taskLink = rr ? await rr.json().catch(() => ({ error: "settle_bad_payload" }))
+                    : { error: "settle_unreachable" };
+    }
+    return json({
+      ok: true, submission_id: sid, state: "archived", review_state: "withdrawn",
+      task_id: row.task_id ?? null, duplicate_withdraw: true,
+      duplicate_of: contentTwin.submission_id,
+      hint: "检测到同内容交付副本，已归档本件；保留副本继续走正常取件/裁决。",
+      task_link: taskLink,
+      next: submissionNext(project, sid, row.task_id ?? null, "archived"),
+    });
+  }
   // 幂等恢复：第一次已把 D1 标成 withdrawn，但 DO 结算失败；第二次不能只回 409。
   if (row.state === "archived" && row.review_state === "withdrawn") {
     const taskLink = row.task_id
@@ -3646,30 +3815,39 @@ async function bundleSubmission(env: Env, project: string, id: string,
   let refs: any[] = [];
   try { refs = JSON.parse(row.refs_json ?? "[]"); } catch { refs = []; }
   if (refs.length > 200) return err(413, "bundle_too_many_files");
-  // 内存 ZIP 需要同时持有原始文件 + 压缩结果；80MB 会顶到 128MB isolate 上限。
-  const maxBundle = 40 * 1024 * 1024;
-
-  const files: { name: string; data: Uint8Array }[] = [];
-  let total = 0;
-  // 先按 R2 元数据估算，避免单个大对象先读进内存再判超限（128MB Worker 很容易 1101）。
+  // 大包不再在 isolate 内存里拼 ZIP：ZIP 的正文用流式 data descriptor 边读 R2 边发，
+  // 只有 central directory（每件几十字节）留在内存。40 册 PDF 这类包不会再因为
+  // 40/80MB 的总量阈值直接 413（ISS-MX5... / T-FIX-2004108）。
+  const rawBundleMax = Number((env as any).BUNDLE_MAX_BYTES);
+  const maxBundle = Math.max(80 * 1024 * 1024,
+    Number.isFinite(rawBundleMax) && rawBundleMax > 0 ? rawBundleMax : 512 * 1024 * 1024);
   const normalized = refs.map((r) => typeof r === "string" ? { sha256: r } : r);
+  const entries: ZipEntry[] = [];
+  let total = 0;
   for (const r of normalized) {
     const sha = String(r?.sha256 ?? "");
     if (!/^[a-f0-9]{64}$/.test(sha)) continue;
     const head = await env.BLOBS.head(`p/${project}/artifacts/${sha}`);
     if (!head) return err(422, `blob_missing:${sha}`);
-    total += Number(head.size ?? 0);
-    if (total > maxBundle) return err(413, "bundle_too_large");
-  }
-  for (const r of normalized) {
-    const sha = String(r?.sha256 ?? "");
-    if (!/^[a-f0-9]{64}$/.test(sha)) continue;
-    const obj = await env.BLOBS.get(`p/${project}/artifacts/${sha}`);
-    if (!obj) return err(422, `blob_missing:${sha}`);
-    const buf = new Uint8Array(await obj.arrayBuffer());
-    // 总大小已在上面的 head 阶段校验，这里不再累加，避免误以为读了两次
-    const safe = String(r?.name ?? `${sha.slice(0, 12)}.bin`).replace(/^[^\w.-]+/, "").replace(/[^\w.-]+/g, "_");
-    files.push({ name: safe || `${sha.slice(0, 12)}.bin`, data: buf });
+    const bytes = Number(head.size ?? 0);
+    total += bytes;
+    if (total > maxBundle) {
+      return err(413, "bundle_too_large", {
+        total_bytes: total, max_bytes: maxBundle, file_count: entries.length + 1,
+        hint: "服务端已启用流式 ZIP，但本次总大小仍超过安全上限；请分批下载/拆分交付，"
+          + "或让管理侧在项目设置里调大 BUNDLE_MAX_BYTES。",
+      });
+    }
+    const safe = String(r?.name ?? `${sha.slice(0, 12)}.bin`)
+      .replace(/^[^\w.-]+/, "").replace(/[^\w.-]+/g, "_") || `${sha.slice(0, 12)}.bin`;
+    entries.push({
+      name: safe, bytes,
+      open: async () => {
+        const obj = await env.BLOBS.get(`p/${project}/artifacts/${sha}`);
+        if (!obj?.body) throw new Error(`blob_missing:${sha}`);
+        return obj.body as ReadableStream<Uint8Array>;
+      },
+    });
   }
 
   let checks: any = {};
@@ -3686,14 +3864,19 @@ async function bundleSubmission(env: Env, project: string, id: string,
     refs: normalized.map((r) => ({ sha256: r?.sha256, name: r?.name, bytes: r?.bytes })),
     generated_at: Date.now(), generator: "agent-hub bundle v1",
   };
-  files.push({ name: "PROVENANCE.json", data: new TextEncoder().encode(JSON.stringify(prov, null, 2)) });
+  entries.push({
+    name: "PROVENANCE.json", bytes: 0,
+    data: new TextEncoder().encode(JSON.stringify(prov, null, 2)),
+  });
+  for (const e of entries) if (e.name === "PROVENANCE.json") e.bytes = e.data?.length ?? 0;
 
-  const zip = zipStore(files);
-  return new Response(zip, {
+  return new Response(zipStream(entries), {
     headers: {
       "content-type": "application/zip",
       "content-disposition": `attachment; filename="${project}-${id}.zip"`,
-      "x-bundle-files": String(files.length),
+      "x-bundle-files": String(entries.length),
+      "x-bundle-bytes": String(total),
+      "x-bundle-mode": "stream",
       ...SEC_HEADERS,
     },
   });
@@ -3703,6 +3886,73 @@ async function bundleSubmission(env: Env, project: string, id: string,
 type NormalizedRef = { sha256: string; name?: string; bytes?: number };
 
 /** refs 统一归一化：字符串 sha 也要变成对象，否则 bundle 阶段会静默跳过。 */
+/** 稳定 JSON：对象键排序，用于比较 checks 等非结构化字段。 */
+function stableJson(value: any): string {
+  const walk = (v: any): any => {
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === "object") {
+      const out: any = {};
+      for (const k of Object.keys(v).sort()) out[k] = walk(v[k]);
+      return out;
+    }
+    return v;
+  };
+  try { return JSON.stringify(walk(value)); } catch { return String(value); }
+}
+
+/** 交付内容身份：agent + task + base + kind + title + 产物哈希集合 + checks。
+ *  submission_id 是传输幂等键，内容身份用于兜住“重试时换了 ID”的重复交付。
+ *  只比较产物 sha（名称可变），checks 做稳定键排序。 */
+function submissionContentKey(c: {
+  agentId: string; taskId?: string | null; baseSha: string; kind: string; title?: string;
+  refs: NormalizedRef[]; checks?: any; supersedesId?: string | null;
+}): string {
+  const refs = (c.refs ?? []).map((r) => String(r?.sha256 ?? "").toLowerCase()).filter(Boolean).sort();
+  return stableJson({
+    agent: String(c.agentId ?? ""), task: String(c.taskId ?? ""),
+    // base 单独做前缀等价比较（短 SHA/full SHA），不放进内容键，避免同一提交
+    // 因客户端传 7 位、回执写 40 位而被当成两份不同交付。
+    kind: String(c.kind ?? ""),
+    title: String(c.title ?? ""), refs,
+    checks: c.checks ?? {}, supersedes: String(c.supersedesId ?? ""),
+  });
+}
+
+/** 查同内容、仍有效的交付。D1 单语句查询 + JS 比较，不依赖 JSON 字段的键顺序。 */
+async function findContentDuplicate(env: Env, project: string, c: {
+  agentId: string; taskId?: string | null; baseSha: string; kind: string; title?: string;
+  refs: NormalizedRef[]; checks?: any; supersedesId?: string | null;
+}, excludeSid = ""): Promise<any | null> {
+  const rows = await env.DB.prepare(
+    `SELECT submission_id, agent_id, task_id, task_assignee, base_sha, kind, title, refs_json, checks_json,
+            supersedes_id, state, review_state, created_at
+       FROM submissions
+      WHERE project = ? AND agent_id = ? AND COALESCE(task_id, '') = ?
+        AND kind = ? AND state <> 'archived'
+      ORDER BY created_at DESC LIMIT 50`
+  ).bind(project, c.agentId, String(c.taskId ?? ""), c.kind).all<any>();
+  const want = submissionContentKey(c);
+  const wantBase = String(c.baseSha ?? "").toLowerCase();
+  for (const row of rows.results ?? []) {
+    if (!row || String(row.submission_id) === excludeSid) continue;
+    if (row.state === "archived" || ["withdrawn", "rejected"].includes(String(row.review_state))) continue;
+    const rowBase = String(row.base_sha ?? "").toLowerCase();
+    if (rowBase !== wantBase && !rowBase.startsWith(wantBase) && !wantBase.startsWith(rowBase)) continue;
+    let refs: any[] = [];
+    let checks: any = {};
+    try { refs = JSON.parse(row.refs_json ?? "[]"); } catch { refs = []; }
+    try { checks = JSON.parse(row.checks_json ?? "{}"); } catch { checks = {}; }
+    const got = submissionContentKey({
+      agentId: String(row.agent_id ?? ""), taskId: String(row.task_id ?? ""),
+      baseSha: String(row.base_sha ?? ""), kind: String(row.kind ?? ""),
+      title: String(row.title ?? ""), refs: refs as NormalizedRef[], checks,
+      supersedesId: row.supersedes_id ?? null,
+    });
+    if (got === want) return row;
+  }
+  return null;
+}
+
 function normalizeRefs(raw: unknown): { refs: NormalizedRef[]; error?: string } {
   if (!Array.isArray(raw) || raw.length === 0) return { refs: [], error: "refs_required" };
   if (raw.length > 200) return { refs: [], error: "too_many_refs" };
@@ -4101,6 +4351,26 @@ function validateReceiptText(
     if (!(rb.startsWith(sb) || sb.startsWith(rb))) issues.push("receipt_base_mismatch");
   }
   return issues;
+}
+
+/** 读回执里的 base 字段，用于把 DB 的 base_sha 规范到正文基线。
+ *  内容门已经校验过 base 与 base_sha 前缀一致；这里只做“取更长、可复核”的归一，
+ *  避免同一提交在列表里显示短 SHA、正文写长 SHA，复验时还要人工对账。 */
+async function submissionReceiptBase(
+  env: Env, project: string, refs: NormalizedRef[]
+): Promise<string | null> {
+  const receipt = refs.find((r) => {
+    const n = refBaseName(r);
+    return /(^|[-_.])(receipt|回执)([-_.]|$)/i.test(n) || n.startsWith("receipt") || n.startsWith("回执");
+  });
+  if (!receipt) return null;
+  try {
+    const obj = await env.BLOBS.get(`p/${project}/artifacts/${receipt.sha256}`);
+    if (!obj || Number(obj.size ?? 0) > PATCH_MAX_BYTES) return null;
+    const fields = parseReceiptFields(await obj.text());
+    const base = String(fields.base ?? "").trim().toLowerCase();
+    return /^[a-f0-9]{7,64}$/.test(base) ? base : null;
+  } catch { return null; }
 }
 
 /** 回执里可能声明产物路径的字段：logs 是模板必填，其余为可选扩展。 */
@@ -5654,7 +5924,8 @@ const ERROR_HINTS: Record<string, string> = {
   task_not_found: "任务不存在；先 GET tasks?mine=1 找真实 task_id，不要用旧缓存。",
   task_dead_letter: "任务已进死信，节点不能 claim；让管理员重试/重派，或领别的任务。",
   task_retry_scheduled: "任务在失败退避中；到 retry_in_ms 后再 claim，不要立即刷接口。",
-  task_not_dispatched: "定向任务还在该节点队列，等前序任务释放自动下发；现在 claim 会被拒。",
+  task_not_dispatched: "旧版客户端提示：定向任务已在你名下排队；新版 claim 会按真实槽位直接领取，满了返回 agent_busy。",
+  agent_busy: "任务已在你名下排队，但 active 槽位已满；先完成/释放一件，再 claim 队首。active_task_ids 是可释放清单。",
   already_done: "任务已完成，不能再次 claim；直接 claim-next。",
   blocked: "任务被依赖/管理侧阻塞；等解除后系统重发，或让管理员 reopen。",
   locked: "任务在别人名下且租约未过期；等 lease_until 到期再 claim，或换下一个任务。",
