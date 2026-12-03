@@ -150,7 +150,7 @@ fn send_literal(target: &str, text: &str) -> Result<(), String> {
     run(&["send-keys", "-t", target, "-l", "--", text]).map(|_| ())
 }
 
-fn paste_multiline(target: &str, text: &str) -> Result<(), String> {
+fn paste_bracketed(target: &str, text: &str) -> Result<(), String> {
     let buffer = format!("synapse-{}-{}", std::process::id(), now_ms());
     run_with_stdin(&["load-buffer", "-b", &buffer, "-"], text)?;
     let pasted = run(&["paste-buffer", "-p", "-b", &buffer, "-t", target]);
@@ -158,8 +158,12 @@ fn paste_multiline(target: &str, text: &str) -> Result<(), String> {
     pasted.map(|_| ())
 }
 
+fn is_codex(pane: &PaneInfo) -> bool {
+    matches!(pane.command.as_str(), "codex" | "codex-cli")
+}
+
 fn paste_settle_delay(pane: &PaneInfo) -> Duration {
-    if matches!(pane.command.as_str(), "codex" | "codex-cli") {
+    if is_codex(pane) {
         // Codex can absorb an immediate Enter while processing the injected draft.
         Duration::from_millis(250)
     } else {
@@ -168,7 +172,7 @@ fn paste_settle_delay(pane: &PaneInfo) -> Duration {
 }
 
 /// 只注入文字，不负责验证。`enter` 为 true 时末尾发送一次回车。
-/// 有换行的正文走 bracketed paste，避免 tmux 把每个换行直接当成回车。
+/// Codex 与有换行的正文走 bracketed paste，避免正文被当成逐个按键。
 pub fn send_text(target: &str, text: &str, enter: bool) -> Result<(), String> {
     let pane = resolve_pane(target)?;
     let cleaned = crate::ops::strip_control_chars(text);
@@ -176,8 +180,10 @@ pub fn send_text(target: &str, text: &str, enter: bool) -> Result<(), String> {
     if text.is_empty() {
         return Err("发送正文为空".into());
     }
-    if text.contains('\n') {
-        paste_multiline(target, text)?;
+    // Hub delivery flattens task bodies into one long line. Codex's typed-input
+    // paste heuristic can absorb Enter even after a delay, so use explicit paste.
+    if is_codex(&pane) || text.contains('\n') {
+        paste_bracketed(target, text)?;
     } else {
         send_literal(target, text)?;
     }
@@ -228,8 +234,10 @@ pub fn deliver(target: &str, text: &str, marker: &str, enter: bool) -> Result<bo
         }
         return Ok(true);
     }
+    // The marker must remain visible in this mode; Codex hides long bracketed
+    // pastes in a placeholder. Codex's daemon configuration uses send_text.
     if text.contains('\n') {
-        paste_multiline(target, text)?;
+        paste_bracketed(target, text)?;
     } else {
         send_literal(target, text)?;
     }
