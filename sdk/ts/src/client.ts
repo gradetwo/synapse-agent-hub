@@ -18,7 +18,7 @@ export interface ClientOptions {
   stateDir?: string; heartbeatS?: number;
 }
 
-const VERSION = "0.6.2";
+const VERSION = "0.6.3";
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
 

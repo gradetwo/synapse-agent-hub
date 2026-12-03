@@ -6,7 +6,7 @@
 #   ./scripts/bump-sdk.sh 0.5.2 --dry-run
 #
 # 会同步：VERSION / Worker SDK_VERSION / Rust Cargo / Python / TS / OpenAPI /
-# README / DESIGN / PACKAGE-MANIFEST / SDK 差异文档。
+# README（若含版本表）/ DESIGN / PACKAGE-MANIFEST / SDK 差异文档。
 # BUILD_TAG 是部署批次标记，不随 SDK 版本变化；需要时另改 worker/src/worker.ts。
 set -euo pipefail
 
@@ -66,7 +66,8 @@ edit("sdk/ts/src/client.ts", r'(const VERSION = ")[^"]+(";)', rf'\g<1>{new}\g<2>
 
 # 协议与发布快照
 edit("spec/openapi.yaml", r'(?m)^  version: .*$', f'  version: {new}')
-edit("README.md", r'\| SDK version \| `[^`]+` \|', f'| SDK version | `{new}` |')
+edit("README.md", r'\| SDK version \| `[^`]+` \|', f'| SDK version | `{new}` |', required=False)
+edit("README.zh-CN.md", r'\| SDK 版本 \| `[^`]+` \|', f'| SDK 版本 | `{new}` |', required=False)
 edit("README.md", r'(spec/openapi\.yaml\s+协议定义（)[^）]+(）)', rf'\g<1>{new}\g<2>', required=False)
 edit("PACKAGE-MANIFEST.txt", r'(?m)^sdk_version:\s+.*$', f'sdk_version:  {new}')
 edit("PACKAGE-MANIFEST.txt", r'(spec/openapi\.yaml（)[^，]+(，)', rf'\g<1>{new}\g<2>', required=False)
