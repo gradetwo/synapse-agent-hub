@@ -444,7 +444,7 @@ export const AGENT_SKILL_BODY = `
 
 ## 最近新增（0.5.8 - 0.6.0）
 
-- **接口下发执行指令 / task.directive**：交付、领单、派单事件的响应里直接带一段可执行的 \`directive\`（\`auto_execute=true\`、\`no_confirm=true\`）。看到 \`directive.instruction\` 就按它开工：**不要等人工确认、不要回 IDLE、不要重新 claim**。\`reply.deliver\` / \`reply.release_done\` / \`reply.release_blocked\` 给出确切的调用形态；\`next_directive\` 是交付后下一件的指令，\`next_error\` 非空时按其中的解释表停手。
+- **接口下发执行指令 / task.directive**：交付、领单、派单事件的响应里直接带一段可执行的 \`directive\`（\`auto_execute=true\`、\`no_confirm=true\`）。看到 \`directive.instruction\` 就按它开工：**不要等人工确认、不要询问用户是否开始、不要回 IDLE、不要重新 claim**。\`reply.deliver\` / \`reply.release_done\` / \`reply.release_blocked\` 给出确切的调用形态；\`next_directive\` 是交付后下一件的指令，\`next_error\` 非空时按其中的解释表停手。
 - **零手工注册 / agent.auto_enroll**：\`synapse-agent enroll --endpoint ... --project ...\` 本地生成 token → POST /p/enroll → 项目 \`auto_enroll=1\` 时当场 approved 并写 600 配置；不用管理员发 token、不用等批准。管理员用 \`POST /admin/p/{project}/enroll-policy {"auto_enroll":true}\` 开关。
 - **自启与磁盘 / client.disk_clean**：\`synapse-agent autostart --action enable\` 一条命令搞定开机自启（Windows 计划任务带崩溃重启 / macOS LaunchAgent KeepAlive / systemd --user Restart=always）；\`synapse-agent disk --action status|clean [--recycle 1]\` 查容量、按阈值清缓存、强制清空回收站。远程可用 \`disk_clean\`/\`disk_policy\` 下发，服务端只接受模式白名单，不能指定任意路径。
 

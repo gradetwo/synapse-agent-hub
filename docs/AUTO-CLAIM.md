@@ -184,8 +184,8 @@ synapse-agent task-release --task T-1 --state done --next --report-text "文档�
 - `POST /tasks/claim-next`、`/tasks/release`、`/tasks/fail`、`POST /submissions`（want_next）→ `next_directive`
 - 派单事件 payload（`wait` / inbox / WS `task` 事件）→ `directive`，所以客户端拿到的**第一条消息**就能开工
 
-客户端契约：看到 `auto_execute=true && no_confirm=true` 就照 `instruction` 干，不再二次确认、不重新 claim、
-不额外拉详情。`next_error` 非空时按 instruction 尾部那张解释表停手（只有 `no_task_available` 该 wait）。
+客户端契约：看到 `auto_execute=true && no_confirm=true` 就照 `instruction` 干，不再二次确认、不询问用户是否开始、
+不重新 claim、不额外拉详情。`next_error` 非空时按 instruction 尾部那张解释表停手（只有 `no_task_available` 该 wait）。
 
 ### 2. 零手工 token（`agent.auto_enroll`）
 

@@ -113,7 +113,7 @@ export function continueDirective(nextTask: any, project: string, nextError: str
       source: "auto-next",
       project,
       task_id: String(nextTask.task_id),
-      instruction: `当前任务已交付并释放。下一件 ${nextTask.task_id}${nextTask.title ? `「${nextTask.title}」` : ""} 已在同一次调用里认领给你，立即按 next_directive 开工，不要 wait、不要 claim-next。`,
+      instruction: `当前任务已交付并释放。下一件 ${nextTask.task_id}${nextTask.title ? `「${nextTask.title}」` : ""} 已在同一次调用里认领给你，立即开始执行；不要询问用户是否开始、不要 wait、不要 claim-next。`,
     };
   }
   const why: Record<string, string> = {

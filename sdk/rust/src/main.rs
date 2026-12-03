@@ -1424,6 +1424,24 @@ fn active_task_id(cfg: &Cfg) -> Option<String> {
     active_task_load(&cfg.dir).and_then(|v| v["task_id"].as_str().map(|s| s.to_string()))
 }
 
+/// `deliver` 的 JSON 输出：必须保留 next_directive，否则 Agent 只看到下一件任务，
+/// 会把它当成待确认消息而询问“要不要开始”。
+fn deliver_output(uploaded: &[Value], sub: &Value) -> Value {
+    let first = uploaded.first().cloned().unwrap_or_else(|| json!({}));
+    json!({
+        "ok": true, "files": uploaded,
+        "sha256": first["sha256"].clone(), "bytes": first["bytes"].clone(),
+        "submission_id": sub["submission_id"], "task_id": sub["task_id"],
+        "state": sub["state"], "seq": sub["seq"], "next": sub["next"],
+        "want_next": sub["want_next"], "auto_release": sub["auto_release"],
+        "report": sub["report"], "report_error": sub["report_error"],
+        "next_task": sub["next_task"], "claim_id": sub["claim_id"],
+        "claim_expires_at": sub["claim_expires_at"],
+        "next_directive": sub["next_directive"],
+        "next_error": sub["next_error"]
+    })
+}
+
 fn lifecycle_task_id(m: &Value) -> Option<&str> {
     task_id_of(m).or_else(|| m["payload"]["task"]["task_id"].as_str())
 }
@@ -3138,17 +3156,7 @@ fn main() {
                 Err(e) => { eprintln!("deliver/submit 失败（文件已上传）：{e}"); std::process::exit(1); }
             };
             if want_next { apply_next_response(&cfg, &sub, task.as_deref().unwrap_or("")); }
-            let first = uploaded.get(0).cloned().unwrap_or_else(|| json!({}));
-            println!("{}", serde_json::to_string(&json!({
-                "ok": true, "files": uploaded,
-                "sha256": first["sha256"].clone(), "bytes": first["bytes"].clone(),
-                "submission_id": sub["submission_id"], "task_id": sub["task_id"],
-                "state": sub["state"], "seq": sub["seq"], "next": sub["next"],
-                "want_next": sub["want_next"], "auto_release": sub["auto_release"],
-                "report": sub["report"], "report_error": sub["report_error"],
-                "next_task": sub["next_task"], "claim_id": sub["claim_id"],
-                "claim_expires_at": sub["claim_expires_at"], "next_error": sub["next_error"]
-            })).unwrap_or_default());
+            println!("{}", serde_json::to_string(&deliver_output(&uploaded, &sub)).unwrap_or_default());
             return;
         }
 
@@ -6577,5 +6585,18 @@ mod resource_tests {
             assert!(total <= host);
             assert!(used <= total);
         }
+    }
+
+    #[test]
+    fn deliver_output_keeps_next_directive() {
+        let sub = json!({
+            "submission_id": "sub-1",
+            "next_task": {"task_id": "T-2"},
+            "next_directive": {"auto_execute": true, "instruction": "start next"}
+        });
+        let out = deliver_output(&[], &sub);
+        assert_eq!(out["next_directive"]["auto_execute"], json!(true));
+        assert_eq!(out["next_directive"]["instruction"], "start next");
+        assert_eq!(out["next_task"]["task_id"], "T-2");
     }
 }
