@@ -1319,6 +1319,13 @@ export class ProjectRoom implements DurableObject {
     return live;
   }
 
+  /** 该 agent 是否还有活着的 WS 会话。REST 心跳失败但 WS 正常时，不能按
+   *  “无心跳”回收它的 claim；WS 连接本身就是比心跳更强的在线证据。 */
+  private hasLiveWebSocket(agentId: string): boolean {
+    if (!agentId) return false;
+    try { return this.state.getWebSockets(agentId).length > 0; } catch { return false; }
+  }
+
   private ws(req: Request): Response {
     if ((req.headers.get("upgrade") ?? "").toLowerCase() !== "websocket")
       return json({ error: "upgrade_required" }, 426);
@@ -4102,6 +4109,9 @@ export class ProjectRoom implements DurableObject {
       const livenessAnchor = Math.max(claimedAt, lastLiveAt);
       if (now - livenessAnchor < RECLAIM_OWNER_OFFLINE_MS) continue;
       const prev = String(t.owner);
+      // REST 心跳可能单独失败（muse-ext-004: TLS EOF，WS 正常）；WS 还连着
+      // 就说明节点没有离线，不能按“无心跳”把 claim 收走。
+      if (this.hasLiveWebSocket(prev)) continue;
       const leaseUntil = Number(t.lease_until ?? 0);
       const reason = `owner_offline：${prev} 超过 ${Math.round(RECLAIM_OWNER_OFFLINE_MS / 60000)} 分钟无心跳，任务收回公共池`;
       const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
@@ -4431,6 +4441,7 @@ export class ProjectRoom implements DurableObject {
     const tasks = await this.listRawTasks();
     let released = 0;
     let headless = 0;
+    let headlessSkipped = 0;
     for (const t of tasks) {
       if (!t || t.state !== "claimed" || !t.owner) continue;
       if (Number(t.pending_submissions ?? 0) > 0) continue;
@@ -4441,14 +4452,24 @@ export class ProjectRoom implements DurableObject {
       const s: any = rec?.surface ?? {};
       const kind = String(s.kind ?? "").toLowerCase();
       const interactive = kind === "window" || kind === "tmux";
-      // headless 节点没有 surface 可“重发到同一个窗口”：它如果 idle 且没有 active，
-      // 说明 claim 上下文已经丢了，继续保留 to 只会占着槽位等一个不会来的 claim。
-      // 这类任务退回公共池，让真正在轮询的节点接。
+      const workState = String(rec?.work?.state ?? "").toLowerCase();
+      // headless 节点没有 surface 可“重发到同一个窗口”。但 headless 客户端
+      // 的 work.state 不可靠：实测 muse-ext-004 在执行 claimed 任务时仍上报
+      // work.state=idle（ISS-MX5JMMT0-E5B6CA），仅凭 surface idle 无法区分
+      // “节点正在跑长任务”与“claim 上下文已丢失”。默认不自动回收，交由
+      // 租约到期、心跳离线或管理员 reclaim 处理；需要旧行为时显式设置
+      // ORPHAN_HEADLESS_RECLAIM=1。
       const isHeadless = kind === "none" || kind === "";
       const idleSurface = String(s.state ?? "") === "idle" || (isHeadless && !String(s.state ?? ""));
       if (!idleSurface || s.active_task_id) continue;
       if (!interactive && !isHeadless) continue;                // 未知后端不自作主张
-      if (!interactive && String(rec?.work?.state ?? "") === "busy") continue; // 卡死由 stuck 告警处理
+      // 工作态 busy 说明节点在干活，surface idle 只是没有窗口投递；
+      // interactive 分支此前会在这里误回收，headless 也不应例外。
+      if (workState === "busy") continue;
+      if (isHeadless && String((this.env as any).ORPHAN_HEADLESS_RECLAIM ?? "0") !== "1") {
+        headlessSkipped++;
+        continue;
+      }
       const claimKey = String(t.claim_id ?? "");
       if (claimKey && String(t.orphan_released_claim ?? "") === claimKey) continue;  // 同一 claim 只处理一次
       const id = String(t.task_id ?? t.id ?? "");
@@ -4512,7 +4533,7 @@ export class ProjectRoom implements DurableObject {
       });
       released++;
     }
-    return { released, headless };
+    return { released, headless, headless_skipped: headlessSkipped };
   }
 
   /** 阻塞台账：把 blocked 任务按阻塞时长排序，标出缺原因/缺解除条件的条目。
@@ -4870,8 +4891,12 @@ export class ProjectRoom implements DurableObject {
     const renewBefore = now + Math.floor(this.taskLeaseMs() / 2);
     for (const [k, t] of r) {
       if (t.state !== "claimed" || !t.owner) continue;
-      const ownerHb = hbBy.get(String(t.owner)) ?? 0;
-      if (!ownerHb || now - ownerHb > RECLAIM_OFFLINE_MS) continue;
+      const ownerId = String(t.owner);
+      const ownerHb = hbBy.get(ownerId) ?? 0;
+      const wsAlive = this.hasLiveWebSocket(ownerId);
+      // WS 连着也是存活：REST 心跳 TLS 失败时不能停止续租，否则租约到期
+      // 仍会把正在执行的 claim 收走。
+      if ((!ownerHb || now - ownerHb > RECLAIM_OFFLINE_MS) && !wsAlive) continue;
       if (Number(t.lease_until ?? 0) < renewBefore && Number(t.lease_until ?? 0) > now) {
         await this.st.put(k, { ...t, lease_until: now + this.taskLeaseMs() });
       }
