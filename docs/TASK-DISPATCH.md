@@ -364,15 +364,22 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 
 `cron/tick` 新增 `releaseOrphanClaims`：
 
-- 只认交互节点（`surface.kind` 为 `window`/`tmux`）的自报，headless 节点不回写 `active_task_id`，不参与；
-- claimed 超过 30 分钟（`ORPHAN_IDLE_MS` 可覆盖）、无待取交付、owner 心跳 <10 分钟、
+- 识别 `surface.kind` 为 `window`/`tmux`（交互）或 `none`/空（headless）、claimed 超过
+  30 分钟（`ORPHAN_IDLE_MS` 可覆盖）、无待取交付、owner 心跳 <10 分钟、
   `surface.state=idle` 且 `active_task_id` 为空；
-- **不收回公共池**，只把任务退回 `open` 并保留 `to`，写 `release_reason=owner_idle_no_active：...`，
-  立刻给原节点重发 `task` 事件（`redispatch=true, reason=orphan_claim`），让它重新 claim；
-- 同一个 `claim_id` 只重发一次（`orphan_released_claim` 去重），避免节点一直 idle 时每分钟刷事件。
+- **默认只告警、不自动改任务**：交互节点发 `alert/orphan_claim_suspect` 给管理侧；
+  headless 计入 `headless_skipped`。误回收会让原节点做完后遇到 claim 被重派/提交 409
+  （见 `T-FIX-2004882`），因此不再凭 surface idle 直接抢单；
+- 只有显式设置 `ORPHAN_INTERACTIVE_RECLAIM=1` / `ORPHAN_HEADLESS_RECLAIM=1` 才恢复旧行为：
+  交互节点**不收回公共池**，只把任务退回 `open` 并保留 `to`，写
+  `release_reason=owner_idle_no_active：...`，立刻给原节点重发 `task` 事件
+  （`redispatch=true, reason=orphan_claim`），让它重新 claim；headless 退回公共池；
+- 同一个 `claim_id` 只重发一次（`orphan_released_claim` 去重），避免节点一直 idle 时每分钟刷事件；
+- 默认行为把“疑似孤儿 claim”留给租约到期、owner 离线或管理侧 `reclaim/reassign` 处理。
+  这是有意的安全取舍：宁可让管理侧看到告警，也不静默丢掉正在执行的成果。
 
 这样处理不改变任务归属，只是把「节点已经不干了但占着坑」的状态纠正回来；节点要么重新 claim 继续干，
-要么显式 `release(state=open)`。tick 返回体带 `orphan:{released}`。
+要么显式 `release(state=open)`。tick 返回体带 `orphan:{released, headless_skipped, interactive_skipped}`。
 
 **部署注意（踩过的坑）**：Durable Object 的代码更新默认是 deferred 策略，活跃实例最多可以继续跑旧代码
 5 分钟（Cloudflare 2026-10-30 变更）；本项目每分钟 cron 都会唤醒 DO，所以部署后短时间内
@@ -417,7 +424,10 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
   `tasks/revive-for-submit` 把任务恢复成本人 `claimed`（`dispatch_state=active`，租约按 `LEASE_TTL_S`）；
 - 原阻塞原因（`blocked_reason/by/unblock_when/since`）不丢，压进 `blocked_history`（保留最近 10 条）；
 - 恢复后走正常交付与结算：交付落库 → `released` → 最后一件取走时 `done`；
-- 任务已 done、或不是派给自己的 blocked 单，仍然拒绝，不放开越单。
+- 任务已 done、或不是派给自己的 blocked 单，仍然拒绝，不放开越单；
+- `claimed-by-self` 是提交上下文的最强证据：即使列表快照/回收重派窗口让
+  `active_task_ids` 暂时漏掉该 ID，也接受本人已 claim 的任务提交；open 但未 claim
+  的任务仍必须先 claim，避免 speculative submit。
 
 客户端不需要改：它只是在提交时先收到一次任务恢复，随后照常 `submissions`。响应里会带
 `revived_from_blocked=true` 便于回执里注明。
@@ -493,3 +503,28 @@ claim 超过 4 小时后，每 2 小时发一次 `task_ping`（最多 3 次）�
 
 回归口径：`GET /tasks?state=released` 的 `pending_submissions` 必须与 D1 的
 `submissions.state='delivered'` 计数一致；零待取的 released 只应是结单前的瞬态。
+
+### 11.15 未认领通知与改派竞态（2026-12-04 追加）
+
+线上 `muse-ext-002`、`hajimy-*` 等节点长期 `work=idle`，名下却各挂着 2 条
+`open + dispatch_state=notified` 的定向单。`notified` 会计入 `directedInFlight`，
+于是 `max_parallel=2` 的槽位被两条“已发消息但没人 claim”的旧单占满，
+后面的 `queued` 任务再新也补不进去；`promoteIdleQueues` 每小时都返回 `promoted=0`。
+`T-FIX-2005234` 还暴露了另一个竞态：管理侧强制改派后，旧 owner 的
+`tasks/release` 使用改派前读到的旧快照写回，把 `to` 又覆盖成旧节点。
+
+这轮补两条：
+
+- `expireUnclaimedNotifications`：`cron/tick` 在 `promoteIdleQueues` 之前，
+  对 `open + notified`、目标在线且空闲、`active_task_id` 为空、通知超过
+  `NOTIFIED_STALE_MS`（默认 10 分钟）的任务做二次处理。未超过
+  `NOTIFIED_MAX_ATTEMPTS`（默认 3 次）或 `NOTIFIED_PUBLIC_MS`（默认 30 分钟）时退回
+  `queued` 重发；超过后释放为公共池（`to=null, dispatch_state=closed`），并写
+  `requeue_reason=notified_expired_retry|notified_expired_public`。tick 返回
+  `notified_retry:{requeued,released,skipped}`。
+- `tasks/release` 写回前重新读取任务，校验 `owner` 与 `claim_id` 未变；
+  管理侧 `reclaim/reassign` 同时清空 `claim_id/claimed_at`。旧 owner 若在改派后才完成
+  释放，会得到 `409 task_context_mismatch`，不会再把新目标覆盖回旧节点。
+
+取舍：过期通知默认释放到公共池而不是无限重发同一个人，避免一个不消费事件的节点
+永久占用并发槽；如果只是短暂抖动，节点仍可在 `queued` 重发窗口内 claim。

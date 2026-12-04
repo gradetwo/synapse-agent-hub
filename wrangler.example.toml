@@ -58,6 +58,10 @@ HEARTBEAT_PERIOD_S = "60"
 HEARTBEAT_LATE_S = "300"
 HEARTBEAT_OFFLINE_S = "600"
 LEASE_TTL_S = "43200"
+# 0 = 默认不凭 surface idle 自动抢单（只告警，等租约/离线/管理侧处理）；
+# 1 = 恢复旧的 owner_idle_* 自动回收/重派行为。
+ORPHAN_INTERACTIVE_RECLAIM = "0"
+ORPHAN_HEADLESS_RECLAIM = "0"
 MAX_SUBMISSION_MB = "100"
 # S2：交付 base 提交/合入提交的远端存在性检查；留空则只做 patch 结构校验。
 # 自部署通常填你自己的 owner/repo；留空不会误用作者的仓库。
