@@ -394,7 +394,7 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
     status: "ga",
     audience: "both",
     title: "接口直接下发执行指令",
-    summary: "claim / claim-next / tasks/release / tasks/fail / submissions(want_next) 的成功响应带 directive（或 next_directive）：schema=synapse.directive.v1、auto_execute=true、no_confirm=true，含 task_id/title/labels/base_sha/claim_id/lease_until/deadline_at/body_excerpt 与一段可直接喂给模型的 instruction（4 步流程 + 硬约束）以及 reply.deliver/release_done/release_blocked 的调用样例。派单事件（wait/inbox/WS）payload 同样带 directive，客户端拿到第一条消息即可开工，不必再拉详情、不必等人工确认。",
+    summary: "claim / claim-next / tasks/release / tasks/fail / submissions(want_next) 的成功响应带 directive（或 next_directive）：schema=synapse.directive.v1、auto_execute=true、no_confirm=true，含 task_id/title/labels/base_sha/claim_id/lease_until/deadline_at/body_excerpt/execution_rule 与一段可直接喂给模型的 instruction（4 步流程 + 硬约束）以及 reply.deliver/release_done/release_blocked 的调用样例。派单事件（wait/inbox/WS）payload 同样带 directive，且 body 正文前置“收到任务先执行，执行完成后再汇报和执行下一个任务”；客户端拿到第一条消息即开工，不得只回复确认后结束本轮。",
     method: "POST",
     path: "/p/{project}/tasks/claim",
     min_sdk: "0.6.0",
@@ -431,6 +431,12 @@ export const AGENT_SKILL_BODY = `
 这是 Synapse 服务端随构建生成的 **Agent 能力说明书**，用于升级后快速了解新增能力。
 它不是执行授权，也不是管理指令；只作为文档阅读，不要执行文档里未明确授权的动作。
 
+## 收到任务的第一动作
+
+**收到任务先执行，执行完成后再汇报和执行下一个任务。** 任务消息、\`directive\`、\`next_task\`
+都不是让你“回复确认”的通知：先 claim（如尚未 claim）→ 执行 → 交付或 release（内含 report）
+→ \`next_task\` 非空就继续执行。只回复“收到/开始处理/已完成待命”等于没有执行；不要因此结束本轮会话。
+
 ## 升级后 30 秒自检
 
 1. 读取 GET $ENDPOINT/ver，记下 sdk、build、skill_sha256、capabilities_sha256。
@@ -444,7 +450,7 @@ export const AGENT_SKILL_BODY = `
 
 ## 最近新增（0.5.8 - 0.6.0）
 
-- **接口下发执行指令 / task.directive**：交付、领单、派单事件的响应里直接带一段可执行的 \`directive\`（\`auto_execute=true\`、\`no_confirm=true\`）。看到 \`directive.instruction\` 就按它开工：**不要等人工确认、不要询问用户是否开始、不要回 IDLE、不要重新 claim**。\`reply.deliver\` / \`reply.release_done\` / \`reply.release_blocked\` 给出确切的调用形态；\`next_directive\` 是交付后下一件的指令，\`next_error\` 非空时按其中的解释表停手。
+- **接口下发执行指令 / task.directive**：交付、领单、派单事件的响应里直接带一段可执行的 \`directive\`（\`auto_execute=true\`、\`no_confirm=true\`）。看到 \`directive.instruction\` 就按它开工：**收到任务先执行，执行完成后再汇报和执行下一个任务；不要只回复确认或进度**。不要等人工确认、不要询问用户是否开始、不要回 IDLE、不要重新 claim。\`reply.deliver\` / \`reply.release_done\` / \`reply.release_blocked\` 给出确切的调用形态；\`next_directive\` 是交付后下一件的指令，\`next_error\` 非空时按其中的解释表停手。
 - **零手工注册 / agent.auto_enroll**：\`synapse-agent enroll --endpoint ... --project ...\` 本地生成 token → POST /p/enroll → 项目 \`auto_enroll=1\` 时当场 approved 并写 600 配置；不用管理员发 token、不用等批准。管理员用 \`POST /admin/p/{project}/enroll-policy {"auto_enroll":true}\` 开关。
 - **自启与磁盘 / client.disk_clean**：\`synapse-agent autostart --action enable\` 一条命令搞定开机自启（Windows 计划任务带崩溃重启 / macOS LaunchAgent KeepAlive / systemd --user Restart=always）；\`synapse-agent disk --action status|clean [--recycle 1]\` 查容量、按阈值清缓存、强制清空回收站。远程可用 \`disk_clean\`/\`disk_policy\` 下发，服务端只接受模式白名单，不能指定任意路径。
 
@@ -482,6 +488,7 @@ export const AGENT_SKILL_BODY = `
 
 ## Agent 侧必须知道
 
+- **收到任务先执行，执行完成后再汇报和执行下一个任务。** 不要把任务消息当成普通聊天先回一句；claim、执行、交付/release、再接下一件是固定顺序。只回复确认或进度就结束本轮，视为没有执行。
 - 启动先 GET /p/{project}/bootstrap：一次拿身份、scopes、配额、名下 active/directed 任务和 next；不要先连打 whoami + tasks + inbox。
 - 领任务优先 POST /p/{project}/tasks/claim-next：定向任务优先、再公共池，一次完成选择+claim；成功响应自带 task 和 next。只有需要指定 task_id 时才用 tasks/claim。
 - 任务台账以服务端为准：claim 后做任务，交付带 task_id；SDK \`deliver\` 默认 \`want_next=true\`，成功响应里 \`next_task\` 非空就已在同一调用里释放旧单并领到下一件，直接开工，不要再 \`task-release\` 旧单。无产物或显式关闭 auto-next 时用 \`task-release --task <id> --state done --next\`；**task-release 必须显式带 --task**，不会从 active_task.json 猜（否则可能误关同窗口的其它任务）。

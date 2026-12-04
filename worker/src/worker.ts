@@ -1,6 +1,6 @@
 // Worker：唯一入口。data plane = /p/{project}/…（agent token）
 //                      control plane = /admin/…（admin token 或 Access 已通过）
-import { continueDirective } from "./directive";
+import { continueDirective, withTaskExecutionRule } from "./directive";
 import { Env, IDLE_AFTER_DEFAULT_S, IDLE_DEFAULT_MESSAGE, IDLE_FOLLOWUP_DEFAULT_S } from "./types";
 import CONSOLE_HTML from "../../admin/index.html";
 import { ACTIVE_TASK_LIMIT } from "./project-room";
@@ -17,7 +17,7 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "claim-context-20261204b";
+const BUILD_TAG = "task-first-20261204";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
 const SDK_VERSION = "0.6.3";
 /** 密码学随机 hex；token 不要用 randomUUID（122 bit 且带版本位）。 */
@@ -2482,7 +2482,7 @@ async function admin(req: Request, env: Env, url: URL) {
           body: JSON.stringify({
             project, sender: "admin", topic: b.topic ?? "admin", kind,
             to: t,
-            payload: { title: b.title ?? "", body: b.body ?? "",
+            payload: { title: b.title ?? "", body: workItem ? withTaskExecutionRule(b.body ?? "") : (b.body ?? ""),
                        // 非任务消息走通知 lane，允许在任务执行期间注入窗口；但仍标明
                        // “不是新任务”，避免 TUI 把它当成下一条派单。
                        notice: b.notice !== false && !workItem,
@@ -5216,7 +5216,7 @@ async function publishTaskBrief(
   const r = await stub.fetch(new Request("https://do/publish", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ project, sender: "admin", topic: "task", kind: "task", to,
-                           payload: { task_id: taskId, title: t.title ?? "", body: t.body ?? "",
+                           payload: { task_id: taskId, title: t.title ?? "", body: withTaskExecutionRule(t.body ?? ""),
                                       reassigned: true, work_item: true, reason },
                            max_per_min: quota.maxMsgsPerMin,
                            dedupe_key: `task-brief:${taskId}:${to}:${Date.now()}` }),

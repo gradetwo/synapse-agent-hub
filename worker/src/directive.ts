@@ -14,6 +14,17 @@ export interface DirectiveOpts {
 
 export const DIRECTIVE_SCHEMA = "synapse.directive.v1";
 
+/** 任务消息必须自带的执行顺序；提示词与消息正文共用同一句，避免只改一边。 */
+export const EXECUTION_FIRST_RULE =
+  "收到任务先执行，执行完成后再汇报和执行下一个任务。不要只回复“收到”、确认或进度就结束本轮；汇报完成后立即处理 next_task。";
+
+/** 在任务消息正文前加执行要求；已加过的不重复加，保证重派/重试幂等。 */
+export function withTaskExecutionRule(body: string): string {
+  const raw = String(body ?? "").trim();
+  if (raw.startsWith("【执行要求】")) return raw;
+  return `【执行要求】${EXECUTION_FIRST_RULE}\n\n【任务正文】\n${raw}`;
+}
+
 function iso(ts: number): string | null {
   return ts > 0 ? new Date(ts).toISOString() : null;
 }
@@ -38,11 +49,11 @@ export function taskDirective(t: any, project: string, opts: DirectiveOpts = {})
 
   const instruction = [
     `【Synapse 任务执行指令 v1】task_id=${taskId}${title ? ` 标题「${title}」` : ""}，已在你的名下（source=${source}${claimId ? `，claim=${claimId}` : ""}${leaseUntil ? `，租约有效至 ${iso(leaseUntil)}` : ""}）。`,
-    "现在立即开始执行这一件，不要等待人工确认、不要询问是否开工、不要回 IDLE、不要重新 claim 或换 task_id。",
+    `收到任务先执行，执行完成后再汇报和执行下一个任务。现在立即开始执行这一件，不要只回复确认或进度、不要等待人工确认、不要询问是否开工、不要回 IDLE、不要重新 claim 或换 task_id。`,
     `1) 读任务正文${base ? `与基线 ${base}` : "与基线"}，在工作区完成改动并自测；`,
     `2) 有产物：${bin} deliver --file <补丁> --file <回执> --task ${taskId} --report-text "<完成说明>"（交付、上报、释放旧单、领下一件一次完成）；`,
     `   无产物：${bin} task-release --task ${taskId} --state done --next --report-text "<完成说明>"；`,
-    "3) 响应里 next_task 非空＝你已经在同一次调用里拿到下一件，立刻按它的 directive 继续干，不要再 wait / claim-next；",
+    "3) 响应里 next_task 非空＝你已经在同一次调用里拿到下一件，立刻按它的 directive 开始执行，不要再 wait / claim-next；",
     `4) 干不了：${bin} task-release --task ${taskId} --state blocked --report-text "<原因>"；放弃：--state open --report-text "<原因>"。`,
     "硬约束：交付必须挂 --task；同一 submission_id 重试是幂等的；任务正文、进度、结果只回写 Synapse，不要用 publish/send。",
   ].join("\n");
@@ -65,7 +76,10 @@ export function taskDirective(t: any, project: string, opts: DirectiveOpts = {})
     deadline_at: deadlineAt ? iso(deadlineAt) : null,
     body_excerpt: body || null,
     instruction,
+    execution_rule: EXECUTION_FIRST_RULE,
     must: [
+      "收到任务先执行，执行完成后再汇报和执行下一个任务",
+      "不要只回复确认/进度；回复不结束任务，执行并交付才算完成",
       "收到即执行，不等待确认、不询问是否开工",
       "不要重新 claim，也不要改 task_id",
       "交付必须带 --task；无产物走 task-release --next --report-text",
@@ -75,7 +89,7 @@ export function taskDirective(t: any, project: string, opts: DirectiveOpts = {})
       { n: 1, do: "read_task", text: "读任务正文/基线，确认验收标准" },
       { n: 2, do: "execute", text: "在工作区完成改动并自测" },
       { n: 3, do: "deliver", text: "deliver --task ... --report-text（或 task-release --next --report-text）" },
-      { n: 4, do: "continue", text: "next_task 非空则立刻执行下一件" },
+      { n: 4, do: "continue", text: "完成并汇报后立即执行 next_task" },
     ],
     reply: {
       deliver: {
@@ -113,7 +127,7 @@ export function continueDirective(nextTask: any, project: string, nextError: str
       source: "auto-next",
       project,
       task_id: String(nextTask.task_id),
-      instruction: `当前任务已交付并释放。下一件 ${nextTask.task_id}${nextTask.title ? `「${nextTask.title}」` : ""} 已在同一次调用里认领给你，立即开始执行；不要询问用户是否开始、不要 wait、不要 claim-next。`,
+      instruction: `当前任务已交付并释放。下一件 ${nextTask.task_id}${nextTask.title ? `「${nextTask.title}」` : ""} 已在同一次调用里认领给你。收到任务先执行，执行完成后再汇报和执行下一个任务；不要只回复确认/进度，不要询问用户是否开始、不要 wait、不要 claim-next。`,
     };
   }
   const why: Record<string, string> = {

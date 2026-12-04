@@ -33,8 +33,9 @@ components:
       type: object
       description: |
         随响应下发的可执行指令（synapse.directive.v1）。客户端/模型看到 auto_execute=true 且 no_confirm=true
-        就立即开工：不要等人工确认、不要回 IDLE、不要重新 claim。instruction 是可直接喂给模型的自然语言指令；
-        steps 是结构化步骤；must 是硬约束；reply 给出交付/释放的确切调用形态。
+        就立即开工：收到任务先执行，执行完成后再汇报和执行下一个任务；不要只回复确认、不要等人工确认、
+        不要回 IDLE、不要重新 claim。instruction 是可直接喂给模型的自然语言指令；steps 是结构化步骤；
+        must 是硬约束；reply 给出交付/释放的确切调用形态。
       properties:
         schema: { type: string, const: synapse.directive.v1 }
         auto_execute: { type: boolean, const: true }
@@ -52,6 +53,7 @@ components:
         lease_until: { type: integer }
         deadline_at: { type: [integer, 'null'] }
         body_excerpt: { type: string }
+        execution_rule: { type: string }
         instruction: { type: string }
         must:
           type: array

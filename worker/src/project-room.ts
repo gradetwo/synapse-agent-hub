@@ -1,6 +1,6 @@
 // ProjectRoom：每项目一个 Durable Object。
 // 单线程 ⇒ seq 单调递增、任务认领免锁 CAS、心跳覆盖写。
-import { taskDirective, continueDirective } from "./directive";
+import { taskDirective, continueDirective, withTaskExecutionRule } from "./directive";
 import { Env, Msg, Task, ClientEvent, IDLE_AFTER_DEFAULT_S, IDLE_DEFAULT_MESSAGE, IDLE_FOLLOWUP_DEFAULT_S, IDLE_ONLINE_MS } from "./types";
 
 const LATEST_KEEP = 2000; // 热窗口：最近 2000 条；更早的查 D1（归档任务）
@@ -649,7 +649,7 @@ export class ProjectRoom implements DurableObject {
       // cron 主动改派没有人来 claim，必须当场叫醒目标节点。
       if (notify) {
         await this.append({ project, sender: "system", topic: "task", kind: "task", to,
-          payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
+          payload: { task_id: id, title: t.title ?? "", body: withTaskExecutionRule(t.body ?? ""), work_item: true,
                      reassigned: true, reclaimed_from: prevTo || null, reason,
                      directive: taskDirective(task, project, { source: "reclaim" }) },
           dedupe_key: `task-reassign:${id}:${to}:${now}` });
@@ -713,7 +713,7 @@ export class ProjectRoom implements DurableObject {
     await this.st.put(`task:${taskId}`, next);
     const seq = await this.append({
       project, sender: "admin", topic: "task", kind: "task", to: t.to,
-      payload: { task_id: taskId, title: t.title ?? "", body: t.body ?? "",
+      payload: { task_id: taskId, title: t.title ?? "", body: withTaskExecutionRule(t.body ?? ""),
                  work_item: true, dispatch_count: count, priority: clampPriority(t.priority),
                  effective_priority: this.effectivePriority(t), deadline_at: t.deadline_at ?? null,
                  attempts: Number(t.attempts ?? 0), retried,
@@ -854,7 +854,7 @@ export class ProjectRoom implements DurableObject {
       await this.st.put(`task:${taskId}`, next);
       const seq = await this.append({
         project, sender: "admin", topic: "task", kind: "task", to: agentId,
-        payload: { task_id: taskId, title: t.title ?? "", body: t.body ?? "",
+        payload: { task_id: taskId, title: t.title ?? "", body: withTaskExecutionRule(t.body ?? ""),
                    work_item: true, dispatch_count: count, queue_promoted: true,
                    priority: clampPriority(t.priority), effective_priority: this.effectivePriority(t),
                    deadline_at: t.deadline_at ?? null, attempts: Number(t.attempts ?? 0), retried },
@@ -2328,7 +2328,7 @@ export class ProjectRoom implements DurableObject {
         // dedupe 带 claim_id，重复请求不会二次开工。
         try {
           await this.append({ project, sender: "system", topic: "task", kind: "task", to: agentId,
-            payload: { task_id: rid, title: reclaimed.title ?? "", body: reclaimed.body ?? "",
+            payload: { task_id: rid, title: reclaimed.title ?? "", body: withTaskExecutionRule(reclaimed.body ?? ""),
                        work_item: true, reassigned: true, reclaimed_from: reclaimed.reassigned_from ?? null,
                        reason: reclaimed.reassign_reason ?? null,
                        directive: taskDirective(reclaimed, project,
@@ -4648,7 +4648,7 @@ export class ProjectRoom implements DurableObject {
             dedupe_key: `orphan-reclaim:${id}:${claimKey}:${now}` }).catch(() => {});
           await this.append({ project: String((t as any).project ?? this.projectName()),
             sender: "system", topic: "task", kind: "task", to: String(t.owner),
-            payload: { task_id: id, title: t.title ?? "", body: t.body ?? "", work_item: true,
+            payload: { task_id: id, title: t.title ?? "", body: withTaskExecutionRule(t.body ?? ""), work_item: true,
                        redispatch: true, reason: "orphan_claim",
                        trigger: "cron:orphan_idle", action: "redispatch",
                        lease_until: leaseUntil, lease_remaining_ms: Math.max(0, leaseUntil - now),

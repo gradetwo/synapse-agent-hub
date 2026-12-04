@@ -14,7 +14,7 @@
 | `06-bootstrap-client.md` | 自助注册 + 安装 + 收件/回复 + 空闲自驱（**单文件直接发给客户端**） | 客户端 agent |
 | `07-wb-bootstrap.md` | WorkBuddy/CodeBuddy 沙箱自助接入（**单文件直接发给客户端**）：自助注册 + 纯心跳常驻 + `wait` 接任务 + 空闲自驱 | 回合制沙箱节点（wb 系列、豆包类） |
 | `08-win-bootstrap.md` | Windows 自助接入（**单文件直接发给客户端**）：自助注册 + 计划任务常驻 + 窗口双向通信 + 空闲自驱 | Windows x64 桌面机 |
-| `_shared-sections.md` | 共享段落正本（网络口径、任务台账、hub_reply、dedupe 纪律、问题上报、空闲自驱）：**维护者同步用，不单独发送** | 维护者 |
+| `_shared-sections.md` | 共享段落正本（任务执行顺序、网络口径、任务台账、hub_reply、dedupe 纪律、问题上报、空闲自驱）：**维护者同步用，不单独发送** | 维护者 |
 
 统一约定：
 
