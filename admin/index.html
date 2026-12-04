@@ -2522,11 +2522,22 @@ function agentRow(a) {
   if (Number(a.stuck_since_ms ?? 0) > 0) {
     const badge = document.createElement("span");
     badge.className = "badge failed";
-    badge.textContent = "卡死";
+    const unclaimed = Number(a.unclaimed_since_ms ?? 0) > 0;
+    const deliveryFailures = Number(a.delivery_health?.consecutive_failures ?? 0);
+    const deliveryBlocked = deliveryFailures >= 3;
+    badge.textContent = unclaimed ? "未认领" : deliveryBlocked ? "投递失败" : "卡死";
     const forMin = Math.max(1, Math.round((Date.now() - Number(a.stuck_since_ms)) / 60_000));
-    badge.title = `心跳正常，但 work=${decEsc(w.state || "?")} 而 surface=${decEsc(a.surface?.state || "?")}、`
-      + `active_task_id 为空，已持续 ${forMin} 分钟：客户端主循环卡在投递/执行里，不会再 claim。`
-      + `需要重启该节点；名下定向单可在任务页改派。`;
+    badge.title = unclaimed
+      ? `节点收到任务 ${decEsc(a.unclaimed_task_id || a.surface?.active_task_id || "?")} 后超过 10 分钟没有 claim，`
+        + `active_task_id 仍指向这张未认领单，已持续 ${forMin} 分钟；控制台此前会把它显示成“忙”。`
+        + `服务端已停止给它派新单，请重启该节点；名下排队单可改派。`
+      : deliveryBlocked
+        ? `节点连续 ${deliveryFailures} 次外部投递失败（${decEsc(a.delivery_health?.last_error || "无错误详情")}），`
+          + `surface.queue=${Number(a.surface?.queue ?? 0)}，已持续 ${forMin} 分钟；消息没有进入窗口，`
+          + `控制台却只显示 idle。服务端已停止给它派新单，请检查窗口/转发进程并重启。`
+        : `心跳正常，但 work=${decEsc(w.state || "?")} 而 surface=${decEsc(a.surface?.state || "?")}、`
+          + `active_task_id 为空，已持续 ${forMin} 分钟：客户端主循环卡在投递/执行里，不会再 claim。`
+          + `需要重启该节点；名下定向单可在任务页改派。`;
     cells[0].append(" ", badge);
   }
   if (Number(a.ghost_since_ms ?? 0) > 0) {

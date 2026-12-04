@@ -735,6 +735,7 @@ export class ProjectRoom implements DurableObject {
     const tasks = await this.listRawTasks();
     let requeued = 0;
     let released = 0;
+    let clearedActive = 0;
     let skipped = 0;
     for (const t of tasks) {
       if (!t || t.state !== "open" || !t.to) continue;
@@ -745,13 +746,22 @@ export class ProjectRoom implements DurableObject {
       if (!hb || now - hb > RECLAIM_OFFLINE_MS) { skipped++; continue; }
       const sf: any = rec?.surface ?? {};
       const wk: any = rec?.work ?? {};
-      if (sf.active_task_id || String(wk.state ?? "").toLowerCase() === "busy") { skipped++; continue; }
-      const surfaceState = String(sf.state ?? "").toLowerCase();
-      if (surfaceState && surfaceState !== "idle") { skipped++; continue; }
+      const activeId = String(sf.active_task_id ?? "").trim();
+      const taskId = String(t.task_id ?? t.id ?? "");
+      if (!taskId) continue;
+      // surface.active_task_id 指向同一张未 claim 的单，不是“在忙另一件事”，
+      // 而是“消息已投到窗口、agent 没 claim 就停了”。这正是 win-134 在 20:39
+      // 之后 work=busy / surface=busy、服务端却一直是 open+notified 的假忙状态。
+      // 只有它超过 stale 窗口才处理；未到期仍给客户端正常 claim 的时间。
+      const activeThis = !!activeId && activeId === taskId;
+      if (!activeThis) {
+        if (activeId || String(wk.state ?? "").toLowerCase() === "busy") { skipped++; continue; }
+        const surfaceState = String(sf.state ?? "").toLowerCase();
+        if (surfaceState && surfaceState !== "idle") { skipped++; continue; }
+      }
       const since = Number(t.notified_at ?? t.updated_at ?? t.created_at ?? 0);
       if (!since || now - since < staleMs) { skipped++; continue; }
-      const id = String(t.task_id ?? t.id ?? "");
-      if (!id) continue;
+      const id = taskId;
       const project = String(t.project ?? this.projectName());
       const count = Number(t.dispatch_count ?? 0);
       const releasePublic = count >= maxAttempts || now - since >= publicMs;
@@ -763,11 +773,38 @@ export class ProjectRoom implements DurableObject {
             dispatch_state: "queued", notified_at: null, updated_at: now,
             requeued_at: now, requeue_reason: "notified_expired_retry" };
       await this.st.put(`task:${id}`, next);
+      // active 指向这张未 claim 单且已超时：不是正常吞吐慢，而是“收到就停”。
+      // 记在 agent 上，后续 tick 不再给这个节点发新单，控制台也会显示“卡死”，
+      // 直到客户端重启（launch hash/restart 变化）或成功 claim 后自动销账。
+      if (activeThis) {
+        const prevCount = Number(rec.unclaimed_count ?? 0);
+        await this.st.put(`agent:${target}`, {
+          ...rec,
+          unclaimed_since_ms: Number(rec.unclaimed_since_ms ?? 0) || now,
+          unclaimed_last_ms: now,
+          unclaimed_count: prevCount + 1,
+          unclaimed_task_id: id,
+        });
+      }
+      // 退回同一目标重排队时 queued 不是 close 生命周期，客户端的
+      // active_task.json 会继续卡在这张单上；先补一条 closed 明确释放。
+      // 公共池释放用 released，本身就会清 active。
+      if (activeThis && !releasePublic) {
+        await this.append({
+          project, sender: "admin", topic: "task", kind: "closed", to: target,
+          payload: { task_id: id, title: t.title ?? "", closed_by: "system",
+                     reason: "notified_expired_unclaimed",
+                     message: "服务端未收到 claim，已收回这次投递；先释放旧 active，再按队列重发。" },
+          dedupe_key: `notified-clear-active:${id}:${count}:${now}`,
+        }).catch(() => {});
+        clearedActive++;
+      }
       if (releasePublic) {
         await this.append({
           project, sender: "admin", topic: "task", kind: "released", to: target,
           payload: { task_id: id, title: t.title ?? "", reason: "通知超时未认领，已释放回公共池",
-                     notified_for_ms: now - since, dispatch_count: count },
+                     notified_for_ms: now - since, dispatch_count: count,
+                     active_task_matched: activeThis },
           dedupe_key: `notified-release:${id}:${count}:${now}`,
         }).catch(() => {});
         released++;
@@ -776,13 +813,14 @@ export class ProjectRoom implements DurableObject {
           project, sender: "admin", topic: "task", kind: "queued", to: target,
           payload: { task_id: id, title: t.title ?? "", dispatch_state: "queued",
                      reason: "通知超时未认领，重新排队", max_parallel: await this.agentMaxParallel(target),
-                     notified_for_ms: now - since, attempts: count + 1 },
+                     notified_for_ms: now - since, attempts: count + 1,
+                     active_task_matched: activeThis },
           dedupe_key: `notified-requeue:${id}:${count}:${now}`,
         }).catch(() => {});
         requeued++;
       }
     }
-    return { requeued, released, skipped };
+    return { requeued, released, cleared_active: clearedActive, skipped };
   }
 
   /** cron 补位：节点从 busy 回到 idle 时没有 release 事件可触发，队列会永久停住。
@@ -1645,6 +1683,10 @@ export class ProjectRoom implements DurableObject {
     const launchChangeCount = incomingHash && prev.launch_hash && incomingHash !== prev.launch_hash
       ? Number(prev.launch_change_count ?? 0) + 1
       : Number(prev.launch_change_count ?? 0);
+    // 新一次启动（launch hash 变化或 started_at 推进）说明窗口/run 已重启，
+    // 之前“收到任务没 claim”的停摆标记应自动销账，给节点一次重新开工的机会。
+    const launchReset = (!!incomingHash && !!prev.launch_hash && incomingHash !== prev.launch_hash)
+      || restartCount > Number(prev.restart_count ?? 0);
     const deliveryHealth = normalizeDeliveryHealth(b.delivery_health, now) ?? prev.delivery_health ?? null;
     const incomingDebug = normalizeDebug(b.debug, now);
     // debug 关闭时客户端不再上传日志；保留上次日志供事后查看，只把 enabled 置为 false。
@@ -1698,6 +1740,10 @@ export class ProjectRoom implements DurableObject {
       ghost_task_id: prev.ghost_task_id ?? null,
       ghost_notified_ms: prev.ghost_notified_ms ?? null,
       stuck_since_ms: prev.stuck_since_ms ?? null,
+      unclaimed_since_ms: launchReset ? null : (prev.unclaimed_since_ms ?? null),
+      unclaimed_last_ms: launchReset ? 0 : (prev.unclaimed_last_ms ?? 0),
+      unclaimed_count: launchReset ? 0 : (prev.unclaimed_count ?? 0),
+      unclaimed_task_id: launchReset ? null : (prev.unclaimed_task_id ?? null),
       first_seen_ms: prev.first_seen_ms ?? now,
       hb_count: (prev.hb_count ?? 0) + 1,
       last_bucket: prev.last_bucket ?? 0,
@@ -2085,6 +2131,7 @@ export class ProjectRoom implements DurableObject {
     }
     if (t.state === "claimed" && t.owner === b.agent_id && Number(t.lease_until ?? 0) > now) {
       await this.markAgentAlive(b.agent_id, true);
+      await this.clearAgentUnclaimed(b.agent_id);
       return json({ ok: true, task_id: String(t.task_id ?? t.id ?? b.task_id), lease_until: t.lease_until,
                     claim_id: t.claim_id ?? null, claimed_at: t.claimed_at ?? null,
                     claim_expires_at: t.lease_until, lease_expires_at: t.lease_until,
@@ -2157,6 +2204,7 @@ export class ProjectRoom implements DurableObject {
                    dispatch_state: "active",
                    lease_until: lease, updated_at: now };
     await this.markAgentAlive(b.agent_id, true);
+    await this.clearAgentUnclaimed(b.agent_id);
     await this.st.put(`task:${b.task_id}`, claimedTask);
     await this.append({ project: b.project, sender: b.agent_id, topic: "task", kind: "claimed",
                         payload: { task_id: b.task_id, title: t.title ?? "", body: t.body ?? "",
@@ -4310,13 +4358,35 @@ export class ProjectRoom implements DurableObject {
     return json({ ok: true, task: revived, revived: true });
   }
 
+  /** 节点重新 claim 成功后销掉“收到未认领”停摆标记；没 claim 的节点继续被挡住。 */
+  private async clearAgentUnclaimed(agentId: string) {
+    const id = String(agentId ?? "").trim();
+    if (!id) return;
+    const rec: any = await this.st.get(`agent:${id}`).catch(() => null);
+    if (!rec || !Number(rec.unclaimed_since_ms ?? 0)) return;
+    await this.st.put(`agent:${id}`, {
+      ...rec,
+      unclaimed_since_ms: null,
+      unclaimed_last_ms: 0,
+      unclaimed_count: 0,
+      unclaimed_task_id: null,
+    });
+  }
+
   /** 节点“卡死”判定：心跳还新鲜，但 work 说 busy、surface 却说 idle 且没有 active_task_id。
    *  这是客户端主循环卡在投递/执行里、状态只在内存里没落盘的典型表现：
-   *  它既不干活，也不会来 claim，继续给它排单只会把窗口槽位耗光。 */
+   *  它既不干活，也不会来 claim，继续给它排单只会把窗口槽位耗光。
+   *  另一类是“任务已投到窗口但超过 10 分钟不 claim”：active_task_id 指向同一张
+   *  open+notified 单，说明 agent 收到消息后停住，不再是正常 busy。
+   *  还有“外部投递连续失败”：消息根本没到窗口，surface.queue 越积越多，
+   *  控制台却只显示 idle；也要按不可派单处理。 */
   private agentStuck(rec: any, now: number): boolean {
     if (!rec) return false;
     const hb = Number(rec.last_hb_ms ?? 0);
     if (!hb || now - hb > RECLAIM_OFFLINE_MS) return false;
+    if (Number(rec.unclaimed_since_ms ?? 0) > 0) return true;
+    // 单次投递失败可能只是瞬时抖动；连续 3 次以上才按“投送停摆”处理。
+    if (Number(rec.delivery_health?.consecutive_failures ?? 0) >= 3) return true;
     const sf: any = rec.surface ?? {};
     const wk: any = rec.work ?? {};
     if (sf.active_task_id) return false;
@@ -4339,7 +4409,9 @@ export class ProjectRoom implements DurableObject {
     // 服务端刚下发、客户端还没走完 claim 时，surface 先指向该任务是正常执行前状态。
     // 这里若只看 claimed/owner，会把 open+to 的任务误判成 ghost，进而发 task.closed
     // 把正在开工的节点踢掉（T-FIX-2003097 在 18:24 的 ghost_active 即此路径）。
-    if (state === "open") return toMe;
+    // 但 open+queued 说明它还没被投递，active 仍指向它一定是旧指针（例如通知超时
+    // 被退回队列后 closed 没到），必须允许 ghost 兜底清理，否则会永久假忙。
+    if (state === "open") return toMe && this.dispatchStateOf(t) !== "queued";
     if (state === "blocked" || state === "released") return owner === agentId || toMe;
     return false;
   }
@@ -4463,6 +4535,11 @@ export class ProjectRoom implements DurableObject {
         const lastAlert = Number(a.stuck_last_alert_ms ?? since ?? 0);
         let nextCount = alertCount;
         let nextLast = lastAlert;
+        const unclaimed = Number(a.unclaimed_since_ms ?? 0) > 0;
+        const deliveryFailures = Number(a.delivery_health?.consecutive_failures ?? 0);
+        const deliveryBlocked = deliveryFailures >= 3;
+        const deliveryError = String(a.delivery_health?.last_error ?? "").slice(0, 160);
+        const deliveryQueue = Number(a.surface?.queue ?? 0);
         if (!since) {
           nextCount = 1;
           nextLast = now;
@@ -4470,8 +4547,19 @@ export class ProjectRoom implements DurableObject {
             stuck_alert_count: nextCount, stuck_last_alert_ms: nextLast });
           await this.append({ project: this.projectName(), sender: "system", topic: "alert",
               kind: "client_stuck", to: "admin",
-              payload: { agent_id: id, message: "节点心跳正常但 work=busy/surface=idle 且无 active_task_id："
-                + "客户端卡在投递或执行里，不会再 claim。需要重启该节点；它名下的定向单可改派。",
+              payload: { agent_id: id, unclaimed: unclaimed,
+                unclaimed_task_id: a.unclaimed_task_id ?? null,
+                delivery_failures: deliveryFailures, delivery_error: deliveryError,
+                surface_queue: deliveryQueue,
+                message: unclaimed
+                  ? `节点收到任务 ${a.unclaimed_task_id ?? "?"} 后超过 10 分钟没有 claim（active_task_id 仍指向该未认领单）：`
+                    + "已停止给它派新单，避免控制台继续显示假忙。请重启该节点；名下排队单可改派。"
+                  : deliveryBlocked
+                    ? `节点连续 ${deliveryFailures} 次外部投递失败（${deliveryError || "无错误详情"}），`
+                      + `surface.queue=${deliveryQueue}：消息没有进入窗口，控制台却显示 idle。`
+                      + "已停止给它派新单；请检查窗口/转发进程并重启该节点。"
+                    : "节点心跳正常但 work=busy/surface=idle 且无 active_task_id："
+                      + "客户端卡在投递或执行里，不会再 claim。需要重启该节点；它名下的定向单可改派。",
                 work: a.work ?? null, surface: a.surface ?? null },
               dedupe_key: `client-stuck:${id}:${started}` }).catch(() => {});
         } else if (nextCount < STUCK_ESCALATE_MAX && now - nextLast >= STUCK_ESCALATE_MS) {
@@ -4482,14 +4570,26 @@ export class ProjectRoom implements DurableObject {
           await this.append({ project: this.projectName(), sender: "system", topic: "alert",
               kind: "client_stuck_escalated", to: "admin",
               payload: { agent_id: id, stuck_for_ms: now - started, alert_count: nextCount,
+                unclaimed: unclaimed, unclaimed_task_id: a.unclaimed_task_id ?? null,
+                delivery_failures: deliveryFailures, delivery_error: deliveryError,
+                surface_queue: deliveryQueue,
                 work: a.work ?? null, surface: a.surface ?? null,
-                message: `节点仍卡死（work=busy/surface=idle，无 active_task_id）已 ${Math.round((now - started) / 60000)} 分钟；`
-                  + "请重启节点，或把它名下的排队单改派给健康节点。" },
+                message: unclaimed
+                  ? `节点仍未恢复（收到 ${a.unclaimed_task_id ?? "?"} 后未 claim）已 ${Math.round((now - started) / 60000)} 分钟；`
+                    + "请重启节点，或把它名下的排队单改派给健康节点。"
+                  : deliveryBlocked
+                    ? `节点投递仍失败（连续 ${deliveryFailures} 次，${deliveryError || "无详情"}），`
+                      + `surface.queue=${deliveryQueue}，已 ${Math.round((now - started) / 60000)} 分钟；`
+                      + "请检查窗口/转发进程并重启节点。"
+                    : `节点仍卡死（work=busy/surface=idle，无 active_task_id）已 ${Math.round((now - started) / 60000)} 分钟；`
+                      + "请重启节点，或把它名下的排队单改派给健康节点。" },
               dedupe_key: `client-stuck-esc:${id}:${started}:${nextCount}` }).catch(() => {});
         }
         stuck.push({ agent_id: id, for_ms: now - started,
                      work: a.work?.state ?? null, surface: a.surface?.state ?? null,
-                     kind: a.surface?.kind ?? null, alert_count: nextCount });
+                     kind: a.surface?.kind ?? null, alert_count: nextCount,
+                     delivery_failures: deliveryFailures, delivery_error: deliveryError,
+                     surface_queue: deliveryQueue });
       } else if (since) {
         await this.st.put(`agent:${id}`, { ...a, stuck_since_ms: 0,
           stuck_alert_count: 0, stuck_last_alert_ms: 0 });
@@ -5118,7 +5218,7 @@ export class ProjectRoom implements DurableObject {
     // promoteQueue 看到 inFlight 已满就直接返回。
     const notifiedRetry = await this.expireUnclaimedNotifications(now).catch((e: any) => {
       console.warn("notified expiry failed", e?.message ?? e);
-      return { requeued: 0, released: 0, skipped: 0 };
+      return { requeued: 0, released: 0, cleared_active: 0, skipped: 0 };
     });
     const queuePromotion = await this.promoteIdleQueues(now).catch((e: any) => {
       console.warn("idle queue promotion failed", e?.message ?? e);

@@ -547,3 +547,36 @@ idle，没有 claim 或执行任务。根因不是调度队列，而是任务消
 
 顺序固定为：收到任务 → claim（如尚未 claim）→ 执行 → 交付或 release（内含 report）→
 `next_task` 非空立即继续。只回复确认、开始处理或“已完成待命”视为没有执行，不得作为本轮结束。
+
+### 11.17 active_task_id 指向未认领单造成的永久假忙（2026-12-04 追加）
+
+`dou-win-134` 从 20:39 起 `work.state=busy`、`work.phase=T-WIN-VAL-20261204-175`、
+`surface.active_task_id` 也指向该单，但台账里 `T-175` 一直是 `open + notified`、
+`owner=null`，从未 claim。旧 `expireUnclaimedNotifications` 只要看到
+`surface.active_task_id` 或 `work.state=busy` 就 `skipped`，于是这单永远不过期，
+active 指针和“忙”状态永久保留；`wb-win-189` 的 `T-WIN-VAL-20261204-182` 同理。
+
+这轮改四处：
+
+- **只对“active 指向当前这张未认领单”放行**：`activeThis = active_task_id === task_id`。
+  `activeThis` 为真时，不再因 `active_task_id` / `work=busy` / `surface=busy` 跳过；
+  仍保留“active 指向别的任务”或“无 active 但 work=busy”的跳过，避免抢正在 claim 的其他单。
+  超过 `NOTIFIED_STALE_MS` 后按原逻辑重排队或释放公共池；tick 返回新增
+  `notified_retry.cleared_active`。
+- **显式清客户端 active**：退回同一目标重排队时补一条 `kind="closed"` 的
+  `notified_expired_unclaimed` 生命周期消息；释放公共池继续用 `released` 清 active。
+- **停止向停摆节点继续派单**：`activeThis` 超时时给 agent 写
+  `unclaimed_since_ms / unclaimed_last_ms / unclaimed_count / unclaimed_task_id`；
+  `agentStuck()` 将其判为卡死，`dispatchTaskOrQueue`、`promoteQueue` 与
+  `failoverStuckNotifications` 都不再给它发新单。管理台显示红色「未认领」徽章，
+  悬停给出任务号与已持续分钟数。节点重启（launch hash / `restart_count` 变化）
+  或重新 claim 成功后自动清掉标记，恢复派单。
+- **投递连续失败同样不可派单**：`delivery_health.consecutive_failures >= 3` 时，
+  即使节点 `work=idle`、`active_task_id=null`，也视为停摆；`surface.queue`
+  会持续堆积但服务端看不到 claim。`agentStuck()` 直接返回 true，管理台显示
+  「投递失败」徽章和失败次数/错误/队列长度，不再继续给它派新单。
+  典型样本 `dou-win-133`：87 次 `window 投递失败 seq=89378`，`queue=4`，
+  控制台此前只显示空闲。
+
+取舍：10 分钟内仍留给客户端正常 claim；超过后先清 active、再按队列重发。
+不自动无限重发给同一节点，避免形成“忙 → 清理 → 再忙”的循环。
