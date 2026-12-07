@@ -521,7 +521,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       case "observability": return this.observability(body);
       case "ci/status": return this.ciStatus();
       case "tasks/submission-settled": return this.submissionSettled(body);
-      case "tasks/list":   return this.listTasks();
+      case "tasks/list": return this.listTasks(url.searchParams.get("state"));
       case "tasks/active-load": return this.activeLoad(body);
       case "tasks/get":    return this.getTask(body);
       case "tasks/create": return this.createTask(body);
@@ -800,8 +800,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (me && me !== "*") visible = await this.dropStaleTaskAnnouncements(visible, me); const page = desc ? visible.slice(-limit) : visible.slice(0, limit);
     const lastRawSeq = rawMessages.length ? rawMessages[rawMessages.length - 1].seq : since; const next = desc ? (page.length ? page[page.length - 1].seq : lastRawSeq)
       : (page.length < limit ? lastRawSeq : page[page.length - 1].seq); const epoch = await this.room(); const eventAtt = { me: me === "*" ? "*" : me,
-      role: (me === "*" || me === null) ? "admin" : (eventRole === "observer" ? "observer" : "agent") }; const eventRows = rawMessages
-      .map((m: any) => ({ m, e: this.clientEventOf(m) })).filter((x: any) => x.e && this.eventVisible(x.e, eventAtt)).map((x: any) => x.e);
+      role: (me === "*" || me === null) ? "admin" : (eventRole === "observer" ? "observer" : "agent") }; const eventRows: ClientEvent[] = []; for (let i = 0; i < rawMessages.length; i++) { const e = this.clientEventOf(rawMessages[i]); if (e && this.eventVisible(e, eventAtt)) eventRows.push(e); }
     const eventPage = desc ? eventRows.slice(-limit) : eventRows.slice(0, limit); const events = eventPage; const nextEvent = desc
       ? (eventPage.length ? eventPage[eventPage.length - 1].seq : lastRawSeq) : (eventPage.length < limit ? lastRawSeq : eventPage[eventPage.length - 1].seq);
     const body = JSON.stringify({ messages: page, events, next_cursor: next, next_event_cursor: nextEvent, epoch, has_more: rawMessages.length > page.length });
@@ -1091,8 +1090,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const directed = candidate.filter((t: any) => t.to === agentId).sort((a: any, b: any) => this.compareQueue(a, b, now));
     const publicPool = candidate.filter((t: any) => !t.to).sort((a: any, b: any) => this.compareQueue(a, b, now)); let last: any = null;
     for (const t of [...directed, ...publicPool]) { const id = taskIdOf(t); const r = await this.claim({ ...b, project, agent_id: agentId, task_id: id });
-      const d: any = await r.json().catch(() => ({ error: "claim_bad_payload" }));
-      if (r.ok) return json(d, r.status); last = { status: r.status, body: d };
+      if (r.ok) return r;
+      const d: any = await r.json().catch(() => ({ error: "claim_bad_payload" })); last = { status: r.status, body: d };
       if (d?.error === "agent_task_limit_exceeded") return json(d, r.status);
       if (!["not_your_task", "task_not_dispatched", "locked", "not_found", "already_done", "blocked", "released_pending_collection"].includes(String(d?.error ?? "")))
         return json(d, r.status); }
@@ -1373,9 +1372,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (!agentId) return json({ error: "agent_id_required" }, 422);
     if (b?.seen === true) await this.markAgentAlive(agentId); return json({ agent_id: agentId, ...(await this.activeTaskLoad(agentId)),
                   limit: await this.activeTaskLimit(agentId) }); }
-  private async listTasks() { const now = Date.now(); const ckey = `${this.st.taskVer}:${this.st.agentVer}:${Math.floor(now / 1000)}`;
+  private async listTasks(stateFilter: string | null = null) { const now = Date.now(); const sf = stateFilter ? String(stateFilter).trim() : "";
+    const ckey = `${sf}:${this.st.taskVer}:${this.st.agentVer}:${Math.floor(now / 1000)}`;
     if (this.listTasksCache?.key === ckey) { return new Response(this.listTasksCache.body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
-    const r = this.st.tasks; const agents = new Map<string, any>();
+    const sourceTasks = sf ? this.st.tasksWithState(sf) : [...this.st.tasks.values()];
+    const r = { values: () => sourceTasks }; const agents = new Map<string, any>();
     for (const a of (await this.st.list<any>({ prefix: "agent:" })).values()) agents.set(a.agent_id, a); const queuedBy = new Map<string, any[]>();
     for (const t of r.values()) { const anyT: any = t;
       if (!anyT.to || anyT.state !== "open" || this.dispatchStateOf(anyT) !== "queued" || !this.retryReady(anyT, now)) continue;
@@ -2163,12 +2164,13 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
           payload: { task_id: id, title: t.title ?? "", closed_by: "dedupe", duplicate_of: draft.duplicate_of, message: "检测到同标题/正文/Issue 的重复任务，已自动结单；保留代表任务继续执行。" },
           dedupe_key: `dedupe-close:${id}` }).catch(() => {}); closed++; } }
     return { closed, groups: grouped }; }
-  private async tick(b: any = {}) { const now = Date.now(); let reclaimed = 0; const r = await this.st.list<Task>({ prefix: "task:" });
+  private async tick(b: any = {}) { const now = Date.now(); let reclaimed = 0;
     const hbBy = new Map<string, number>();
-    for (const a of (await this.st.list<any>({ prefix: "agent:" })).values())
-      hbBy.set(String(a.agent_id ?? ""), Number(a.last_hb_ms ?? 0)); const claimableHeal = await this.healOpenTaskStates(now, [...r.values()]).catch((e: any) => {
+    for (const a of this.st.agents.values()) hbBy.set(String(a.agent_id ?? ""), Number(a.last_hb_ms ?? 0));
+    const openTasks = this.st.tasksWithState("open"); const claimedTasks = this.st.tasksWithState("claimed"); const blockedTasks = this.st.tasksWithState("blocked");
+    const claimableHeal = await this.healOpenTaskStates(now, openTasks).catch((e: any) => {
       console.warn("claimable task heal failed", e?.message ?? e); return { healed: 0, scanned: 0 }; });
-    for (const [k, t] of r) { if (t.state !== "blocked") continue; const reason = String((t as any).blocked_reason ?? "").trim();
+    for (const t of blockedTasks) { const k = `task:${String((t as any).task_id ?? (t as any).id ?? "")}`; const reason = String((t as any).blocked_reason ?? "").trim();
       if (reason && reason !== BLOCKED_REASON_FALLBACK && !reason.startsWith("未填写阻塞原因")) continue; const next = {...t, blocked_at: Number((t as any).blocked_at ?? 0) || now,
         blocked_reason: reason || BLOCKED_REASON_FALLBACK, blocked_reason_missing: true, blocked_by: (t as any).blocked_by ?? (t as any).released_by ?? null, updated_at: now,
       }; await this.st.put(k, next); await this.append({ project: String((t as any).project ?? this.projectName()),
@@ -2176,11 +2178,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
                    blocked_reason: next.blocked_reason, blocked_by: next.blocked_by, message: "blocked 任务缺少可读原因，已补兜底文案；请 owner/管理台补录真实原因。" },
         dedupe_key: `blocked-reason-backfill:${(t as any).task_id ?? (t as any).id}:${now}`, }).catch(() => {}); }
     const renewBefore = now + Math.floor(this.taskLeaseMs() / 2);
-    for (const [k, t] of r) { if (t.state !== "claimed" || !t.owner) continue; const ownerId = String(t.owner); const ownerHb = hbBy.get(ownerId) ?? 0;
+    for (const t of claimedTasks) { if (t.state !== "claimed" || !t.owner) continue; const k = `task:${String((t as any).task_id ?? (t as any).id ?? "")}`; const ownerId = String(t.owner); const ownerHb = hbBy.get(ownerId) ?? 0;
       const wsAlive = this.hasLiveWebSocket(ownerId);
       if ((!ownerHb || now - ownerHb > RECLAIM_OFFLINE_MS) && !wsAlive) continue;
       if (Number(t.lease_until ?? 0) < renewBefore && Number(t.lease_until ?? 0) > now) { await this.st.put(k, { ...t, lease_until: now + this.taskLeaseMs() }); } }
-    for (const t of r.values()) { if (!t.to || t.state !== "open" || this.dispatchStateOf(t) !== "queued") continue;
+    for (const t of openTasks) { if (!t.to || t.state !== "open" || this.dispatchStateOf(t) !== "queued") continue;
       if (t.claim_only === true) continue; const age = Math.max(0, now - Number(t.created_at ?? now)); const hb = hbBy.get(String(t.to)) ?? 0;
       const offlineAge = hb ? now - hb : Infinity;
       if (age < QUEUE_STALE_MS && offlineAge < QUEUE_OFFLINE_STALE_MS) continue; const key = `queue-alert:${String(t.task_id ?? t.id ?? "")}`;
@@ -2190,7 +2192,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
           task_id: t.task_id ?? t.id, title: t.title ?? "", to: t.to, age_ms: age, target_offline: offlineAge >= QUEUE_OFFLINE_STALE_MS,
           reason: age >= QUEUE_STALE_MS && offlineAge >= QUEUE_OFFLINE_STALE_MS ? "排队超时且目标离线" : age >= QUEUE_STALE_MS ? "排队超过 2 小时" : "目标离线超过 1 小时", message: "排队任务长期未消化；可在观测页退回公共池或改派在线节点。", },
         dedupe_key: `queue-stale:${String(t.task_id ?? t.id ?? "")}:${now}`, }).catch(() => {}); }
-    for (const [k, t] of r) { if (t.state === "claimed" && t.lease_until < now) { const prevOwner = t.owner; const leaseUntil = Number(t.lease_until ?? 0);
+    for (const t of claimedTasks) { if (t.state === "claimed" && t.lease_until < now) { const k = `task:${String((t as any).task_id ?? (t as any).id ?? "")}`; const prevOwner = t.owner; const leaseUntil = Number(t.lease_until ?? 0);
         const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now, reclaimed_at: now, reclaimed_from: prevOwner,
                              reclaim_trigger: "lease_expired", release_reason: `lease_expired：${prevOwner ?? "unknown"} 的租约已于 `
                                + `${new Date(leaseUntil).toISOString()} 到期，任务退回公共池`,...(t.to ? { dispatch_state: "notified" } : { dispatch_state: "queued" }),

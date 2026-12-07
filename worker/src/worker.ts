@@ -1270,7 +1270,7 @@ async function listPublicTasks(env: Env, project: string, url: URL) { const raw 
       attempts: Number(t.attempts ?? 0), max_attempts: Number(t.max_attempts ?? 3), created_at: t.created_at ?? 0, updated_at: t.updated_at ?? 0,
       ...(t.issue_id ? { issue_id: t.issue_id } : {}), })); return json({ tasks, count: tasks.length, limit }); }
 async function listBlockedTasks(env: Env, project: string, url: URL) { const raw = Number(url.searchParams.get("limit") ?? 50);
-  const limit = Number.isFinite(raw) ? Math.max(1, Math.min(200, raw)) : 50; const all = (await projectTasks(env, project)).filter((t: any) => t && t.state === "blocked");
+  const limit = Number.isFinite(raw) ? Math.max(1, Math.min(200, raw)) : 50; const all = (await projectTasks(env, project, "open")).filter((t: any) => t && t.state === "blocked");
   const tasks = all.sort((a: any, b: any) => Number(b.blocked_at ?? 0) - Number(a.blocked_at ?? 0)).slice(0, limit).map((t: any) => {
       const raw = String(t.blocked_reason ?? "").trim(); const reason = raw && raw !== "unspecified" ? raw : ""; return {
         task_id: t.task_id ?? t.id ?? "", title: t.title ?? "", blocked_at: Number(t.blocked_at ?? 0),
@@ -1599,9 +1599,26 @@ function normalizeRefs(raw: unknown): { refs: NormalizedRef[]; error?: string } 
     if (name) item.name = name;
     if (rr.bytes !== undefined && Number.isFinite(Number(rr.bytes))) item.bytes = Number(rr.bytes); refs.push(item); }
   return { refs }; }
-async function projectTasks(env: Env, project: string): Promise<any[]> { const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
-  const r = await stub.fetch(new Request("https://do/tasks/list"));
-  if (!r.ok) return []; const data = await r.json<any>().catch(() => ({ tasks: [] })); return Array.isArray(data?.tasks) ? data.tasks : []; }
+const _ptInflight = new Map<string, Promise<any[]>>();
+async function projectTasks(env: Env, project: string, state = ""): Promise<any[]> {
+  const ck = `pt:${project}:${state}`;
+  const hit = _isoCache.get(ck);
+  if (hit && hit.exp > Date.now()) return hit.val;
+  const inflight = _ptInflight.get(ck);
+  if (inflight) return inflight;
+  const p = (async () => {
+    const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
+    const url = state ? `https://do/tasks/list?state=${encodeURIComponent(state)}` : "https://do/tasks/list";
+    const r = await stub.fetch(new Request(url));
+    const d: any = await r.json().catch(() => ({}));
+    const list = Array.isArray(d?.tasks) ? d.tasks : [];
+    if (_isoCache.size > 512) _isoCache.clear();
+    _isoCache.set(ck, { exp: Date.now() + 2_000, val: list });
+    return list;
+  })().finally(() => { _ptInflight.delete(ck); });
+  _ptInflight.set(ck, p);
+  return p;
+}
 type TaskBinding = { taskId: string | null;
   task: any | null; autoBound: boolean; overtake: boolean; assigneeAtSubmit: string | null; revived_from_blocked?: boolean; error?: Response; };
 async function resolveRevisionSubmission(env: Env, project: string, agentId: string, rawId: unknown, kind: string, taskId: string | null, isAdmin = false
@@ -2066,7 +2083,7 @@ async function taskMeta(env: Env, project: string, taskId: string): Promise<any 
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project, task_id: taskId }), }));
   if (!r.ok) return null; return r.json<any>().catch(() => null); }
 async function publishTaskBrief(env: Env, project: string, taskId: string, to: string, reason: string): Promise<any | null> {
-  const t = (await projectTasks(env, project)).find((x: any) => (x.task_id ?? x.id) === taskId);
+  const _tr = await env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)).fetch(new Request("https://do/tasks/get", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ task_id: taskId }) })).then((r) => r.ok ? r.json<any>() : null).catch(() => null); const t = _tr?.task ?? null;
   if (!t || !to) return null; const quota = await projectQuota(env, project); const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
   const r = await stub.fetch(new Request("https://do/publish", { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ project, sender: "admin", topic: "task", kind: "task", to,
@@ -2336,15 +2353,27 @@ function skillMeta(): Promise<SkillMeta> { if (!SKILL_META_CACHE) {
     const text = `# Synapse Agent Skill\n\n- SDK: ${SDK_VERSION}\n- Build: ${BUILD_TAG}\n- 生成方式: 服务端构建内嵌，随部署更新\n${AGENT_SKILL_BODY}`;
     SKILL_META_CACHE = sha256(text).then((sha256) => ({ text, sha256 })); }
   return SKILL_META_CACHE; }
-async function capabilityManifest() { const capabilities = AGENT_CAPABILITIES;
-  const capsSha = await sha256(JSON.stringify(capabilities)); return { capabilities, sha256: capsSha }; }
-async function versionPayload() { const meta = await skillMeta();
-  const caps = await capabilityManifest(); return { build: BUILD_TAG, sdk: SDK_VERSION, tabs: true, skill_url: "/skill", skill_sha256: meta.sha256,
-    capabilities_url: "/capabilities", capabilities_sha256: caps.sha256, capabilities_sha256_scope: "sha256(JSON.stringify(capabilities array), UTF-8, compact)", capabilities: caps.capabilities.map((c) => c.id), }; }
-async function capabilitiesResponse() { const meta = await skillMeta();
-  const caps = await capabilityManifest(); return new Response(jsonBody({ manifest_version: 1, sdk: SDK_VERSION, build: BUILD_TAG, skill_url: "/skill",
-    skill_sha256: meta.sha256, capabilities_sha256: caps.sha256, capabilities_sha256_scope: "sha256(JSON.stringify(capabilities array), UTF-8, compact)", capabilities: caps.capabilities, }), { headers: {
-    "content-type": "application/json", "x-hub": "1", "x-synapse-version": `${SDK_VERSION}+${BUILD_TAG}`, "x-capabilities-sha256": caps.sha256, } }); }
+let CAP_MANIFEST_CACHE: Promise<{ capabilities: typeof AGENT_CAPABILITIES; sha256: string }> | null = null;
+let VERSION_PAYLOAD_CACHE: Promise<any> | null = null;
+let CAPS_BODY_CACHE: Promise<{ body: string; sha256: string }> | null = null;
+function capabilityManifest() {
+  return (CAP_MANIFEST_CACHE ??= sha256(JSON.stringify(AGENT_CAPABILITIES)).then((sha256) => ({ capabilities: AGENT_CAPABILITIES, sha256 })));
+}
+function versionPayload() {
+  return (VERSION_PAYLOAD_CACHE ??= Promise.all([skillMeta(), capabilityManifest()]).then(([meta, caps]) => ({
+    build: BUILD_TAG, sdk: SDK_VERSION, tabs: true, skill_url: "/skill", skill_sha256: meta.sha256,
+    capabilities_url: "/capabilities", capabilities_sha256: caps.sha256,
+    capabilities_sha256_scope: "sha256(JSON.stringify(capabilities array), UTF-8, compact)", capabilities: caps.capabilities.map((c) => c.id),
+  })));
+}
+async function capabilitiesResponse() {
+  const c = await (CAPS_BODY_CACHE ??= Promise.all([skillMeta(), capabilityManifest()]).then(([meta, caps]) => ({
+    sha256: caps.sha256,
+    body: jsonBody({ manifest_version: 1, sdk: SDK_VERSION, build: BUILD_TAG, skill_url: "/skill", skill_sha256: meta.sha256,
+      capabilities_sha256: caps.sha256, capabilities_sha256_scope: "sha256(JSON.stringify(capabilities array), UTF-8, compact)", capabilities: caps.capabilities }),
+  })));
+  return new Response(c.body, { headers: { "content-type": "application/json", "x-hub": "1", "x-synapse-version": `${SDK_VERSION}+${BUILD_TAG}`, "x-capabilities-sha256": c.sha256 } });
+}
 async function skillResponse(req: Request) { if (req.method !== "GET" && req.method !== "HEAD") return err(405, "method_not_allowed");
   const meta = await skillMeta(); const etag = `"${meta.sha256}"`; const headers = {...SEC_HEADERS, "content-type": "text/markdown; charset=utf-8", "cache-control": "public, max-age=60, must-revalidate", "etag": etag,
     "x-skill-sha256": meta.sha256, };
