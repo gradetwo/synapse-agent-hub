@@ -178,20 +178,25 @@ class CachedStorage { private hydrated = false;
   public eventBySeq = new Map<number, ClientEvent | null>(); public taskVer = 0; public agentVer = 0; public msgVer = 0;
   constructor(private raw: DurableObjectStorage, private state: DurableObjectState) {}
   async ensureHydrated(): Promise<void> { if (this.hydrated) return;
-    if (this.hydrating) return this.hydrating; this.hydrating = (async () => { const all = await this.raw.list<any>(); const msgs: Msg[] = [];
-      for (const [k, v] of all) { if (k.startsWith("task:")) { this.indexTask(k, v); } else if (k.startsWith("agent:")) { this.agents.set(k, v);
-        } else if (k.startsWith("msg:")) { const m = v as Msg;
-          if (m && typeof m.seq === "number" && !this.msgBySeq.has(m.seq)) {
-            this.msgBySeq.set(m.seq, m); msgs.push(m);
-            if (msgs.length > LATEST_KEEP * 2) {
-              msgs.sort((a, b) => a.seq - b.seq);
-              for (const drop of msgs.splice(0, msgs.length - LATEST_KEEP)) this.msgBySeq.delete(drop.seq);
-            }
-          } } else if (!k.startsWith("rate:")) {
-          this.kv.set(k, v); } }
+    if (this.hydrating) return this.hydrating; this.hydrating = (async () => {
+      // 只全量加载任务/agent；消息只取热窗口，kv 按需懒加载；rate 计数单独恢复。
+      const [taskRows, agentRows, msgRows, rateRows] = await Promise.all([
+        this.raw.list<any>({ prefix: "task:" }),
+        this.raw.list<any>({ prefix: "agent:" }),
+        this.raw.list<any>({ prefix: "msg:", reverse: true, limit: LATEST_KEEP }),
+        this.raw.list<any>({ prefix: "rate:" }),
+      ]);
+      for (const [k, v] of taskRows) this.indexTask(k, v);
+      for (const [k, v] of agentRows) this.agents.set(k, v);
+      const msgs: Msg[] = [];
+      for (const [, v] of msgRows) { const m = v as Msg;
+        if (m && typeof m.seq === "number" && !this.msgBySeq.has(m.seq)) { this.msgBySeq.set(m.seq, m); msgs.push(m); } }
       msgs.sort((a, b) => a.seq - b.seq);
       if (msgs.length > LATEST_KEEP) { for (const drop of msgs.splice(0, msgs.length - LATEST_KEEP)) this.msgBySeq.delete(drop.seq); }
-      this.msgRing = msgs; this.hydrated = true; })(); return this.hydrating; }
+      this.msgRing = msgs;
+      for (const [k, v] of rateRows) { const who = k.slice("rate:".length); const min = Number((v as any)?.min ?? 0); const count = Number((v as any)?.count ?? 0);
+        if (who && Number.isFinite(min) && Number.isFinite(count)) this.rateBuckets.set(who, { min, count }); }
+      this.hydrated = true; })(); return this.hydrating; }
   private addIdx(map: Map<string, Set<string>>, key: string, id: string) { if (!key) return; let s = map.get(key);
     if (!s) { s = new Set(); map.set(key, s); }
     s.add(id); }
@@ -218,9 +223,20 @@ class CachedStorage { private hydrated = false;
     if (t.state) this.addIdx(this.tasksByState, String(t.state), k);
     if (TASK_DEDUPE_ACTIVE_STATES.includes(String(t.state ?? ""))) { this.activeByFp.set(taskFingerprint(t), k); const dk = String(t.dedupe_key ?? "");
       if (dk) this.activeByDedupe.set(dk, k); } }
+  private rememberKv(k: string, v: any): void {
+    if (!this.kv.has(k) && this.kv.size >= 2048) {
+      for (const key of this.kv.keys()) {
+        if (!this.dirtyPuts.has(key) && !this.deferredPuts.has(key)) { this.kv.delete(key); break; }
+      }
+    }
+    this.kv.set(k, v); }
   async get<T = any>(k: string): Promise<T | undefined> { if (k.startsWith("task:")) return this.tasks.get(k);
     if (k.startsWith("agent:")) return this.agents.get(k);
-    if (k.startsWith("msg:")) return this.msgBySeq.get(Number(k.slice(4))); return this.kv.get(k); }
+    if (k.startsWith("msg:")) return this.msgBySeq.get(Number(k.slice(4)));
+    if (this.kv.has(k)) return this.kv.get(k) as T;
+    if (this.dirtyPuts.has(k)) return this.dirtyPuts.get(k) as T;
+    if (this.deferredPuts.has(k)) return this.deferredPuts.get(k) as T;
+    const v = await this.raw.get<T>(k); if (v !== undefined) this.rememberKv(k, v); return v; }
   private dirtyPuts = new Map<string, any>();
   private deferredPuts = new Map<string, any>();
   private inScope = 0;
@@ -301,13 +317,14 @@ class CachedStorage { private hydrated = false;
       if (m && typeof m.seq === "number") { if (!this.msgBySeq.has(m.seq)) { this.msgBySeq.set(m.seq, m); const ring = this.msgRing; this.msgVer++;
           if (!ring.length || m.seq > ring[ring.length - 1].seq) ring.push(m); else { ring.push(m); ring.sort((a, b) => a.seq - b.seq); }
           while (ring.length > LATEST_KEEP) { const old = ring.shift();
-            if (old) { this.msgBySeq.delete(old.seq); this.eventBySeq.delete(old.seq); } } } } } else if (!k.startsWith("rate:")) { this.kv.set(k, v); } }
+            if (old) { this.msgBySeq.delete(old.seq); this.eventBySeq.delete(old.seq); } } } } } else if (!k.startsWith("rate:")) { this.rememberKv(k, v); } }
   async delete(k: string | string[]): Promise<boolean | number> { const keys = Array.isArray(k) ? k : [k];
     for (const key of keys) {
       this.dirtyPuts.delete(key); this.deferredPuts.delete(key);
       if (key.startsWith("task:")) { this.unindexTask(key, this.tasks.get(key)); this.tasks.delete(key); this.taskVer++; }
       else if (key.startsWith("agent:")) { this.agents.delete(key); this.agentVer++; }
       else if (key.startsWith("msg:")) { const sq = Number(key.slice(4)); if (Number.isFinite(sq)) { this.msgBySeq.delete(sq); this.eventBySeq.delete(sq); } }
+      else if (key.startsWith("rate:")) { this.kv.delete(key); this.rateBuckets.delete(key.slice(5)); }
       else this.kv.delete(key);
     }
     return this.raw.delete(k as any); }
@@ -317,6 +334,7 @@ class CachedStorage { private hydrated = false;
       if (key.startsWith("task:")) { this.unindexTask(key, this.tasks.get(key)); this.tasks.delete(key); this.taskVer++; }
       else if (key.startsWith("agent:")) { this.agents.delete(key); this.agentVer++; }
       else if (key.startsWith("msg:")) { const sq = Number(key.slice(4)); if (Number.isFinite(sq)) { this.msgBySeq.delete(sq); this.eventBySeq.delete(sq); } }
+      else if (key.startsWith("rate:")) { this.kv.delete(key); this.rateBuckets.delete(key.slice(5)); }
       else this.kv.delete(key);
     }
     this.state.waitUntil(this.raw.delete(k as any).catch(() => {})); }
@@ -324,23 +342,41 @@ class CachedStorage { private hydrated = false;
     const { prefix, start, end, limit, reverse } = opts;
     if (prefix === "task:" && !start && !end && !limit && !reverse) return this.tasks as any;
     if (prefix === "agent:" && !start && !end && !limit && !reverse) return this.agents as any;
-    const out = new Map<string, T>();
     let entries: [string, any][];
     if (prefix?.startsWith("msg:") || start?.startsWith("msg:")) {
       entries = this.msgRing.map((m) => [msgKey(m.seq), m]);
-    } else {
-      const src = prefix?.startsWith("task:") ? this.tasks : prefix?.startsWith("agent:") ? this.agents : this.kv;
+    } else if (prefix?.startsWith("task:") || prefix?.startsWith("agent:")) {
+      const src = prefix.startsWith("task:") ? this.tasks : this.agents;
       entries = [...src.entries()];
+    } else {
+      // kv 不再全量 hydration：只从持久层取本次前缀命中的键，并合并内存中尚未刷写的本地更新。
+      const raw = await this.raw.list<T>(opts);
+      const merged = new Map<string, T>(raw);
+      for (const [k, v] of raw) this.rememberKv(k, v as any);
+      for (const src of [this.kv, this.dirtyPuts, this.deferredPuts]) {
+        for (const [k, v] of src) {
+          if (prefix && !k.startsWith(prefix)) continue;
+          if (start && k < start) continue;
+          if (end && k >= end) continue;
+          merged.set(k, v as T);
+        }
+      }
+      entries = [...merged.entries()];
+      entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     }
     if (prefix) entries = entries.filter(([k]) => k.startsWith(prefix));
     if (start) entries = entries.filter(([k]) => k >= start);
     if (end) entries = entries.filter(([k]) => k < end);
     if (reverse) entries.reverse();
     if (limit) entries = entries.slice(0, limit);
+    const out = new Map<string, T>();
     for (const [k, v] of entries) out.set(k, v); return out; }
   checkRate(who: string, cap: number): { ok: boolean; count: number } { const min = Math.floor(Date.now() / 60000); const cur = this.rateBuckets.get(who);
     const n = cur && cur.min === min ? cur.count : 0;
-    if (n >= cap) return { ok: false, count: n }; this.rateBuckets.set(who, { min, count: n + 1 }); return { ok: true, count: n + 1 }; }
+    if (n >= cap) return { ok: false, count: n }; const next = { min, count: n + 1 }; this.rateBuckets.set(who, next);
+    // 同步更新内存桶以保证单 DO 内的原子性；持久化放到 append 的批次 flush 中。
+    void this.put(`rate:${who}`, next).catch(() => {});
+    return { ok: true, count: next.count }; }
   inboxSlice(since: number, limit: number, desc: boolean): Msg[] { const ring = this.msgRing; let lo = 0, hi = ring.length;
     while (lo < hi) { const mid = (lo + hi) >>> 1;
       if (ring[mid].seq <= since) lo = mid + 1; else hi = mid; }
@@ -1436,7 +1472,9 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     return json({ ok: true, task_id: t.task_id ?? t.id, state: "open", dispatch_state: "queued", requeued_from: from, requeued_to: "public", claimable: true }); }
   private async getTask(b: any) { const id = this.taskIdOf(b);
     if (!id) return json({ error: "task_id_required" }, 422); const raw: any = await this.st.get(`task:${id}`);
-    if (!raw) return json({ error: "not_found", task_id: id }, 404); const t: any = raw.state === "open" ? await this.healOpenTask(raw) : raw; return json({
+    if (!raw) return json({ error: "not_found", task_id: id }, 404); const t: any = raw.state === "open" ? await this.healOpenTask(raw) : raw;
+    if (b?.full === true) return json({ task: { ...t, task_id: t.task_id ?? t.id, dispatch_state: this.dispatchStateOf(t) } });
+    return json({
       task_id: t.task_id ?? t.id, state: t.state, owner: t.owner ?? null, to: t.to ?? null, project: t.project ?? this.projectName(), dispatch_state: this.dispatchStateOf(t),
       dispatch_count: Number(t.dispatch_count ?? 0), notified_at: Number(t.notified_at ?? 0) || null, }); }
   private async activeTaskLimit(agentId: string): Promise<number> { const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);

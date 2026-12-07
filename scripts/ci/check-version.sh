@@ -18,14 +18,17 @@ done
 VERSION_SDK="$(sed -n 's/^sdk_version=//p' "$VERSION_FILE" | head -1 | tr -d '[:space:]')"
 BUILD_TAG="$(sed -n 's/^build=//p' "$VERSION_FILE" | head -1 | tr -d '[:space:]')"
 WORKER_SDK="$(sed -n 's/^const SDK_VERSION = "\(.*\)";/\1/p' "$WORKER_FILE" | head -1)"
+WORKER_BUILD="$(sed -n 's/^const BUILD_TAG = "\(.*\)";/\1/p' "$WORKER_FILE" | head -1)"
 CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$CARGO_FILE" | head -1)"
 echo "VERSION sdk=$VERSION_SDK build=$BUILD_TAG"
-echo "worker  sdk=$WORKER_SDK"
+echo "worker  sdk=$WORKER_SDK build=$WORKER_BUILD"
 echo "cargo   version=$CARGO_VERSION"
 fail=0
 [ -n "$VERSION_SDK" ] || { echo "VERSION 缺少 sdk_version" >&2; fail=1; }
 [ -n "$BUILD_TAG" ] || { echo "VERSION 缺少 build" >&2; fail=1; }
 [ "$WORKER_SDK" = "$VERSION_SDK" ] || { echo "worker SDK_VERSION 与 VERSION 不一致" >&2; fail=1; }
+[ -n "$WORKER_BUILD" ] || { echo "worker 缺少 BUILD_TAG" >&2; fail=1; }
+[ "$WORKER_BUILD" = "$BUILD_TAG" ] || { echo "worker BUILD_TAG 与 VERSION.build 不一致" >&2; fail=1; }
 [ "$CARGO_VERSION" = "$VERSION_SDK" ] || { echo "Cargo.toml version 与 VERSION 不一致" >&2; fail=1; }
 if [ -n "$TAG" ]; then
   want="v${VERSION_SDK}"

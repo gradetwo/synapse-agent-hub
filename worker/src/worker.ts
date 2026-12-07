@@ -2086,7 +2086,11 @@ async function taskMeta(env: Env, project: string, taskId: string): Promise<any 
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project, task_id: taskId }), }));
   if (!r.ok) return null; return r.json<any>().catch(() => null); }
 async function publishTaskBrief(env: Env, project: string, taskId: string, to: string, reason: string): Promise<any | null> {
-  const _tr = await env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)).fetch(new Request("https://do/tasks/get", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ task_id: taskId }) })).then((r) => r.ok ? r.json<any>() : null).catch(() => null); const t = _tr?.task ?? (_tr && (_tr.task_id || _tr.id) ? _tr : null);
+  const _tr = await env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)).fetch(new Request("https://do/tasks/get", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ task_id: taskId, full: true }) })).then((r) => r.ok ? r.json<any>() : null).catch(() => null);
+  let t = _tr?.task ?? null;
+  // 兼容尚未升级的 DO：旧版 tasks/get 只返回扁平元数据，回退到完整任务列表取标题/正文。
+  if (!t) { const all = await projectTasks(env, project).catch(() => [] as any[]);
+    t = (all as any[]).find((x) => String(x?.task_id ?? x?.id ?? "") === taskId) ?? null; }
   if (!t || !to) return null; const quota = await projectQuota(env, project); const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
   const r = await stub.fetch(new Request("https://do/publish", { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ project, sender: "admin", topic: "task", kind: "task", to,
