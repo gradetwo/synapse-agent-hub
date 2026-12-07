@@ -228,6 +228,7 @@ class CachedStorage { private hydrated = false;
     }
     this.applyLocalPut(k, v); this.dirtyPuts.set(k, v); this.scheduleFlush();
   }
+  putMemOnly(k: string, v: any): void { this.applyLocalPut(k, v); }
   putDeferred(entries: Record<string, any>): void {
     for (const [key, val] of Object.entries(entries)) { this.applyLocalPut(key, val); this.dirtyPuts.set(key, val); }
     this.scheduleFlush();
@@ -846,7 +847,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       ghost_notified_ms: prev.ghost_notified_ms ?? null, stuck_since_ms: prev.stuck_since_ms ?? null,
       unclaimed_since_ms: launchReset ? null : (prev.unclaimed_since_ms ?? null), unclaimed_last_ms: launchReset ? 0 : (prev.unclaimed_last_ms ?? 0),
       unclaimed_count: launchReset ? 0 : (prev.unclaimed_count ?? 0), unclaimed_task_id: launchReset ? null : (prev.unclaimed_task_id ?? null),
-      first_seen_ms: prev.first_seen_ms ?? now, hb_count: (prev.hb_count ?? 0) + 1, last_bucket: prev.last_bucket ?? 0, }; await this.st.put(key, rec);
+      first_seen_ms: prev.first_seen_ms ?? now, hb_count: (prev.hb_count ?? 0) + 1, last_bucket: prev.last_bucket ?? 0, _persisted_ms: prev._persisted_ms ?? 0 };
+    const needPersist = !prev.last_hb_ms || !!incomingLaunch || launchReset || !!incomingDebug || incomingErrors.length > 0
+      || rec.work?.state !== prev.work?.state || rec.delivery_health?.status !== prev.delivery_health?.status
+      || (now - Number(prev._persisted_ms ?? 0) >= 15_000);
+    if (needPersist) { rec._persisted_ms = now; await this.st.put(key, rec); } else { this.st.putMemOnly(key, rec); }
     if (outdated) { const shown = clientVersion || "未上报版本"; const day = new Date(now).toISOString().slice(0, 10);
       try { await this.append({ project: b.project ?? this.projectName(), sender: "system", topic: "system", kind: "sdk_upgrade", to: b.agent_id, payload: {
             title: "客户端版本过旧：请升级 SDK", body: `检测到当前 agent SDK 为 ${shown}，服务端最新为 ${latestVersion}。` + "请执行 /dl/install.sh 升级并重启；升级后心跳会自动上报新版本。", notice: true, agent_id: b.agent_id,
@@ -1829,7 +1834,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const agentRecs = await this.st.list<any>({ prefix: "agent:" }); const agents = [...agentRecs.values()].map((a) => { const seen = this.seenMs(a);
       const age = seen > 0 ? now - seen : Infinity; return { ...a, last_seen_ms: seen, alive: age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline",
                age_s: Number.isFinite(age) ? Math.round(age / 1000) : null }; }); const taskRecs = await this.st.list<Task>({ prefix: "task:" });
-    return json({ seq, agents, tasks: [...taskRecs.values()] }); }
+    const _sb = JSON.stringify({ seq, agents, tasks: [...taskRecs.values()] }); this.snapCache = { key: sk, body: _sb }; return new Response(_sb, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
   private async releaseDeadOwnerClaims(now: number) { const tasks = this.st.tasksWithState("claimed"); let released = 0;
     for (const t of tasks) { if (!t || t.state !== "claimed" || !t.owner) continue;
       if (Number(t.pending_submissions ?? 0) > 0) continue; const claimedAt = Number(t.claimed_at ?? t.updated_at ?? now);

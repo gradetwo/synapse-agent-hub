@@ -358,16 +358,26 @@ async function recordApiError(env: Env, req: Request, res: Response) { if (res.s
     `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
   ).bind(`api_err:last:${project}`, JSON.stringify({ at: now, code, path, status: res.status }), now).run(); }
-async function d1ErrorSummary(env: Env, project: string) { const cutoff = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10);
-  const prefix = `api_err:${project}:`; const rows = await env.DB.prepare("SELECT key, value FROM settings WHERE key LIKE ?").bind(prefix + "%").all<any>(); const counts: Record<string, number> = {};
-  let total = 0;
-  for (const r of rows.results ?? []) { const key = String(r?.key ?? ""); const parts = key.slice(prefix.length).split(":");
-    if (parts.length < 2) continue; const [day, ...rest] = parts;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < cutoff) continue; const code = rest.join(":"); counts[code] = (counts[code] ?? 0) + Number(r?.value ?? 0);
-    total += Number(r?.value ?? 0); }
-  let last: any = null;
-  try { const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(`api_err:last:${project}`).first<any>(); last = row?.value ? JSON.parse(String(row.value)) : null; } catch {  }
-  return json({ ok: true, days: 7, total, counts, last, generated_at: Date.now() }); }
+async function d1ErrorSummary(env: Env, project: string) {
+  const payload = await isoCached(`errsum:${project}`, 15_000, async () => {
+    const cutoff = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10);
+    const prefix = `api_err:${project}:`;
+    const [rows, lastRow] = await Promise.all([
+      env.DB.prepare("SELECT key, value FROM settings WHERE key LIKE ?").bind(prefix + "%").all<any>(),
+      env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(`api_err:last:${project}`).first<any>().catch(() => null),
+    ]);
+    const counts: Record<string, number> = {}; let total = 0;
+    for (const r of rows.results ?? []) {
+      const key = String(r?.key ?? ""); const parts = key.slice(prefix.length).split(":");
+      if (parts.length < 2) continue; const [day, ...rest] = parts;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < cutoff) continue;
+      const code = rest.join(":"); const n = Number(r?.value ?? 0); counts[code] = (counts[code] ?? 0) + n; total += n;
+    }
+    let last: any = null; try { last = lastRow?.value ? JSON.parse(String(lastRow.value)) : null; } catch {}
+    return { ok: true, days: 7, total, counts, last, generated_at: Date.now() };
+  });
+  return json(payload);
+}
 async function projectQuota(env: Env, project: string) { return isoCached(`quota:${project}`, 30_000, async () => { const r = await env.DB.prepare("SELECT max_agents, max_storage_mb, max_msgs_per_min FROM projects WHERE project = ?"
     ).bind(project).first<any>().catch(() => null);
     return { maxAgents: Number(r?.max_agents ?? 200), maxStorageMb: Number(r?.max_storage_mb ?? 2048), maxMsgsPerMin: Number(r?.max_msgs_per_min ?? 60) }; }); }
@@ -436,7 +446,12 @@ async function taskLoadWarning(stub: any, agentId: string): Promise<any | null> 
   const limit = Number(d.limit ?? ACTIVE_TASK_LIMIT) || ACTIVE_TASK_LIMIT;
   if (active <= limit) return null; return { code: "agent_task_load_high", agent_id: agentId, active_tasks: active, limit, task_ids: Array.isArray(d.task_ids) ? d.task_ids : [],
     message: `${agentId} 当前名下已 claim 未完成任务 ${active} 个，超过建议上限 ${limit}；仍已派发，请提醒其先完成或释放部分任务。`, }; }
-async function markIdleActivity(env: Env, project: string, agentId: string, kind: string) { const now = Date.now();
+const _idleActThrottle = new Map<string, number>();
+async function markIdleActivity(env: Env, project: string, agentId: string, kind: string) {
+  const now = Date.now(); const tk = `${project}:${agentId}:${kind}`;
+  if (now - (_idleActThrottle.get(tk) ?? 0) < 30_000) return;
+  if (_idleActThrottle.size > 1024) _idleActThrottle.clear();
+  _idleActThrottle.set(tk, now);
   try { await env.DB.prepare(
       `INSERT INTO agent_idle
          (project, agent_id, idle_since_ms, reminded_at, flagged_at,
@@ -524,14 +539,16 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
     if (!fresh) { const cached = cacheGet(STATS_CACHE, cacheKey, 180_000);
       if (cached) return json({ ...cached, at: now, cached: true }); }
     const inSql = visible.length ? ` AND project IN (${visible.map(() => "?").join(",")})` : " AND 0"; const args = visible.length ? [...visible] : [];
-    const sub = await env.DB.prepare("SELECT state, COUNT(*) AS n FROM submissions WHERE 1=1" + inSql + " GROUP BY state").bind(...args).all<any>(); const issue = await env.DB.prepare("SELECT status, COUNT(*) AS n FROM issues WHERE 1=1" + inSql + " GROUP BY status"
-    ).bind(...args).all<any>(); const ag = await env.DB.prepare("SELECT COUNT(*) AS n FROM agents WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)" + inSql).bind(now, ...args).first<any>(); const enr = await env.DB.prepare("SELECT COUNT(*) AS n FROM enrollments WHERE status='pending'" + inSql
-    ).bind(...args).first<any>(); const hb = await env.DB.prepare("SELECT COUNT(DISTINCT project || ':' || agent_id) AS n FROM hb_hist WHERE bucket > ?" + inSql).bind(Math.floor(now / 300000) - 288, ...args).first<any>();
-    const perProj = await env.DB.prepare(
-      `SELECT project, COUNT(*) AS agents FROM agents
-        WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)` + inSql +
-      ` GROUP BY project ORDER BY project`).bind(now, ...args).all<any>(); const online = await env.DB.prepare("SELECT COUNT(DISTINCT project || ':' || agent_id) AS n FROM hb_hist WHERE bucket >= ?" + inSql
-    ).bind(Math.floor(now / 300000) - 1, ...args).first<any>(); const payload = { projects: visible.length, agents_online: online?.n ?? 0,
+    const bkt = Math.floor(now / 300000);
+    const [sub, issue, ag, enr, hb, perProj, online] = await Promise.all([
+      env.DB.prepare("SELECT state, COUNT(*) AS n FROM submissions WHERE 1=1" + inSql + " GROUP BY state").bind(...args).all<any>(),
+      env.DB.prepare("SELECT status, COUNT(*) AS n FROM issues WHERE 1=1" + inSql + " GROUP BY status").bind(...args).all<any>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM agents WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)" + inSql).bind(now, ...args).first<any>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM enrollments WHERE status='pending'" + inSql).bind(...args).first<any>(),
+      env.DB.prepare("SELECT COUNT(DISTINCT project || ':' || agent_id) AS n FROM hb_hist WHERE bucket > ?" + inSql).bind(bkt - 288, ...args).first<any>(),
+      env.DB.prepare("SELECT project, COUNT(*) AS agents FROM agents WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)" + inSql + " GROUP BY project ORDER BY project").bind(now, ...args).all<any>(),
+      env.DB.prepare("SELECT COUNT(DISTINCT project || ':' || agent_id) AS n FROM hb_hist WHERE bucket >= ?" + inSql).bind(bkt - 1, ...args).first<any>(),
+    ]); const payload = { projects: visible.length, agents_online: online?.n ?? 0,
       agents_active: ag?.n ?? 0, enrollments_pending: enr?.n ?? 0, agents_heartbeat_24h: hb?.n ?? 0,
       submissions: Object.fromEntries(sub.results.map((r: any) => [r.state, Number(r.n ?? 0)])),
       issues: Object.fromEntries(issue.results.map((r: any) => [r.status, Number(r.n ?? 0)])), per_project: perProj.results, scope, generated_at: now, at: now, cached: false,
@@ -574,11 +591,15 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
   if (path === "/admin/agents" && req.method === "GET") { const policy = await loadPolicy(env); const rows = (await env.DB.prepare("SELECT project FROM projects WHERE status='active' ORDER BY created_at").all<any>()).results;
     const visible = rows.map((r) => r.project as string).filter((p) => policy.mode === "all" || (policy.projects || []).includes(p)); const agents: any[] = [];
     let projectsOk = 0; const failedProjects: string[] = [];
-    for (const project of visible) { try { const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
+    const results = await Promise.all(visible.map(async (project) => {
+      try {
+        const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
         const r = await stub.fetch(new Request("https://do/agent/list")); const d = await r.json<any>().catch(() => null);
-        if (!r.ok) throw new Error(`agent_list_${r.status}`);
-        if (!d || !Array.isArray(d.agents)) throw new Error("agent_list_bad_payload");
-        for (const a of d.agents) agents.push({ ...a, project }); projectsOk++; } catch { failedProjects.push(project);  } }
+        if (!r.ok || !d || !Array.isArray(d.agents)) return { project, ok: false, list: [] as any[] };
+        return { project, ok: true, list: d.agents.map((a: any) => ({ ...a, project })) };
+      } catch { return { project, ok: false, list: [] as any[] }; }
+    }));
+    for (const res of results) { if (res.ok) { projectsOk++; agents.push(...res.list); } else failedProjects.push(res.project); }
     agents.sort((a, b) => String(a.project ?? "").localeCompare(String(b.project ?? "")) ||
       String(a.agent_id ?? "").localeCompare(String(b.agent_id ?? ""))); const projectsFailed = visible.length - projectsOk;
     return json({ agents, at: Date.now(), projects_total: visible.length, projects_ok: projectsOk, projects_failed: projectsFailed,
@@ -586,13 +607,10 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
   if (path === "/admin/enrollments" && req.method === "GET") { const policy = await loadPolicy(env); const active = (await env.DB.prepare("SELECT project FROM projects WHERE status='active' ORDER BY created_at"
     ).all<any>()).results.map((r: any) => String(r.project)); const visible = policy.mode === "all" ? active : active.filter((p) => (policy.projects || []).includes(p));
     const inSql = visible.length ? ` AND project IN (${visible.map(() => "?").join(",")})` : " AND 0"; const args = visible.length ? [...visible] : [];
-    const rows = await env.DB.prepare(
-      `SELECT id, project, agent_id, scopes, machine, created_at, status, code
-         FROM enrollments WHERE status IN ('pending','approved','rejected')` + inSql +
-      ` ORDER BY created_at DESC LIMIT 50`).bind(...args).all(); const countRows = await env.DB.prepare(
-      `SELECT status, COUNT(*) AS n FROM enrollments
-        WHERE status IN ('pending','approved','rejected')` + inSql + ` GROUP BY status`
-    ).bind(...args).all<any>(); const counts: Record<string, number> = { pending: 0, approved: 0, rejected: 0, total: 0 };
+    const [rows, countRows] = await Promise.all([
+      env.DB.prepare(`SELECT id, project, agent_id, scopes, machine, created_at, status, code FROM enrollments WHERE status IN ('pending','approved','rejected')` + inSql + ` ORDER BY created_at DESC LIMIT 50`).bind(...args).all(),
+      env.DB.prepare(`SELECT status, COUNT(*) AS n FROM enrollments WHERE status IN ('pending','approved','rejected')` + inSql + ` GROUP BY status`).bind(...args).all<any>(),
+    ]); const counts: Record<string, number> = { pending: 0, approved: 0, rejected: 0, total: 0 };
     for (const r of countRows.results ?? []) { const k = String(r.status ?? ""); const n = Number(r.n ?? 0);
       if (k in counts) counts[k] = n; counts.total += n; }
     return json({ enrollments: rows.results, counts, total: counts.total, limit: 50, returned: rows.results.length, truncated: counts.total > rows.results.length }); }
@@ -1293,10 +1311,11 @@ async function activeTaskLimitFor(env: Env, project: string, agentId: string): P
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent_id: agentId, seen: true }), })).catch(() => null);
   const d: any = r && r.ok ? await r.json().catch(() => ({})) : {}; const n = Number(d?.limit ?? 0); return Number.isFinite(n) && n > 0 ? n : ACTIVE_TASK_LIMIT; }
 async function listMyTasks(env: Env, project: string, url: URL, agentId: string) { const raw = Number(url.searchParams.get("limit") ?? 50);
-  const limit = Number.isFinite(raw) ? Math.max(1, Math.min(100, raw)) : 50; const mine = (await projectTasks(env, project))
-    .filter((t: any) => taskBelongsToAgent(t, agentId)).sort((a: any, b: any) => Number(b.updated_at ?? b.created_at ?? 0) - Number(a.updated_at ?? a.created_at ?? 0));
+  const limit = Number.isFinite(raw) ? Math.max(1, Math.min(100, raw)) : 50;
+  const [allTasks, taskLim] = await Promise.all([projectTasks(env, project), activeTaskLimitFor(env, project, agentId)]);
+  const mine = allTasks.filter((t: any) => taskBelongsToAgent(t, agentId)).sort((a: any, b: any) => Number(b.updated_at ?? b.created_at ?? 0) - Number(a.updated_at ?? a.created_at ?? 0));
   const active = mine.filter((t: any) => t.state === "claimed" && t.owner === agentId).length; const tasks = mine.slice(0, limit).map((t: any) => agentTaskView(t, agentId));
-  return json({ tasks, count: tasks.length, mine: true, quota: { limit: await activeTaskLimitFor(env, project, agentId), active_tasks: active } }); }
+  return json({ tasks, count: tasks.length, mine: true, quota: { limit: taskLim, active_tasks: active } }); }
 async function getTaskForAgent(env: Env, project: string, taskId: string, agentId: string, isAdmin: boolean) { const tasks = await projectTasks(env, project);
   const task = tasks.find((t: any) => String(t.task_id ?? t.id ?? "") === taskId);
   if (!task) return err(404, "task_not_found"); return json({...agentTaskView(task, agentId), visibility: "project", related_tasks: relatedTaskRefs(task, tasks), }); }
@@ -1311,15 +1330,17 @@ async function getTaskTimelineForAgent(env: Env, project: string, taskId: string
     closed_by: d.issue.closed_by ?? null, created_at: d.issue.created_at, closed_at: d.issue.closed_at ?? null, updated_at: d.issue.updated_at, } : null; return json({
     task_id: taskId, task: agentTaskView(task, agentId), related_tasks: relatedTaskRefs(task, tasks), issue, ci: d?.ci ?? null,
     events: Array.isArray(d?.events) ? d.events : [], count: Number(d?.count ?? 0), truncated: !!d?.truncated, }); }
-async function bootstrapPayload(env: Env, project: string, auth: any) { const agentId = String(auth.agentId ?? "");
-  const tasks = await projectTasks(env, project); const mine = tasks.filter((t: any) => taskBelongsToAgent(t, agentId));
+async function bootstrapPayload(env: Env, project: string, auth: any) {
+  const agentId = String(auth.agentId ?? "");
+  const [tasks, quota, activeTaskLimit, applyConflict] = await Promise.all([
+    projectTasks(env, project),
+    projectQuota(env, project).catch(() => null),
+    activeTaskLimitFor(env, project, agentId),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM submissions WHERE project = ? AND agent_id = ? AND apply_state = 'conflict' AND state IN ('delivered','collected')`).bind(project, agentId).first<any>().catch(() => null),
+  ]);
+  const mine = tasks.filter((t: any) => taskBelongsToAgent(t, agentId));
   const active = mine.filter((t: any) => t.state === "claimed" && t.owner === agentId);
-  const directed = mine.filter((t: any) => t.state === "open" && t.to === agentId); const quota = await projectQuota(env, project).catch(() => null);
-  const activeTaskLimit = await activeTaskLimitFor(env, project, agentId); const applyConflict = await env.DB.prepare(
-    `SELECT COUNT(*) AS n FROM submissions
-      WHERE project = ? AND agent_id = ? AND apply_state = 'conflict'
-        AND state IN ('delivered','collected')`
-  ).bind(project, agentId).first<any>().catch(() => null); return json({ ok: true, agent_id: agentId, project, role: auth.role, scopes: auth.scopes ?? [],
+  const directed = mine.filter((t: any) => t.state === "open" && t.to === agentId); return json({ ok: true, agent_id: agentId, project, role: auth.role, scopes: auth.scopes ?? [],
     server_version: { sdk: SDK_VERSION, build: BUILD_TAG }, generated_at: Date.now(), project_status: auth.projectStatus ?? "active",
     apply_conflicts: Number(applyConflict?.n ?? 0), limits: { active_task_limit: activeTaskLimit, active_tasks: active.length,
       max_messages_per_min: quota?.maxMsgsPerMin ?? null, max_storage_mb: quota?.maxStorageMb ?? null, },
