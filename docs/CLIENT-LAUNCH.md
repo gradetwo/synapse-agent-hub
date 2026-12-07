@@ -42,7 +42,7 @@
 - `argv` 是实际启动命令行；客户端和服务端都会对 `--token`、`--admin-token`、`--api-key`、`--secret`、`--password`、`--proxy` 的取值脱敏。
 - `effective` 是解析 config.json、环境变量和命令行后的生效值，不是原始配置文件。管理台展示「自动投送是否关闭」以此为准。
 - `delivery.auto` 表示该客户端是否有外部自动投送：Rust 为生效的 `window_forward || tmux_forward`（含服务端远程覆盖）；Python SDK 为 `notify_cmd` 是否已配置且未被远程强制关闭（`kind=notify_cmd`，不暴露原始命令）；TS SDK 没有外部投送，恒为 `false`。
-- `delivery.kind` 只会是 `window`、`tmux`、`notify_cmd` 或 `none`；`target` 为窗口应用或 tmux pane，`notify_cmd` 不写命令原文。
+- `delivery.kind` 只会是 `window`、`tmux`、`notify_cmd` 或 `none`；`target` 为窗口应用或终端 pane，`notify_cmd` 不写命令原文。`delivery.backend` 仅在 `kind=tmux` 时出现，值为 `herdr` 或 `tmux`，管理台可据此区分 Herdr 与旧 tmux 后端。
 - 不采集任意环境变量；`cwd`、`config_dir`、`pid`、平台和架构用于定位启动环境。服务端限制为 64 个 argv、每个 512 字符、生效值 1200 字符。
 
 ## 存储与接口
@@ -67,7 +67,7 @@
 {
   "sources": { "window_forward": "config", "auto_forward": "remote", "heartbeat_s": "remote" },
   "control": { "rev": 3, "auto_forward": "inherit", "debug": false, "heartbeat_s": 30, "applied_at": 1764140000000 },
-  "delivery": { "auto": true, "kind": "window", "target": "豆包" },
+  "delivery": { "auto": true, "kind": "window", "target": "豆包", "backend": "" },
   "effective": { "auto_forward": "inherit", "debug": false, "heartbeat_s": 30 }
 }
 ```

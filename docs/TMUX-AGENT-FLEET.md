@@ -1,5 +1,7 @@
 # tmux 多 agent 一键拉起
 
+> Herdr 用户：单 agent 投递已支持（见 [TMUX-BRIDGE.md](./TMUX-BRIDGE.md) 第 0 节）；本 fleet 脚本仍是 tmux 实现，尚未提供 `herdr-agent-fleet.sh`。
+
 脚本：`scripts/tmux-agent-fleet.sh`
 
 用途：在同一个 Linux 用户、同一个 tmux server 下，批量创建多个隔离的

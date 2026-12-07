@@ -231,6 +231,7 @@ components:
             auto: { type: boolean, description: 是否开启外部自动投送（窗口 / tmux / notify） }
             kind: { type: string, enum: [window, tmux, notify_cmd, none] }
             target: { type: [string, 'null'] }
+            backend: { type: [string, 'null'], enum: [herdr, tmux, null], description: kind=tmux 时的终端后端；旧客户端为 null }
             window_forward: { type: boolean }
             tmux_forward: { type: boolean }
             tmux_verify: { type: boolean }

@@ -2301,7 +2301,8 @@ function renderClientLaunch(client, available, fallbackSummary) { const box = $(
   const summary = fallbackSummary || (client && client.launch_summary) || null;
   if (!launch) { const auto = summary ? summary.auto === true : null; const badge = auto === true ? `<span class="launchBadge on">消息自动投送：开启</span>`
       : auto === false ? `<span class="launchBadge off">消息自动投送：关闭</span>` : `<span class="launchBadge unknown">启动参数未上报</span>`;
-    const kind = summary && summary.kind && summary.kind !== "none" ? ` · ${txt(LAUNCH_KIND_LABELS[summary.kind] || summary.kind)}` : "";
+    const summaryKind = summary && summary.kind ? String(summary.kind) : ""; const summaryLabel = summaryKind === "tmux" && summary.backend === "herdr" ? "Herdr 注入" : (LAUNCH_KIND_LABELS[summaryKind] || summaryKind);
+    const kind = summary && summary.kind && summary.kind !== "none" ? ` · ${txt(summaryLabel)}` : "";
     _setHtml(box, `<div class="launchTop"><div class="cap">客户端启动</div>${badge}</div>
       <div class="scopeHint">${summary
         ? `名册摘要${kind}；完整启动参数未上报，升级并重启客户端后自动采集。`
@@ -2310,7 +2311,7 @@ function renderClientLaunch(client, available, fallbackSummary) { const box = $(
   const delivery = launch.delivery && typeof launch.delivery === "object" ? launch.delivery : {};
   const effective = launch.effective && typeof launch.effective === "object" ? launch.effective : {}; const auto = delivery.auto === true;
   const kind = String(delivery.kind || "none"); const target = delivery.target || effective.window_app || effective.tmux_target || "";
-  const deliveryLabel = LAUNCH_KIND_LABELS[kind] || kind; const autoText = auto ? `开启 · ${deliveryLabel}` : "关闭"; const targetText = auto ? (target || "—")
+  const deliveryLabel = (kind === "tmux" && delivery.backend === "herdr") ? "Herdr 注入" : (LAUNCH_KIND_LABELS[kind] || kind); const autoText = auto ? `开启 · ${deliveryLabel}` : "关闭"; const targetText = auto ? (target || "—")
     : target ? `未启用（配置：${target}）` : "未启用"; const started = hasNum(launch.started_at) ? new Date(Number(launch.started_at)).toLocaleString() : "—";
   const lastAt = hasNum(launch.received_at) ? Number(launch.received_at) : hasNum(client.last_hb_ms) ? Number(client.last_hb_ms) : null;
   const platform = [launch.platform, launch.arch].filter(Boolean).join(" / ") || "—";

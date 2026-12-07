@@ -8,6 +8,8 @@ use std::sync::mpsc;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, AtomicUsize, Ordering};
 mod profile;
 mod winmsg;
+mod herdr;
+mod terminal;
 mod tmux;
 mod localbus;
 mod ops;
@@ -137,7 +139,7 @@ fn resolve_target(app: &str, title: &str, default_app: &str) -> Result<winmsg::W
     if !env_app.is_empty() { return winmsg::find_app_window(&env_app); }
     Err("未指定目标窗口：请用 --app <应用名>（如 豆包），或先运行 win-config --app 豆包 设置默认目标".into()) }
 fn command_requires_project(cmd: &str) -> bool { !matches!(cmd, "autostart" | "service" | "disk" | "disk-clean" | "restore" | "restore-config" |
-        "retry-reset" | "upgrade" | "tmux-config" | "tui-config" | "tmux-list" | "tmux-send" | "win-config" | "win-list" | "win-raise" | "uia-dump" | "win-probe" | "uia-text" |
+        "retry-reset" | "upgrade" | "tmux-config" | "tui-config" | "herdr-config" | "tmux-list" | "herdr-list" | "tmux-send" | "herdr-send" | "win-config" | "win-list" | "win-raise" | "uia-dump" | "win-probe" | "uia-text" |
         "win-send" | "win-read" | "bus-serve" | "bus-send") }
 impl Cfg {
     fn surface_forward(&self) -> bool { effective_surface_forward(self) }
@@ -184,7 +186,13 @@ fn parse_cli_argv(argv: Vec<String>) -> (String, HashMap<String, String>) { let 
             .or_else(|| map.get("window-conversation").cloned()).or_else(|| saved["window_conversation"].as_str().map(|s| s.to_string())).or_else(|| std::env::var("SYNAPSE_WINDOW_CONVERSATION").ok())
             .filter(|s| !s.trim().is_empty()).unwrap_or_default(); let window_forward = map.get("window").map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .or_else(|| saved["window_forward"].as_bool()).or_else(|| std::env::var("SYNAPSE_WINDOW_FORWARD").ok().map(|v| v == "1" || v.eq_ignore_ascii_case("true"))).unwrap_or(false);
-        let tmux_arg = map.get("tmux").cloned().or_else(|| map.get("tmux-target").cloned()); let tmux_target = match tmux_arg.as_deref() {
+        let backend_arg = map.get("backend").cloned().or_else(|| map.get("terminal-backend").cloned());
+        if cmd == "herdr-config" || cmd == "herdr-list" || cmd == "herdr-send" { terminal::set_backend_override("herdr"); }
+        else if cmd == "tmux-config" || cmd == "tmux-list" || cmd == "tmux-send" { terminal::set_backend_override("tmux"); }
+        else if map.contains_key("herdr") { terminal::set_backend_override("herdr"); }
+        else if map.contains_key("tmux") { terminal::set_backend_override("tmux"); }
+        else if let Some(v) = backend_arg.as_deref() { terminal::set_backend_override(v); }
+        let tmux_arg = map.get("tmux").cloned().or_else(|| map.get("herdr").cloned()).or_else(|| map.get("tmux-target").cloned()); let tmux_target = match tmux_arg.as_deref() {
             Some(v) if !v.is_empty() && !cfg_truthy(v) && !cfg_falsey(v) => v.to_string(), _ => std::env::var("SYNAPSE_TMUX_TARGET").ok().filter(|s| !s.is_empty())
                 .or_else(|| saved["tmux_target"].as_str().map(|s| s.to_string())).unwrap_or_default(), }; let tmux_forward = match tmux_arg.as_deref() {
             Some(v) if cfg_truthy(v) => true, Some(v) if cfg_falsey(v) => false, Some(v) if !v.is_empty() => true,
@@ -598,13 +606,14 @@ fn flatten_hub_message(text: &str) -> String { text.lines().map(str::trim).filte
 fn forward_to_tmux_impl(cfg: &Cfg, m: &Value) -> bool { if surface_was_delivered(m) { return true; }
     if !effective_surfaces(cfg).1 || is_surface_noise(cfg, m) { return true; }
     let Some(raw) = format_hub_message(m) else { return true; }; let text = flatten_hub_message(&raw); let seq = seq_of(m).unwrap_or(0);
-    if cfg.tmux_target.trim().is_empty() { eprintln!("[tmux] seq={seq} 未配置 tmux_target，保留 WAL 且不 ACK"); return false; }
-    let marker = format!("[Synapse #{seq}]"); let delivered = if cfg.tmux_verify { tmux::deliver(&cfg.tmux_target, &text, &marker, true) } else {
-        tmux::deliver_no_verify(&cfg.tmux_target, &text, true) };
-    match delivered { Ok(true) => { let pane = tmux::resolve_pane(&cfg.tmux_target).map(|p| format!("{} ({})", p.pane_id, p.command))
-                .unwrap_or_else(|_| cfg.tmux_target.clone()); let mode = if cfg.tmux_verify { "" } else { "（无标记验证）" }; eprintln!("[tmux] seq={seq} 已注入 {pane} 并回车{mode}"); true }
-        Ok(false) => { eprintln!("[tmux] seq={seq} pane 中未读到标记，保留 WAL 且不 ACK"); false }
-        Err(e) => { eprintln!("[tmux] seq={seq} 投递失败，保留 WAL 且不 ACK：{e}"); false } } }
+    if cfg.tmux_target.trim().is_empty() { eprintln!("[terminal] seq={seq} 未配置 tmux_target/terminal_target，保留 WAL 且不 ACK"); return false; }
+    let marker = format!("[Synapse #{seq}]"); let backend = terminal::backend_label(&cfg.tmux_target);
+    let delivered = if cfg.tmux_verify { terminal::deliver(&cfg.tmux_target, &text, &marker, true) } else {
+        terminal::deliver_no_verify(&cfg.tmux_target, &text, true) };
+    match delivered { Ok(true) => { let pane = terminal::resolve_pane(&cfg.tmux_target).map(|p| format!("{} ({})", p.pane_id, p.command))
+                .unwrap_or_else(|_| cfg.tmux_target.clone()); let mode = if cfg.tmux_verify { "" } else { "（无标记验证）" }; eprintln!("[{backend}] seq={seq} 已注入 {pane} 并回车{mode}"); true }
+        Ok(false) => { eprintln!("[{backend}] seq={seq} pane 中未读到标记，保留 WAL 且不 ACK"); false }
+        Err(e) => { eprintln!("[{backend}] seq={seq} 投递失败，保留 WAL 且不 ACK：{e}"); false } } }
 fn forward_to_surface_impl(cfg: &Cfg, m: &Value) -> bool { let (window, tmux) = effective_surfaces(cfg);
     if !window && !tmux { return true; }
     delivery_attempt(); let ok = if tmux { forward_to_tmux_impl(cfg, m) } else { forward_to_window_impl(cfg, m) };
@@ -716,7 +725,7 @@ fn write_ws_state(dir: &PathBuf, connected: bool, queue: usize, last_msg_ms: u64
         "last_msg_ms": last_msg_ms, "queue": queue, "unacked": unacked, "pid": std::process::id(), })); }
 fn main() { let argv: Vec<String> = std::env::args().collect();
     if argv.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
-        println!("synapse-agent {}\n\n基础用法:\n  synapse-agent init --endpoint <url> --project <p> --token <t> [--agent <id>] [--force 1]\n  synapse-agent run  [--exec \"cmd\"] [--event-cmd \"cmd\"] [--window 1 | --tmux <target|1|0>] [--proxy <url>|off]\n        --window 1：Windows 收件后先切到 window_conversation 会话再注入 window_app 窗口，UIA/剪贴板验证成功才 ACK。\n        --conversation <标题>：临时指定目标会话标题（特殊标记）；默认用 config.json 的 window_conversation。\n        --tmux <target|1|0>：Linux/macOS 收件后注入 tmux pane（如 %3 或 agent:0.0），看到 [Synapse #seq] 才 ACK；\n                          --tmux 1 使用 tmux-config 保存的目标，--tmux 0 关闭本次投递。\n        代理：默认先探测直连，直连不可用才使用 HTTPS_PROXY/ALL_PROXY 环境代理；--proxy <url> 强制代理，--proxy off 强制直连；NO_PROXY 命中直连。\n  synapse-agent enroll --endpoint <url> --project <p> [--agent <id>] [--wait 120]
+        println!("synapse-agent {}\n\n基础用法:\n  synapse-agent init --endpoint <url> --project <p> --token <t> [--agent <id>] [--force 1]\n  synapse-agent run  [--exec \"cmd\"] [--event-cmd \"cmd\"] [--window 1 | --tmux <target|1|0> | --herdr <target|1|0>] [--proxy <url>|off]\n        --window 1：Windows 收件后先切到 window_conversation 会话再注入 window_app 窗口，UIA/剪贴板验证成功才 ACK。\n        --conversation <标题>：临时指定目标会话标题（特殊标记）；默认用 config.json 的 window_conversation。\n        --tmux/--herdr <target|1|0>：Linux/macOS 收件后注入终端 pane；Herdr 用 w1:p1，tmux 用 %3 或 agent:0.0，看到 [Synapse #seq] 才 ACK；\n                          --herdr 1 使用 herdr-config 保存的目标；--tmux 1 / --herdr 0 分别启用/关闭本次投递。\n        代理：默认先探测直连，直连不可用才使用 HTTPS_PROXY/ALL_PROXY 环境代理；--proxy <url> 强制代理，--proxy off 强制直连；NO_PROXY 命中直连。\n  synapse-agent enroll --endpoint <url> --project <p> [--agent <id>] [--wait 120]
         零手工接入：本地生成 token → POST /p/enroll（项目 auto_enroll=1 时立即签发）→ 写 600 配置。
         人工审批项目会等到批准或超时；输出里 token 只出现一次。
   synapse-agent autostart --action enable|disable|status
@@ -725,14 +734,14 @@ fn main() { let argv: Vec<String> = std::env::args().collect();
                      [--min-free-gb N] [--recycle 1] [--dry-run 1]
         查容量 / 按阈值清缓存 / 强制清空所有磁盘回收站；只动临时目录、用户缓存、回收站。
   synapse-agent status | whoami | restore [--backup <file>]\n        status 的 surface_retry 字段显示投递退避/停住现场；retry_halted 非空说明有消息等人工恢复。\n  synapse-agent retry-reset [--seq <n>]\n        清除投递失败的重试账（退避/停住）；WAL 不动，下轮 run 会重新尝试。\n  synapse-agent wait | peek | profile | subs [--mine] | sub-withdraw --submission <id> | get\n  synapse-agent agents | send | broadcast                  # 需 admin token\n  synapse-agent issue --title <t> [--body <s>|--body-file <path>] [--priority low|normal|high|urgent] [--labels <s>] [--self]\n        --self：上报的同时转成 reporter 自己的任务；也可稍后用 issue-take --issue <id> 转换。\n  synapse-agent issue-take --issue <id>                      # reporter 把本人 open Issue 转成自己的任务\n  synapse-agent issues [--status open|closed|merged] [--limit N]  # 需 admin token
-  synapse-agent upgrade [--apply 1] [--platform <tag>]   # 按当前平台选包；默认只检查；升级后首次 run 自动刷新 /ver → /capabilities → /skill\n  自动升级（run/ws）：启动时检查 /sdk/manifest；同版本按 sha256 识别新构建；升级后用原 config-dir 和原参数重启。SYNAPSE_NO_AUTO_UPGRADE=1 关闭。\n  init 覆盖已有 config.json 时先写 config.json.bak-<时间>（600）；文档模板值直接拒绝；换 token 需 --force 1。\n\n单机多身份（同一用户同时跑两个 synapse-agent 身份）:\n  所有子命令都可用 --config-dir <路径> 指定状态目录（config.json / cursor.json / run.lock /\n  run.state.json / 本机总线套接字都在该目录下）；也可用环境变量 SYNAPSE_AGENT_DIR 指定。\n  优先级：--config-dir > SYNAPSE_AGENT_DIR > 缺省 ~/.synapse-agent。\n  例：synapse-agent init --config-dir ~/.synapse-agent-2 --endpoint <url> --project <p> --token <t> --agent <id2>\n      synapse-agent run  --config-dir ~/.synapse-agent-2\n  不传覆盖时行为与旧版完全一致；不同目录的实例互不影响，同目录仍只允许一个 run 常驻。\n\n交付（upload/submit 已补齐，deliver 为回合制 agent 一次调用完成）:\n  synapse-agent upload --file <path>                       # 直传 R2，输出 ref\n  synapse-agent submit --kind patch --title <t> --ref <sha>[:<name>] [--ref ...] \\\n                        [--base-sha <sha>] [--repo <owner/repo>] [--checks <json字符串>] [--notes <s>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent deliver --file <path> --kind patch --title <t> [--base-sha <sha>] [--repo <owner/repo>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 0|1]\n        deliver 默认 --next 1：交付成功自动 release 当前任务并领下一件；--next 0 走旧式两步。\n  synapse-agent task-release --task <id> --state done|open|blocked [--reason <s>] [--unblock-when <s>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent task-fail --task <id> --error <s> [--retryable 0|1] [--next 1] [--report-text <s>|--report-file <path>]\n\nLinux/macOS tmux 投递（TUI）:\n  synapse-agent tmux-config --target <session:window.pane>  ★设置默认 pane 并开启（如 %3 或 agent:0.0）\n        tmux-config [--show|--clear] 查看/清除；tmux-config --enable 0 只关开关。\n        tmux-config --verify 0 关闭标记验证：alternate-screen TUI（CodeBuddy/Claude）不回显注入文字，\n                           用 0 改为注入即 ACK，避免标记读不到导致 WAL 每 5 秒重投、同一条消息反复粘贴。\n        也可用环境变量 SYNAPSE_TMUX_TARGET / SYNAPSE_TMUX_FORWARD=1 / SYNAPSE_TMUX_VERIFY=0 临时覆盖。\n  synapse-agent tmux-list                                     # 列出所有 pane，找 TUI 目标\n  synapse-agent tmux-send --target <...> (--text <文字>|--file <文件>|--stdin) [--enter 1] [--verify 1]\n        向 pane 注入文字并回车；--verify 1 用正文里的 [Synapse #seq] 标记验证。\n  synapse-agent run --tmux <target|1|0>                       # 收件后注入配置的 TUI pane，成功才 ACK\n\n本地窗口桥（Windows）:\n  synapse-agent win-config --app <应用名> --conversation <特殊标题标记>\n        ★设置默认目标与会话，写入 config.json（如 win-config --app 豆包 --conversation “◆dou-win-133”）\n        win-config [--show|--clear] 查看/清除默认目标与会话。设置后 win-send/win-read/bridge/run --window 1 自动使用。\n        也可用环境变量 SYNAPSE_WINDOW_APP / SYNAPSE_WINDOW_CONVERSATION 临时覆盖。\n  synapse-agent win-list [--app <应用名>] [--match <标题子串>]\n  synapse-agent uia-dump [--app <应用名>]    # 输出 UIA 控件树，用于排查 composer/输入框定位\n        发现窗口。--app 豆包 会按进程名自动找到豆包窗口（推荐，无需手输标题）。\n  synapse-agent win-send (--app <应用名> | --title <子串>) (--text <文字> | --file <UTF-8文件> | --stdin) [--enter 1] [--verify 1] [--method click|paste|copy|both]\n        向目标窗口发送文字。--app 时自动发现进程与窗口；默认 click=点击输入框再粘贴（对 Electron 豆包最稳，支持中文）。\n        ★发代码 / patch 请用 --file <文件> 或 --stdin（type p.patch | ... --stdin）：整段读 UTF-8，绕开命令行 32767 字符上限与转义。\n        --text / --file / --stdin 三选一（同时给时按此优先级取非空）。\n  synapse-agent win-probe (--app <应用名> | --title <子串>)\n        只读体检：输出会话标题、顶部横幅匹配、侧栏候选、composer 焦点/矩形/长度；不点击、不粘贴。\n  synapse-agent win-raise (--app <应用名> | --title <子串>)\n        只把目标窗口切到前台（不注入文字）：验证前台锁、窗口被遮挡时先抬到最前再投递。\n  synapse-agent win-read (--app <应用名> | --title <子串>) [--diff] [--no-restore]\n        读取目标窗口文本；--diff 输出相对上次的新增行（用于提取“新消息”）。\n  synapse-agent win-bridge --title <子串> --mode in|out [--name <管道名>]\n        把窗口对接到本机消息总线：in=窗口新消息读入总线；out=总线消息写入窗口。\n\n本机消息总线:\n  synapse-agent bus-serve [--name <管道名>]\n        常驻监听命名管道，逐条打印收到的 JSON Lines 消息（供配置程序/agent 读取）。\n  synapse-agent bus-send (--text <文字> | --file <UTF-8文件> | --stdin) [--dir in|out] [--topic <t>] [--sender <s>] [--name <管道名>]\n        向本机消息总线投递一条消息。发长文本同样推荐 --file / --stdin。\n  synapse-agent bridge --title <子串> [--name <管道名>] [--poll 3] [--hub 1|0]\n        一站式桥接：窗口↔总线↔Hub（需已 init）。--hub 1 时窗口新消息会 publish 到 Hub。", env!("CARGO_PKG_VERSION"));
+  synapse-agent upgrade [--apply 1] [--platform <tag>]   # 按当前平台选包；默认只检查；升级后首次 run 自动刷新 /ver → /capabilities → /skill\n  自动升级（run/ws）：启动时检查 /sdk/manifest；同版本按 sha256 识别新构建；升级后用原 config-dir 和原参数重启。SYNAPSE_NO_AUTO_UPGRADE=1 关闭。\n  init 覆盖已有 config.json 时先写 config.json.bak-<时间>（600）；文档模板值直接拒绝；换 token 需 --force 1。\n\n单机多身份（同一用户同时跑两个 synapse-agent 身份）:\n  所有子命令都可用 --config-dir <路径> 指定状态目录（config.json / cursor.json / run.lock /\n  run.state.json / 本机总线套接字都在该目录下）；也可用环境变量 SYNAPSE_AGENT_DIR 指定。\n  优先级：--config-dir > SYNAPSE_AGENT_DIR > 缺省 ~/.synapse-agent。\n  例：synapse-agent init --config-dir ~/.synapse-agent-2 --endpoint <url> --project <p> --token <t> --agent <id2>\n      synapse-agent run  --config-dir ~/.synapse-agent-2\n  不传覆盖时行为与旧版完全一致；不同目录的实例互不影响，同目录仍只允许一个 run 常驻。\n\n交付（upload/submit 已补齐，deliver 为回合制 agent 一次调用完成）:\n  synapse-agent upload --file <path>                       # 直传 R2，输出 ref\n  synapse-agent submit --kind patch --title <t> --ref <sha>[:<name>] [--ref ...] \\\n                        [--base-sha <sha>] [--repo <owner/repo>] [--checks <json字符串>] [--notes <s>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent deliver --file <path> --kind patch --title <t> [--base-sha <sha>] [--repo <owner/repo>] [--task <id>] [--report-text <s>|--report-file <path>] [--next 0|1]\n        deliver 默认 --next 1：交付成功自动 release 当前任务并领下一件；--next 0 走旧式两步。\n  synapse-agent task-release --task <id> --state done|open|blocked [--reason <s>] [--unblock-when <s>] [--report-text <s>|--report-file <path>] [--next 1]\n  synapse-agent task-fail --task <id> --error <s> [--retryable 0|1] [--next 1] [--report-text <s>|--report-file <path>]\n\nLinux/macOS 终端投递（Herdr 优先，tmux 兼容）:\n  synapse-agent herdr-config --target <w1:p1>  ★设置 Herdr pane 并开启；tmux-config --target <session:window.pane>（如 %3 或 agent:0.0）保留兼容\n        herdr-config / tmux-config [--show|--clear] 查看/清除；--enable 0 只关开关。\n        herdr-config --verify 0 关闭标记验证：alternate-screen TUI（CodeBuddy/Claude）不回显注入文字，\n                           用 0 改为注入即 ACK，避免标记读不到导致 WAL 每 5 秒重投、同一条消息反复粘贴。\n        也可用环境变量 SYNAPSE_TERMINAL_BACKEND=herdr|tmux、SYNAPSE_TMUX_TARGET / SYNAPSE_TMUX_FORWARD=1 / SYNAPSE_TMUX_VERIFY=0 临时覆盖。\n  synapse-agent herdr-list / tmux-list                         # 列出当前后端所有 pane，找 TUI 目标\n  synapse-agent herdr-send / tmux-send --target <...> (--text <文字>|--file <文件>|--stdin) [--enter 1] [--verify 1]\n        向 pane 注入文字并回车；--verify 1 用正文里的 [Synapse #seq] 标记验证。\n  synapse-agent run --herdr <target|1|0>                       # 收件后注入配置的 TUI pane，成功才 ACK\n\n本地窗口桥（Windows）:\n  synapse-agent win-config --app <应用名> --conversation <特殊标题标记>\n        ★设置默认目标与会话，写入 config.json（如 win-config --app 豆包 --conversation “◆dou-win-133”）\n        win-config [--show|--clear] 查看/清除默认目标与会话。设置后 win-send/win-read/bridge/run --window 1 自动使用。\n        也可用环境变量 SYNAPSE_WINDOW_APP / SYNAPSE_WINDOW_CONVERSATION 临时覆盖。\n  synapse-agent win-list [--app <应用名>] [--match <标题子串>]\n  synapse-agent uia-dump [--app <应用名>]    # 输出 UIA 控件树，用于排查 composer/输入框定位\n        发现窗口。--app 豆包 会按进程名自动找到豆包窗口（推荐，无需手输标题）。\n  synapse-agent win-send (--app <应用名> | --title <子串>) (--text <文字> | --file <UTF-8文件> | --stdin) [--enter 1] [--verify 1] [--method click|paste|copy|both]\n        向目标窗口发送文字。--app 时自动发现进程与窗口；默认 click=点击输入框再粘贴（对 Electron 豆包最稳，支持中文）。\n        ★发代码 / patch 请用 --file <文件> 或 --stdin（type p.patch | ... --stdin）：整段读 UTF-8，绕开命令行 32767 字符上限与转义。\n        --text / --file / --stdin 三选一（同时给时按此优先级取非空）。\n  synapse-agent win-probe (--app <应用名> | --title <子串>)\n        只读体检：输出会话标题、顶部横幅匹配、侧栏候选、composer 焦点/矩形/长度；不点击、不粘贴。\n  synapse-agent win-raise (--app <应用名> | --title <子串>)\n        只把目标窗口切到前台（不注入文字）：验证前台锁、窗口被遮挡时先抬到最前再投递。\n  synapse-agent win-read (--app <应用名> | --title <子串>) [--diff] [--no-restore]\n        读取目标窗口文本；--diff 输出相对上次的新增行（用于提取“新消息”）。\n  synapse-agent win-bridge --title <子串> --mode in|out [--name <管道名>]\n        把窗口对接到本机消息总线：in=窗口新消息读入总线；out=总线消息写入窗口。\n\n本机消息总线:\n  synapse-agent bus-serve [--name <管道名>]\n        常驻监听命名管道，逐条打印收到的 JSON Lines 消息（供配置程序/agent 读取）。\n  synapse-agent bus-send (--text <文字> | --file <UTF-8文件> | --stdin) [--dir in|out] [--topic <t>] [--sender <s>] [--name <管道名>]\n        向本机消息总线投递一条消息。发长文本同样推荐 --file / --stdin。\n  synapse-agent bridge --title <子串> [--name <管道名>] [--poll 3] [--hub 1|0]\n        一站式桥接：窗口↔总线↔Hub（需已 init）。--hub 1 时窗口新消息会 publish 到 Hub。", env!("CARGO_PKG_VERSION"));
         return; }
     if argv.iter().any(|a| a == "--version" || a == "-V") { println!("{}", env!("CARGO_PKG_VERSION")); return; }
     let cfg = Cfg::from_args();
     if cfg.project.trim().is_empty() && command_requires_project(&cfg.cmd) { eprintln!("✗ 缺少 project：请用 --project <name>、环境变量 SYNAPSE_PROJECT，或先运行 init 写入 config.json；不会静默使用默认项目"); std::process::exit(2); }
     load_error_outbox(&cfg.dir); { std::panic::set_hook(Box::new(|info| { record_client_error("panic", info.to_string(), Some("rust panic hook".into())); })); }
-    if matches!(cfg.cmd.as_str(), "run" | "ws") { if cfg.window_forward && cfg.tmux_forward { eprintln!("window_forward 与 tmux_forward 不能同时开启；Linux/macOS 用 --tmux <target>，Windows 用 --window 1"); std::process::exit(2); }
-        if cfg.tmux_forward && cfg.tmux_target.trim().is_empty() { eprintln!("tmux_forward 已开启但未配置 tmux_target：请用 --tmux <target> 或先运行 tmux-config --target <session:window.pane>"); std::process::exit(2); } }
+    if matches!(cfg.cmd.as_str(), "run" | "ws") { if cfg.window_forward && cfg.tmux_forward { eprintln!("window_forward 与 tmux_forward 不能同时开启；Linux/macOS 用 --herdr <target> 或 --tmux <target>，Windows 用 --window 1"); std::process::exit(2); }
+        if cfg.tmux_forward && cfg.tmux_target.trim().is_empty() { eprintln!("终端投递已开启但未配置目标：请用 --herdr <w1:p1> / --tmux <target>，或先运行 herdr-config --target <pane> / tmux-config --target <session:window.pane>"); std::process::exit(2); } }
     if !ops::endpoint_secure(&cfg.endpoint) { eprintln!("refuse plaintext http; use https（本地调试可用 localhost/127.0.0.1）"); std::process::exit(2); }
     fs::create_dir_all(&cfg.dir).ok();
     #[cfg(unix)]
@@ -1016,15 +1025,15 @@ fn main() { let argv: Vec<String> = std::env::args().collect();
                                             revision_of.as_deref(), want_next, report) { Ok(v) => v, Err(e) => { eprintln!("deliver/submit 失败（文件已上传）：{e}"); std::process::exit(1); } };
             if want_next { apply_next_response(&cfg, &sub, task.as_deref().unwrap_or("")); }
             println!("{}", serde_json::to_string(&deliver_output(&uploaded, &sub)).unwrap_or_default()); return; }
-        "tmux-config" | "tui-config" => { let cfg_path = cfg.dir.join("config.json"); let mut saved: Value = fs::read_to_string(&cfg_path)
+        "tmux-config" | "tui-config" | "herdr-config" => { let cfg_path = cfg.dir.join("config.json"); let mut saved: Value = fs::read_to_string(&cfg_path)
                 .ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({})); let target = args_map.get("target").cloned()
-                .or_else(|| args_map.get("tmux").cloned()); let enable = args_map.get("enable").map(|v| cfg_truthy(v));
+                .or_else(|| args_map.get("tmux").cloned()).or_else(|| args_map.get("herdr").cloned()); let enable = args_map.get("enable").map(|v| cfg_truthy(v));
             let verify = args_map.get("verify").map(|v| cfg_truthy(v));
             if let Some(v) = verify { saved["tmux_verify"] = json!(v);
                 if let Err(e) = write_private_json(&cfg_path, &saved) { eprintln!("{e}"); std::process::exit(1); }
                 println!("{}", json!({ "ok": true, "op": "tmux-config-verify", "tmux_verify": v, "note": "alternate-screen TUI（CodeBuddy/Claude）用 0：注入即 ACK，避免标记读不到导致重投风暴", "config": cfg_path.to_string_lossy() }));
                 return; }
-            if let Some(t) = target { if t.trim().is_empty() { eprintln!("tmux-config 的 target 不能为空"); std::process::exit(2); }
+            if let Some(t) = target { if t.trim().is_empty() { eprintln!("终端配置的 target 不能为空"); std::process::exit(2); }
                 saved["tmux_target"] = json!(t); saved["tmux_forward"] = json!(enable.unwrap_or(true));
                 if let Err(e) = write_private_json(&cfg_path, &saved) { eprintln!("{e}"); std::process::exit(1); }
                 println!("{}", json!({ "ok": true, "op": "tmux-config-set", "tmux_target": t, "tmux_forward": saved["tmux_forward"], "config": cfg_path.to_string_lossy()
@@ -1038,22 +1047,22 @@ fn main() { let argv: Vec<String> = std::env::args().collect();
                     "tmux_verify": saved["tmux_verify"].as_bool().unwrap_or(true), "from_env_target": std::env::var("SYNAPSE_TMUX_TARGET").unwrap_or_default(),
                     "from_env_forward": std::env::var("SYNAPSE_TMUX_FORWARD").unwrap_or_default(), "config": cfg_path.to_string_lossy() })); }
             return; }
-        "tmux-list" => { match tmux::list_panes() { Ok(panes) => { let arr: Vec<Value> = panes.iter().map(|p| json!({ "target": p.target, "pane_id": p.pane_id,
-                        "command": p.command, "path": p.path })).collect(); println!("{}", serde_json::to_string_pretty(&json!({
+        "tmux-list" | "herdr-list" => { match terminal::list_panes() { Ok(panes) => { let arr: Vec<Value> = panes.iter().map(|p| json!({ "target": p.target, "pane_id": p.pane_id,
+                        "command": p.command, "path": p.path, "agent_status": p.status })).collect(); println!("{}", serde_json::to_string_pretty(&json!({
                         "count": arr.len(), "panes": arr })).unwrap_or_default()); }
-                Err(e) => { eprintln!("tmux-list 失败：{e}"); std::process::exit(1); } }
+                Err(e) => { eprintln!("pane 列表失败（{}）：{e}", terminal::backend_label(&cfg.tmux_target)); std::process::exit(1); } }
             return; }
-        "tmux-send" => { let target = args_map.get("target").cloned().or_else(|| args_map.get("tmux").cloned()).unwrap_or_else(|| cfg.tmux_target.clone());
+        "tmux-send" | "herdr-send" => { let target = args_map.get("target").cloned().or_else(|| args_map.get("tmux").cloned()).or_else(|| args_map.get("herdr").cloned()).unwrap_or_else(|| cfg.tmux_target.clone());
             let text = resolve_send_text(&args_map, &flags);
-            if text.is_empty() { eprintln!("tmux-send 需要正文：--text <文字> 或 --file <文件> 或 --stdin；目标用 --target <session:window.pane> 或 tmux-config 设置"); std::process::exit(2); }
+            if text.is_empty() { eprintln!("pane 发送需要正文：--text <文字> 或 --file <文件> 或 --stdin；目标用 --target <pane> 或 herdr-config / tmux-config 设置"); std::process::exit(2); }
             let enter = args_map.get("enter").map(|v| cfg_truthy(v)).unwrap_or(true); let verify = args_map.get("verify").map(|v| cfg_truthy(v)).unwrap_or(false);
-            let pane = match tmux::resolve_pane(&target) { Ok(p) => p, Err(e) => { eprintln!("tmux-send 目标无效：{e}"); std::process::exit(1); } }; let result = if verify {
+            let pane = match terminal::resolve_pane(&target) { Ok(p) => p, Err(e) => { eprintln!("pane 发送目标无效：{e}"); std::process::exit(1); } }; let result = if verify {
                 let marker = message_marker(&text).map(|s| s.to_string()).unwrap_or_else(|| text.lines().next().unwrap_or("").chars().take(80).collect());
-                tmux::deliver(&target, &text, &marker, enter) } else { tmux::send_text(&target, &text, enter).map(|_| true) };
+                terminal::deliver(&target, &text, &marker, enter) } else { terminal::send_text(&target, &text, enter).map(|_| true) };
             match result { Ok(verified) => { println!("{}", serde_json::to_string_pretty(&json!({ "ok": verified, "target": target, "pane_id": pane.pane_id,
                         "command": pane.command, "verified": verified })).unwrap_or_default());
                     if !verified { std::process::exit(1); } }
-                Err(e) => { eprintln!("tmux-send 失败：{e}"); std::process::exit(1); } }
+                Err(e) => { eprintln!("pane 发送失败：{e}"); std::process::exit(1); } }
             return; }
         "win-config" => { let cfg_path = cfg.dir.join("config.json"); let mut saved: Value = fs::read_to_string(&cfg_path)
                 .ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({})); let show = flags.contains("show"); let clear = flags.contains("clear");
@@ -1606,6 +1615,8 @@ fn ws_ticket(cfg: &Cfg, agent: &Agent, base: &str) -> Result<String, String> { l
     v["ticket"].as_str().map(|s| s.to_string()).ok_or_else(|| "ws-ticket 响应里没有 ticket".to_string()) }
 fn surface_kind(cfg: &Cfg) -> &'static str { let (window, tmux) = effective_surfaces(cfg);
     if window { "window" } else if tmux { "tmux" } else { "none" } }
+fn surface_backend(cfg: &Cfg) -> &'static str { let (window, tmux) = effective_surfaces(cfg);
+    if window || !tmux { "" } else { terminal::backend_label(&cfg.tmux_target) } }
 fn surface_target(cfg: &Cfg) -> String { let (window, tmux) = effective_surfaces(cfg);
     if window { cfg.window_app.clone() } else if tmux { cfg.tmux_target.clone() } else { String::new() } }
 fn startup_argv() -> &'static [String] {
@@ -1681,7 +1692,7 @@ fn launch_snapshot(cfg: &Cfg) -> Value { let argv = redacted_argv(startup_argv()
         "heartbeat_s": runtime_heartbeat_s(cfg), "applied_at": REMOTE_APPLIED_MS.load(Ordering::Relaxed), }); json!({ "schema": "synapse.launch.v1", "kind": "rust",
         "version": env!("CARGO_PKG_VERSION"), "started_at": startup_started_ms(), "argv": argv, "cwd": std::env::current_dir().ok().map(|p| p.to_string_lossy().to_string()),
         "config_dir": cfg.dir.to_string_lossy(), "platform": std::env::consts::OS, "arch": std::env::consts::ARCH, "pid": std::process::id(), "sources": sources,
-        "control": control, "delivery": { "auto": window_forward || tmux_forward, "kind": surface_kind(cfg), "target": surface_target(cfg),
+        "control": control, "delivery": { "auto": window_forward || tmux_forward, "kind": surface_kind(cfg), "target": surface_target(cfg), "backend": surface_backend(cfg),
             "window_forward": window_forward, "window_app": cfg.window_app, "window_conversation": cfg.window_conversation, "tmux_forward": tmux_forward, "tmux_target": cfg.tmux_target,
             "tmux_verify": cfg.tmux_verify, }, "effective": { "cmd": cfg.cmd, "role": cfg.role, "agent_id": cfg.agent_id, "project": cfg.project,
             "heartbeat_s": runtime_heartbeat_s(cfg), "config_dir": cfg.dir.to_string_lossy(), "exec": cfg.exec_cmd, "event_cmd": cfg.event_cmd, "window_forward": window_forward,
@@ -1700,7 +1711,7 @@ fn heartbeat_payload(cfg: &Cfg, hb: u64, queue: usize, journal: &Arc<Mutex<Vec<V
     let load = collect_load(); let st = surface.lock().unwrap().clone(); let active = st.active_task.clone(); let launch = launch_snapshot(cfg);
     let launch_hash = launch_digest(&launch); let mut body = json!({"hb": hb, "agent_id": cfg.agent_id,
            "work": {"state": if active.is_some() { "busy" } else { "idle" }, "phase": if active.is_some() { "task" } else { "idle" },
-                     "task_id": active}, "surface": {"kind": surface_kind(cfg), "target": surface_target(cfg), "forward": cfg.surface_forward(),
+                     "task_id": active}, "surface": {"kind": surface_kind(cfg), "backend": surface_backend(cfg), "target": surface_target(cfg), "forward": cfg.surface_forward(),
                         "state": st.state, "active_task_id": st.active_task, "queue": st.queue_len}, "max_parallel_tasks": if surface_kind(cfg) == "none" { 2 } else { 1 },
            "load": load, "env": {"git_head": git_head()}, "sdk_version": env!("CARGO_PKG_VERSION"), "launch_hash": launch_hash,
            "debug": debug_payload(), "errors": errors_payload(), "delivery_health": delivery_health_payload(), "queue": queue, "unacked": journal.lock().unwrap().len()});
@@ -1872,7 +1883,7 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool { let ws_base = base.rep
                 let unacked = journal3.lock().unwrap().len(); let surf = surface4.lock().unwrap().clone(); let launch = launch_snapshot(&cfg4);
                 let launch_hash = launch_digest(&launch); let mut body = json!({"hb": hb, "agent_id": aid,
                                   "work": {"state": ws, "phase": ph, "task_id": surf.active_task.clone()},
-                                  "surface": {"kind": surface_kind(&cfg4), "target": surface_target(&cfg4), "forward": cfg4.surface_forward(),
+                                  "surface": {"kind": surface_kind(&cfg4), "backend": surface_backend(&cfg4), "target": surface_target(&cfg4), "forward": cfg4.surface_forward(),
                                                "state": surf.state, "active_task_id": surf.active_task.clone(), "queue": surf.queue_len},
                                   "max_parallel_tasks": if surface_kind(&cfg4) == "none" { 2 } else { 1 }, "load": collect_load(), "sdk_version": env!("CARGO_PKG_VERSION"),
                                   "launch_hash": launch_hash, "debug": debug_payload(), "errors": errors_payload(), "delivery_health": delivery_health_payload(),
@@ -1954,7 +1965,9 @@ mod tests {
     fn launch_snapshot_reports_delivery_switches() { let dir = scratch("launch-snapshot"); let mut cfg = test_cfg(dir); let off = launch_snapshot(&cfg);
         assert_eq!(off["kind"], "rust"); assert_eq!(off["delivery"]["auto"], false); assert_eq!(off["delivery"]["kind"], "none");
         cfg.window_forward = true; cfg.window_app = "豆包".into(); let on = launch_snapshot(&cfg); assert_eq!(on["delivery"]["auto"], true);
-        assert_eq!(on["delivery"]["kind"], "window"); assert_eq!(on["delivery"]["target"], "豆包"); }
+        assert_eq!(on["delivery"]["kind"], "window"); assert_eq!(on["delivery"]["target"], "豆包");
+        cfg.window_forward = false; cfg.tmux_forward = true; cfg.tmux_target = "w1:p1".into(); let term = launch_snapshot(&cfg);
+        assert_eq!(term["delivery"]["kind"], "tmux"); assert_eq!(term["delivery"]["backend"], "herdr"); }
     #[test]
     fn launch_digest_is_stable_and_changes_with_target() { let dir = scratch("launch-digest"); let mut cfg = test_cfg(dir); cfg.window_forward = true;
         cfg.window_app = "豆包".into(); let a = launch_snapshot(&cfg); let b = launch_snapshot(&cfg); assert_eq!(launch_digest(&a), launch_digest(&b));

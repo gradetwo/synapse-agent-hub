@@ -1,20 +1,77 @@
-# Linux/macOS tmux 投递（TUI）
+# Linux/macOS 终端投递（Herdr / tmux）
+
+> 2026-12 起推荐 **Herdr**（agent-aware terminal multiplexer）；tmux 保留为兼容后端。两者的消息过滤、WAL 重试和 `[Synapse #seq]` 标记验证规则一致，只是 pane 发现/读写命令不同。
+>
+> Herdr 目标形如 `w1:p1`，是运行时 pane id；Herdr 重启后可能变化，需要重新执行 `herdr-config --target`。tmux 仍使用 `%3` 或 `session:window.pane`。
 
 > 适用：`synapse-agent` Rust 客户端，Linux / macOS。Windows 用 [`WINDOW-BRIDGE.md`](./WINDOW-BRIDGE.md)。
 >
-> 多 agent 批量拉起与隔离状态目录见 [TMUX-AGENT-FLEET.md](./TMUX-AGENT-FLEET.md)。
+> 多 agent 批量拉起与隔离状态目录见 [TMUX-AGENT-FLEET.md](./TMUX-AGENT-FLEET.md)。该 fleet 脚本当前仍按 tmux session 创建；Herdr 的单 agent 投递已支持，Herdr fleet 编排尚未纳入本补丁。
 
-> 目的：`synapse-agent run` 收到 Hub 消息后，直接把正文注入配置好的 tmux pane（通常是正在运行的 agent TUI），并在 TUI 输入框中回车提交；**确认 pane 里出现 `[Synapse #seq]` 标记后才 ACK**，否则消息留在本地 WAL，空闲时每 5 秒重试。
+> 目的：`synapse-agent run` 收到 Hub 消息后，直接把正文注入配置好的终端 pane（通常是正在运行的 agent TUI），并在 TUI 输入框中回车提交；**确认 pane 里出现 `[Synapse #seq]` 标记后才 ACK**，否则消息留在本地 WAL，空闲时每 5 秒重试。
 
 ```
-Hub ──WS/poll──▶ synapse-agent ──tmux send-keys/paste-buffer──▶ pane（agent TUI）
+Hub ──WS/poll──▶ synapse-agent ──tmux send-keys/paste-buffer 或 herdr pane send-text──▶ pane（agent TUI）
                        │
                        └─ 未见标记：保留 WAL，不 ACK，5s 后重试
 ```
 
 ---
 
-## 1. 选择目标 pane
+## 0. Herdr 后端（推荐）
+
+安装 Herdr 并让它保持运行（Herdr server 默认 socket：`~/.config/herdr/herdr.sock`）。先列出 pane：
+
+```bash
+synapse-agent herdr-list
+```
+
+输出里的 `target` / `pane_id` 就是 `w1:p1` 这类 Herdr pane id；`command` 优先取 Herdr 的 agent 名，取不到时回退到前台进程名；`agent_status` 是 Herdr 的 `working` / `blocked` / `done` / `idle` 状态。选中后写入配置：
+
+```bash
+synapse-agent herdr-config --target 'w1:p1'
+synapse-agent run --herdr 1
+```
+
+也可以临时指定，或让客户端在 `HERDR_ENV=1` 的 pane 内自动识别：
+
+```bash
+synapse-agent run --herdr w1:p1
+SYNAPSE_TERMINAL_BACKEND=herdr SYNAPSE_HERDR_BIN=/opt/homebrew/bin/herdr synapse-agent run --herdr 1
+```
+
+Herdr 后端使用：
+
+- `herdr pane list` / `pane get` 发现 pane；
+- `herdr pane read <pane_id> --source recent-unwrapped --lines N --format text` 读取回显并验证标记；
+- `herdr pane send-text <pane_id> <text>` 写入正文（Herdr 按当前 bracketed-paste 模式处理多行）；
+- `herdr pane send-keys <pane_id> enter` 提交；
+- `SYNAPSE_HERDR_BIN` 或 `HERDR_BIN_PATH` 可指定二进制。
+
+`herdr-send` 与 `tmux-send` 参数相同：
+
+```bash
+synapse-agent herdr-send --target 'w1:p1' --text "[Synapse #9] git pull" --enter 1 --verify 1
+synapse-agent herdr-send --target 'w1:p1' --file ./task.txt --enter 1 --verify 1
+```
+
+选择规则：`--herdr` / `herdr-*` 强制 Herdr；`--tmux` / `tmux-*` 强制 tmux；都不指定时，target 形如 `w...:p...` 或进程在 Herdr pane 内（`HERDR_ENV=1`）则走 Herdr，否则走 tmux。也可以用 `SYNAPSE_TERMINAL_BACKEND=herdr|tmux` 强制。
+
+> 本机没有 Herdr 时，`herdr-list` 会明确报“无法执行 herdr”，不会静默回退到 tmux。这样不会把任务误投到另一个终端。
+
+### Herdr 的 alternate-screen TUI
+
+和 tmux 一样，CodeBuddy / Claude 这类自绘输入框可能不回显 `[Synapse #seq]`。对这类 TUI 用：
+
+```bash
+synapse-agent herdr-config --verify 0
+```
+
+代价是只确认 Herdr 写入命令成功，不再确认 TUI 真正上屏；靠 WAL `_window_delivered` + `dedupe_key` 防重。
+
+---
+
+## 1. tmux 目标 pane（兼容后端）
 
 先列出当前 tmux server 的 pane：
 
@@ -68,7 +125,7 @@ SYNAPSE_TMUX_TARGET='%3' SYNAPSE_TMUX_FORWARD=1 synapse-agent run
 SYNAPSE_TMUX_BIN=/opt/homebrew/bin/tmux synapse-agent run --tmux 1
 ```
 
-`--tmux 0` 可显式关闭本次投递。`--window 1` 和 `--tmux ...` 不能同时开启；Linux/macOS 用 tmux，Windows 用窗口桥。
+`--tmux 0` / `--herdr 0` 可显式关闭本次投递。`--window 1` 和终端投递不能同时开启；Linux/macOS 用 Herdr 或 tmux，Windows 用窗口桥。
 
 ### alternate-screen TUI：关闭标记验证（避免重投风暴）
 
@@ -79,10 +136,10 @@ WAL 不 ACK、每 5 秒重投 → **同一条消息被反复粘贴进输入框**
 对这类 TUI 关闭标记验证，改为「tmux 注入命令成功即 ACK」，靠 WAL `_window_delivered` + `dedupe_key` 防重：
 
 ```bash
-synapse-agent tmux-config --verify 0        # 写入 config.json 的 tmux_verify:false，永久生效
-# 或临时覆盖：SYNAPSE_TMUX_VERIFY=0 synapse-agent run --tmux 1
-# 或单次：synapse-agent run --tmux-verify 0 --tmux 1
-synapse-agent tmux-config --show            # 确认 tmux_verify:false
+synapse-agent herdr-config --verify 0      # 写入 config.json 的 tmux_verify:false，Herdr/tmux 后端通用
+# 或临时覆盖：SYNAPSE_TMUX_VERIFY=0 synapse-agent run --herdr 1
+# 或单次：synapse-agent run --tmux-verify 0 --herdr 1
+synapse-agent herdr-config --show          # 确认 tmux_verify:false
 ```
 
 代价：不再确认 TUI 真的把文字上屏（只确认 tmux 命令执行成功）。仅用于不回显的 TUI；普通 shell/回显型

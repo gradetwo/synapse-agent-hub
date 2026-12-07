@@ -2,8 +2,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-#[derive(Debug, Clone)]
-pub struct PaneInfo { pub target: String, pub pane_id: String, pub command: String, pub path: String, }
+use crate::terminal::PaneInfo;
 fn now_ms() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() }
 fn tmux_bin() -> String { if let Ok(p) = std::env::var("SYNAPSE_TMUX_BIN") { if !p.trim().is_empty() { return p; } }
     for p in ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"] { if Path::new(p).exists() { return p.to_string(); } }
@@ -26,13 +25,14 @@ pub fn resolve_pane(target: &str) -> Result<PaneInfo, String> { let target = tar
     let pane_id = parts.next().unwrap_or("").trim().to_string();
     if pane_id.is_empty() { return Err(format!("tmux target {target:?} 不是有效 pane")); }
     Ok(PaneInfo { target: target.to_string(), pane_id, command: parts.next().unwrap_or("").trim().to_string(), path: parts.next().unwrap_or("").trim().to_string(),
-    }) }
+        status: String::new(), }) }
 pub fn list_panes() -> Result<Vec<PaneInfo>, String> { let out = run(&["list-panes", "-a", "-F", "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}",])?;
     let mut panes = Vec::new();
     for line in out.lines() { let mut parts = line.splitn(4, '\t'); let target = parts.next().unwrap_or("").trim().to_string();
         let pane_id = parts.next().unwrap_or("").trim().to_string();
         if target.is_empty() || pane_id.is_empty() { continue; }
-        panes.push(PaneInfo { target, pane_id, command: parts.next().unwrap_or("").trim().to_string(), path: parts.next().unwrap_or("").trim().to_string(), }); }
+        panes.push(PaneInfo { target, pane_id, command: parts.next().unwrap_or("").trim().to_string(), path: parts.next().unwrap_or("").trim().to_string(),
+            status: String::new(), }); }
     Ok(panes) }
 pub fn capture(target: &str, lines: usize) -> Result<String, String> { let start = format!("-{}", lines.max(1));
     run(&["capture-pane", "-p", "-J", "-t", target, "-S", &start]) }

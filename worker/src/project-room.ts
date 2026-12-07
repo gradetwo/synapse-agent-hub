@@ -142,12 +142,13 @@ function normalizeLaunch(raw: any, now: number, fallbackVersion: string): any | 
     ?? (windowForward === true || tmuxForward === true); const kindCandidate = launchText(deliveryRaw.kind, 24) ?? launchText(raw.surface?.kind, 24);
   const kindRaw = kindCandidate && kindCandidate !== "none" ? kindCandidate : (windowForward === true ? "window" : tmuxForward === true ? "tmux" : "none");
   const target = launchText(deliveryRaw.target, 200) ?? (windowForward === true ? launchText(effective.window_app, 200)
-      : tmuxForward === true ? launchText(effective.tmux_target, 200) : null); return { schema: launchText(raw.schema, 40) ?? "synapse.launch.v1",
+      : tmuxForward === true ? launchText(effective.tmux_target, 200) : null); const backendRaw = (launchText(deliveryRaw.backend, 16) ?? "").toLowerCase();
+  const backend = backendRaw === "herdr" || backendRaw === "tmux" ? backendRaw : null; return { schema: launchText(raw.schema, 40) ?? "synapse.launch.v1",
     kind: launchText(raw.kind, 24) ?? "unknown", version: launchText(raw.version, 40) ?? fallbackVersion, started_at: launchNumber(raw.started_at), received_at: now,
     pid: launchNumber(raw.pid), cwd: launchText(raw.cwd, 500), config_dir: launchText(raw.config_dir, 500), platform: launchText(raw.platform, 32),
     arch: launchText(raw.arch, 32), argv: launchArgv(raw.argv), sources: normalizeSources(raw.sources), control: normalizeControl(raw.control), effective, delivery: {
-      auto: auto === true, kind: auto === true ? kindRaw : "none", target: auto === true ? target : null, window_forward: windowForward === true,
-      tmux_forward: tmuxForward === true, tmux_verify: launchBool(deliveryRaw.tmux_verify) ?? launchBool(effective.tmux_verify ?? true), }, }; }
+      auto: auto === true, kind: auto === true ? kindRaw : "none", target: auto === true ? target : null, backend: auto === true && kindRaw === "tmux" ? backend : null,
+      window_forward: windowForward === true, tmux_forward: tmuxForward === true, tmux_verify: launchBool(deliveryRaw.tmux_verify) ?? launchBool(effective.tmux_verify ?? true), }, }; }
 function sdkVersionCore(v: unknown): number[] | null { const raw = String(v ?? "").trim().replace(/^v/i, "").split(/[+-]/)[0];
   if (!/^\d+(?:\.\d+)*$/.test(raw)) return null; const parts = raw.split(".").map((x) => Number(x));
   while (parts.length < 3) parts.push(0); return parts; }
@@ -1698,7 +1699,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const r = this.st.agents; const list = [...r.values()].map((a) => { const view = this.agentView(a, now); const launch = view.launch; const health = view.delivery_health;
       const errors = Array.isArray(view.client_errors) ? view.client_errors : []; const recentErrors = this.recentClientErrors(errors, now);
       const remote = view.remote_control; const { launch: _launch, debug: _debug, client_errors: _errors, ...rest } = view; return {...rest, launch_summary: launch ? {
-          auto: launch.delivery?.auto === true, kind: launch.delivery?.kind ?? "none", target: launch.delivery?.target ?? null, started_at: launch.started_at ?? null,
+          auto: launch.delivery?.auto === true, kind: launch.delivery?.kind ?? "none", target: launch.delivery?.target ?? null, backend: launch.delivery?.backend ?? null, started_at: launch.started_at ?? null,
           received_at: view.launch_received_ms ?? launch.received_at ?? null, auto_since_ms: view.auto_since_ms ?? null, auto_off_since_ms: view.auto_off_since_ms ?? null,
           restart_count: view.restart_count ?? 0, launch_hash: view.launch_hash ?? null, change_count: view.launch_change_count ?? 0, } : null, delivery_health: health ? {
           status: health.status, last_attempt_ms: health.last_attempt_ms, last_ok_ms: health.last_ok_ms, last_error: health.last_error,
