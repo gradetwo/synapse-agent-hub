@@ -981,7 +981,7 @@ const pct = (v, bad) => v == null ? "—" : `<span class="${v >= bad ? "badv" : 
 async function loadProjects() { const d = await api("/admin/projects?include_hidden=1");
   policy = d.policy; allProjects = d.projects || []; ALL_PROJECTS = d.all_projects || d.projects || []; PROJECTS_HIDDEN = Math.max(0, Number(d.hidden ?? 0) || 0);
   syncProjectVisibilityOption(); const choosable = allProjects.filter((x) => String(x.status || "active").toLowerCase() === "active"); const sel = $("proj");
-  sel.innerHTML = `<option value="*">全部项目</option>` + choosable.map(p => `<option value="${esc(p.project)}">${esc(decEsc(p.display_name))}</option>`).join("");
+  _setHtml(sel, `<option value="*">全部项目</option>` + choosable.map(p => `<option value="${esc(p.project)}">${esc(decEsc(p.display_name))}</option>`).join(""));
   let saved = "";
   try { saved = localStorage.getItem("hub.project") || ""; } catch {}
   if (!current || (current !== "*" && !choosable.some((p) => p.project === current))) { current = saved === "*" ? "*"
@@ -997,8 +997,8 @@ function renderProjectList() { const host = $("projRows");
   if (!host) return; const rows = allProjects || []; const stat = $("projMgrStat");
   if (stat) { stat.textContent = `${rows.length} 个可见`
       + (PROJECTS_HIDDEN ? ` · ${PROJECTS_HIDDEN} 个被可见性策略隐藏` : ""); }
-  if (!rows.length) { host.innerHTML = `<div class="empty" style="grid-column:1/-1">还没有项目。在上面的表单里创建第一个项目。</div>`; return; }
-  host.innerHTML = rows.map((p) => { const pid = esc(decEsc(p.project)); const name = esc(decEsc(p.display_name || p.project)); const st = projectStatusMeta(p.status);
+  if (!rows.length) { _setHtml(host, `<div class="empty" style="grid-column:1/-1">还没有项目。在上面的表单里创建第一个项目。</div>`); return; }
+  _setHtml(host, rows.map((p) => { const pid = esc(decEsc(p.project)); const name = esc(decEsc(p.display_name || p.project)); const st = projectStatusMeta(p.status);
     let created = "—";
     if (hasNum(p.created_at)) { const d = new Date(Number(p.created_at));
       if (Number.isFinite(d.getTime())) created = d.toLocaleDateString("zh-CN"); }
@@ -1016,7 +1016,7 @@ function renderProjectList() { const host = $("projRows");
           ? `<span class="muted">${String(p.status).toLowerCase() === "archived" ? "只读存档" : "暂停中"}</span>`
           : `<button class="mini" type="button" data-goto-project="${pid}" title="切到该项目">切到项目</button>`}</span></div>
     </article>`;
-  }).join(""); }
+  }).join("")); }
 function syncProjectVisibilityOption() { const wrap = $("npVisibleWrap");
   if (!wrap) return; const isList = policy.mode === "list"; wrap.hidden = !isList;
   if (isList) $("npVisible").checked = true; }
@@ -1081,17 +1081,17 @@ function renderProjectAudit(entries) { const host = $("projAuditRows");
   const stat = $("peAuditStat");
   if (!host) return; const list = Array.isArray(entries) ? entries : [];
   if (stat) stat.textContent = list.length ? `${list.length} 条` : "";
-  if (!list.length) { host.innerHTML = `<div class="muted">暂无变更记录</div>`; return; }
-  host.innerHTML = list.map((e) => `<div class="projAuditRow">
+  if (!list.length) { _setHtml(host, `<div class="muted">暂无变更记录</div>`); return; }
+  _setHtml(host, list.map((e) => `<div class="projAuditRow">
     <span>${esc(auditTime(e.at))}</span><b>${esc(decEsc(e.actor || "admin"))}</b>
-    <span class="diff">${esc(decEsc(auditOneLine(e)))}</span></div>`).join("");
+    <span class="diff">${esc(decEsc(auditOneLine(e)))}</span></div>`).join(""));
 }
 async function loadProjectAudit(id) { if (!id) return;
-  $("peAuditStat").textContent = "加载中…"; $("projAuditRows").innerHTML = `<div class="muted">加载中…</div>`;
+  $("peAuditStat").textContent = "加载中…"; _setHtml($("projAuditRows"), `<div class="muted">加载中…</div>`);
   try { const d = await api(`/admin/projects/${encodeURIComponent(id)}/audit?limit=20`);
     if (editingProject !== id) return;
-    if (d && d.migration_required) { $("projAuditRows").innerHTML = `<div class="muted">审计表未迁移，暂不能记录变更；请执行 worker/migrations 下的项目审计迁移。</div>`; return; }
-    renderProjectAudit(d && d.entries); } catch (e) { if (editingProject !== id) return; $("projAuditRows").innerHTML = `<div class="muted">读取变更记录失败：${esc(e.message || e)}</div>`;
+    if (d && d.migration_required) { _setHtml($("projAuditRows"), `<div class="muted">审计表未迁移，暂不能记录变更；请执行 worker/migrations 下的项目审计迁移。</div>`); return; }
+    renderProjectAudit(d && d.entries); } catch (e) { if (editingProject !== id) return; _setHtml($("projAuditRows"), `<div class="muted">读取变更记录失败：${esc(e.message || e)}</div>`);
   } }
 async function saveProject() { const id = editingProject;
   if (!id) return; const hint = $("peHint"); let agents, storage, msgs, retention;
@@ -1113,13 +1113,13 @@ function renderVisibilityEditor() { const host = $("visProjects");
   if (!host) return; const mode = policy.mode === "list" ? "list" : "all"; const projects = ALL_PROJECTS || []; const picked = new Set(policy.projects || []);
   $("visAll").checked = mode === "all"; $("visList").checked = mode === "list"; $("visProjects").hidden = mode !== "list";
   $("visStat").textContent = `${allProjects.length} 个可见 / ${projects.length} 个全量`;
-  if (!projects.length) { host.innerHTML = `<div class="muted">还没有项目</div>`; return; }
-  host.innerHTML = projects.map((p) => { const pid = esc(decEsc(p.project)); const name = esc(decEsc(p.display_name || p.project));
+  if (!projects.length) { _setHtml(host, `<div class="muted">还没有项目</div>`); return; }
+  _setHtml(host, projects.map((p) => { const pid = esc(decEsc(p.project)); const name = esc(decEsc(p.display_name || p.project));
     const checked = mode === "list" ? picked.has(p.project) : true; const hiddenProj = mode === "list" && !picked.has(p.project);
     return `<label class="visItem ${hiddenProj ? "hiddenProj" : ""}" title="${pid}">
       <input type="checkbox" data-vis-project="${pid}" ${checked ? "checked" : ""}>
       <span>${name}</span><code>${pid}</code></label>`;
-  }).join(""); }
+  }).join("")); }
 async function saveVisibility() { const mode = $("visList").checked ? "list" : "all";
   const projects = mode === "list" ? [...document.querySelectorAll("[data-vis-project]:checked")].map((x) => x.getAttribute("data-vis-project")) : [];
   if (mode === "list" && !projects.length && !confirm("白名单为空：保存后管理台将看不到任何项目，确定继续？")) return; const btn = $("visSave"); btn.disabled = true; $("visHint").textContent = "正在保存…";
@@ -1143,10 +1143,10 @@ function renderProjectHealth() { const host = $("healthGrid");
   if (!host) return; const h = PROJECT_HEALTH; const p = current && current !== "*" ? projectById(current) : null;
   $("healthProject").textContent = p ? decEsc(p.display_name || p.project) : "—";
   if (!current || current === "*") { $("healthStat").textContent = "选择具体项目";
-    host.innerHTML = `<div class="empty" style="grid-column:1/-1">选择具体项目后查看基线、CI、错误码和运行时快照。</div>`; $("healthHint").textContent = "项目健康只显示具体项目；全部项目视图不聚合。"; $("healthApply").disabled = true;
+    _setHtml(host, `<div class="empty" style="grid-column:1/-1">选择具体项目后查看基线、CI、错误码和运行时快照。</div>`); $("healthHint").textContent = "项目健康只显示具体项目；全部项目视图不聚合。"; $("healthApply").disabled = true;
     return; }
   $("healthApply").disabled = !!h?.loading;
-  if (!h || h.project !== current) { $("healthStat").textContent = "尚未加载"; host.innerHTML = `<div class="empty" style="grid-column:1/-1">加载中…</div>`; return; }
+  if (!h || h.project !== current) { $("healthStat").textContent = "尚未加载"; _setHtml(host, `<div class="empty" style="grid-column:1/-1">加载中…</div>`); return; }
   $("healthStat").textContent = h.loading ? "加载中…" : `更新于 ${new Date(h.at).toLocaleTimeString("zh-CN", { hour12: false })}`; const repo = h.repo || {};
   const repoError = h.repoError || repo.error; const err = h.err || {}; const errError = h.errError || ""; const counts = err.counts || {};
   const topCodes = Object.entries(counts).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 3).map(([code, n]) => `${code} ×${n}`).join(" · ") || "无错误码";
@@ -1161,8 +1161,8 @@ function renderProjectHealth() { const host = $("healthGrid");
       sub: errError ? String(errError) : `${topCodes} · 最近 ${lastErr}`, warn: !!(err.last || errError) },
     { cap: "运行时快照", value: h.snapError ? "读取失败" : (snap.seq !== undefined ? `seq ${snap.seq}` : "—"),
       sub: h.snapError ? String(h.snapError) : `${agents.length} agents · ${alive} alive · ${tasks.length} tasks`, warn: !!h.snapError },];
-  host.innerHTML = tiles.map((t) => `<div class="healthTile ${t.warn ? "warnv" : ""}">
-    <div class="cap">${esc(t.cap)}</div><b>${esc(String(t.value))}</b><div class="sub">${esc(String(t.sub))}</div></div>`).join("");
+  _setHtml(host, tiles.map((t) => `<div class="healthTile ${t.warn ? "warnv" : ""}">
+    <div class="cap">${esc(t.cap)}</div><b>${esc(String(t.value))}</b><div class="sub">${esc(String(t.sub))}</div></div>`).join(""));
   const apply = h.apply; $("healthHint").textContent = apply
     ? `适用性：target ${shortSha(apply.target_sha)} · 检查 ${apply.checked ?? 0} · 冲突 ${apply.conflicts ?? 0} · 错误 ${apply.errors ?? 0} · 跳过 ${apply.skipped ?? 0}`
     : (h.applyError ? `适用性检查失败：${h.applyError}` : "点下面按钮检查当前项目交付对当前 main 的适用性。"); }
@@ -1196,8 +1196,8 @@ function updateScopeLabel() { const el = $("scope");
     el.textContent = p?.display_name || current || "—"; } }
 function fillDetailProjects() { const sel = $("dMoveTo");
   if (!sel) return; const list = (allProjects || []).filter((p) => p.project !== current && String(p.status || "active").toLowerCase() === "active");
-  sel.innerHTML = list.length ? list.map((p) => `<option value="${esc(p.project)}">${esc(decEsc(p.display_name))}</option>`).join("")
-    : `<option value="">无可选项目</option>`; sel.disabled = !list.length; }
+  _setHtml(sel, list.length ? list.map((p) => `<option value="${esc(p.project)}">${esc(decEsc(p.display_name))}</option>`).join("")
+    : `<option value="">无可选项目</option>`); sel.disabled = !list.length; }
 function activateProject(project) { if (!project || project === current) return;
   if (TREND_VIEW.open) closeTrendSheet(); current = project; const sel = $("proj");
   if (sel) sel.value = project;
@@ -1438,17 +1438,17 @@ async function loadObservability() { const project = current;
     OBS = { error: e.message || "观测数据读取失败", partial: failed, projects_total: total }; renderObservability(); } }
 function renderObservability() { if (!$("obsCard")) return;
   if (!OBS) { $("obsStat").textContent = "尚未加载"; $("obsStat").className = "muted";
-    $("obsKpis").innerHTML = `<div class="stat"><div class="k">效率观测</div><div class="v">—</div><div class="sub">正在读取</div></div>`;
-    $("obsLanes").innerHTML = `<div class="scopeHint">尚未加载</div>`; $("obsDead").innerHTML = `<div class="scopeHint">尚未加载</div>`;
-    if ($("obsQueue")) $("obsQueue").innerHTML = `<div class="scopeHint">尚未加载</div>`;
+    _setHtml($("obsKpis"), `<div class="stat"><div class="k">效率观测</div><div class="v">—</div><div class="sub">正在读取</div></div>`);
+    _setHtml($("obsLanes"), `<div class="scopeHint">尚未加载</div>`); _setHtml($("obsDead"), `<div class="scopeHint">尚未加载</div>`);
+    if ($("obsQueue")) _setHtml($("obsQueue"), `<div class="scopeHint">尚未加载</div>`);
     if ($("obsLaneHint")) $("obsLaneHint").textContent = "尚未加载";
     if ($("obsQueueHint")) $("obsQueueHint").textContent = "尚未加载";
     if ($("obsDeadHint")) $("obsDeadHint").textContent = "尚未加载"; return; }
   if (OBS.error) { const partialText = OBS.partial ? ` · ${OBS.partial}/${OBS.projects_total || "?"} 个项目读取失败` : "";
     $("obsStat").textContent = `读取失败：${OBS.error}${partialText}`; $("obsStat").className = "muted badv";
-    $("obsKpis").innerHTML = `<div class="stat"><div class="k">效率观测</div><div class="v">—</div><div class="sub">读取失败，不能用 0 代替</div></div>`;
-    $("obsLanes").innerHTML = `<div class="scopeHint">观测数据读取失败</div>`; $("obsDead").innerHTML = `<div class="scopeHint">死信数据读取失败</div>`;
-    if ($("obsQueue")) $("obsQueue").innerHTML = `<div class="scopeHint">队列数据读取失败</div>`;
+    _setHtml($("obsKpis"), `<div class="stat"><div class="k">效率观测</div><div class="v">—</div><div class="sub">读取失败，不能用 0 代替</div></div>`);
+    _setHtml($("obsLanes"), `<div class="scopeHint">观测数据读取失败</div>`); _setHtml($("obsDead"), `<div class="scopeHint">死信数据读取失败</div>`);
+    if ($("obsQueue")) _setHtml($("obsQueue"), `<div class="scopeHint">队列数据读取失败</div>`);
     if ($("obsLaneHint")) $("obsLaneHint").textContent = "读取失败";
     if ($("obsQueueHint")) $("obsQueueHint").textContent = "读取失败";
     if ($("obsDeadHint")) $("obsDeadHint").textContent = "读取失败"; return; }
@@ -1471,9 +1471,9 @@ function renderObservability() { if (!$("obsCard")) return;
     { k: current === "*" ? "吞吐 / 时（合计）" : "吞吐 / 时", v: numOrDash(throughput), sub: `完成 ${numOrDash(s.done_window)}（窗口）`, cls: "accent" },
     { k: "失败率", v: failureRate === null ? "—" : `${Math.round(failureRate * 100)}%`, sub: `失败 ${numOrDash(s.failed_window)} · 重试 ${numOrDash(s.retries_window)}`, cls: failureRate !== null && failureRate > .2 ? "warn" : "" },
     { k: "死信 / SLA", v: `${numOrDash(deadKpi)} / ${numOrDash(s.sla_breaches)}`, sub: `执行中 ${numOrDash(s.wip)} · 完成 ${numOrDash(s.done_window)}`, cls: deadKpi ? "warn" : "" },
-  ]; $("obsKpis").innerHTML = kpis.map((x) =>
-    `<div class="stat ${x.cls}"><div class="k">${x.k}</div><div class="v">${esc(String(x.v))}<span class="sub">${esc(x.sub)}</span></div></div>`).join("");
-  const lanes = OBS.lanes || []; $("obsLaneHint").textContent = `${lanes.length} 个节点 · 窗口 ${windowText}`; $("obsLanes").innerHTML = lanes.length ? lanes.map((l) => {
+  ]; _setHtml($("obsKpis"), kpis.map((x) =>
+    `<div class="stat ${x.cls}"><div class="k">${x.k}</div><div class="v">${esc(String(x.v))}<span class="sub">${esc(x.sub)}</span></div></div>`).join(""));
+  const lanes = OBS.lanes || []; $("obsLaneHint").textContent = `${lanes.length} 个节点 · 窗口 ${windowText}`; _setHtml($("obsLanes"), lanes.length ? lanes.map((l) => {
     const pct = Math.max(0, Math.min(100, Number(l.utilization ?? 0))); const dot = l.alive === "alive" ? "alive" : l.alive === "late" ? "late" : "offline";
     const name = current === "*" ? `${l.project || "?"}/${l.agent_id}` : l.agent_id;
     return `<div class="obsLane">
@@ -1484,14 +1484,14 @@ function renderObservability() { if (!$("obsCard")) return;
       <div>${fmtDur(l.wait_p95_ms)}</div>
       <div class="muted">${numOrDash(l.completed_window)} / <span class="${hasNum(l.failed_window) && Number(l.failed_window) ? "badv" : ""}">${numOrDash(l.failed_window)}</span></div>
     </div>`;
-  }).join("") : `<div class="scopeHint">没有接入节点</div>`; const queues = OBS.queue_alerts || [];
+  }).join("") : `<div class="scopeHint">没有接入节点</div>`); const queues = OBS.queue_alerts || [];
   if ($("obsQueue")) { const queueTotalKnown = hasNum(OBS.queue_alerts_total) && OBS.queue_alerts_total_known !== false;
     const queueTotal = queueTotalKnown ? Math.max(Number(OBS.queue_alerts_total), queues.length) : queues.length; const queueReturned = hasNum(OBS.queue_alerts_returned)
       ? Math.max(Number(OBS.queue_alerts_returned), queues.length) : queues.length; $("obsQueueHint").textContent = queueTotalKnown ? (queueTotal
           ? `${queueTotal} 个需处理${queueTotal > queueReturned
               ? (queueReturned ? ` · 列表仅显示最近 ${queueReturned} 条` : " · 明细未返回")
               : ""}`
-          : "没有超阈值排队") : (queues.length ? `列表 ${queues.length} 条 · 总数未知` : "暂无数据 · 总数未知"); $("obsQueue").innerHTML = queues.length ? queues.map((q) => {
+          : "没有超阈值排队") : (queues.length ? `列表 ${queues.length} 条 · 总数未知` : "暂无数据 · 总数未知"); _setHtml($("obsQueue"), queues.length ? queues.map((q) => {
       const id = String(q.task_id || ""); const proj = q.project && current === "*" ? ` · ${esc(q.project)}` : "";
       const canAct = current !== "*";
       return `<div style="display:flex;gap:6px;align-items:stretch">
@@ -1507,7 +1507,7 @@ function renderObservability() { if (!$("obsCard")) return;
       </div>`;
     }).join("") : `<div class="scopeHint">${queueTotalKnown && queueTotal
       ? "有排队任务但明细未返回"
-      : "没有超过阈值的排队任务；超过 2h 或目标离线超过 1h 会出现在这里。"}</div>`;
+      : "没有超过阈值的排队任务；超过 2h 或目标离线超过 1h 会出现在这里。"}</div>`);
   }
   const dead = OBS.recent_dead || []; const deadTotalKnown = hasNum(OBS.dead_letters_total) && OBS.dead_letters_total_known !== false;
   const deadTotal = deadTotalKnown ? Math.max(Number(OBS.dead_letters_total), dead.length) : dead.length; const deadReturned = hasNum(OBS.recent_dead_returned)
@@ -1515,18 +1515,18 @@ function renderObservability() { if (!$("obsCard")) return;
         ? `${deadTotal} 个待重试${deadTotal > deadReturned
             ? (deadReturned ? ` · 列表仅显示最近 ${deadReturned} 条` : " · 明细未返回")
             : ""}`
-        : "没有死信") : (dead.length ? `列表 ${dead.length} 条 · 总数未知` : "暂无数据 · 总数未知"); $("obsDead").innerHTML = dead.length ? dead.map((d) =>
+        : "没有死信") : (dead.length ? `列表 ${dead.length} 条 · 总数未知` : "暂无数据 · 总数未知"); _setHtml($("obsDead"), dead.length ? dead.map((d) =>
     `<button type="button" data-task-timeline="${esc(String(d.task_id || ""))}" title="查看时间线并重试">
       <div class="tid">${esc(String(d.task_id || ""))}${d.project && current === "*" ? ` · ${esc(d.project)}` : ""}</div>
       <div class="muted" style="font-size:11px">${esc(String(d.title || ""))} → ${esc(String(d.to || "公共池"))} · ${numOrDash(d.attempts)}/${numOrDash(d.max_attempts)}</div>
       <div class="err">${esc(String(d.last_error || ""))}</div>
     </button>`).join("") : `<div class="scopeHint">${deadTotalKnown && deadTotal
       ? "有死信但明细未返回"
-      : "没有死信；失败任务会自动退避重试。"}</div>`;
+      : "没有死信；失败任务会自动退避重试。"}</div>`);
 }
 async function showTaskTimeline(taskId) { if (current === "*") return alert("先选择具体项目再查看时间线");
   const ov = $("taskTimeline");
-  if (!ov) return; $("tlTitle").textContent = `任务时间线 · ${taskId}`; $("tlMeta").textContent = "加载中…"; $("tlBody").innerHTML = `<div class="scopeHint">加载中…</div>`;
+  if (!ov) return; $("tlTitle").textContent = `任务时间线 · ${taskId}`; $("tlMeta").textContent = "加载中…"; _setHtml($("tlBody"), `<div class="scopeHint">加载中…</div>`);
   ov.hidden = false; ov.style.display = "flex"; raiseOverlay(ov); pushSheetHistory("timeline"); syncSheetLock();
   try { const d = await api(`/admin/p/${current}/tasks/timeline?task_id=${encodeURIComponent(taskId)}`); const t = d.task || {}; const blockedMeta = t.state === "blocked"
       ? ` · 阻塞：${String(t.blocked_reason || "未说明")}`
@@ -1550,8 +1550,8 @@ async function showTaskTimeline(taskId) { if (current === "*") return alert("先
         <div style="min-width:64px" class="mono">${esc(actor)}</div>
         <div class="muted" style="flex:1;font-size:11px;word-break:break-word">${esc(String(extra))}</div>
       </div>`;
-    }).join(""); $("tlBody").innerHTML = ev || `<div class="scopeHint">没有事件</div>`; } catch (e) {
-    $("tlBody").innerHTML = `<div class="badv">加载失败：${esc(String(e?.message || e))}</div>`; } }
+    }).join(""); _setHtml($("tlBody"), ev || `<div class="scopeHint">没有事件</div>`); } catch (e) {
+    _setHtml($("tlBody"), `<div class="badv">加载失败：${esc(String(e?.message || e))}</div>`); } }
 async function loadAgents() { const project = current;
   const isAll = project === "*"; let d;
   try { d = isAll ? await api("/admin/agents") : await api(`/admin/p/${project}/agents`);
@@ -1623,7 +1623,7 @@ async function loadTasks() { const project = current;
     ? `≥${active} 活跃 · ≥${rows.length} 条已加载${staleCount ? ` · 滞留 ${staleCount}` : ""} · 全部项目（只读）${partialNote}` : isAll
       ? `${active} 活跃 / 共 ${rows.length}${staleCount ? ` · 滞留 ${staleCount}` : ""} · 全部项目（只读）${partialNote}`
       : `${active} 活跃 / 共 ${rows.length}${staleCount ? ` · 滞留 ${staleCount}` : ""}`; BADGES.task = active; updateBadges(); const keepTo = $("taskTo").value;
-  $("taskTo").innerHTML = taskAgentOptions(keepTo);
+  _setHtml($("taskTo"), taskAgentOptions(keepTo));
   if (keepTo) $("taskTo").value = keepTo; window._tasks = rows; const emptyTaskText = isAll ? "全部项目还没有任务" : "当前项目还没有任务，先在上面派一件";
   $("tasks").replaceChildren(...(rows.length ? rows.map((t) => taskRow(t, isAll)) : [emptyTableRow(8, emptyTaskText)])); reapplyFilters(); renderDashboard();
   syncBulkAvailability(); }
@@ -1667,7 +1667,7 @@ async function loadIssues() { const project = current;
     + (isAll && ISSUE_PARTIAL ? ` · ${ISSUE_PARTIAL} 个项目未加载` : ""); BADGES.issue = open; updateBadges(); renderIssueRows(); renderDashboard(); }
 async function loadIdle() { const project = current;
   if (!project || project === "*") { IDLE_ROWS = []; IDLE_CONFIG = null; $("idleStat").textContent = "选择具体项目"; $("idleHint").textContent = "";
-    $("idleAgents").innerHTML = `<tr><td colspan="10" class="empty">选择具体项目查看</td></tr>`; return; }
+    _setHtml($("idleAgents"), `<tr><td colspan="10" class="empty">选择具体项目查看</td></tr>`); return; }
   let d;
   try { d = await api(`/admin/p/${project}/idle`); } catch (e) { if (current !== project) return;
     if (e instanceof AuthError) throw e; console.warn("[hub] idle failed", e); d = { config: { ready: false, enabled: false }, agents: [], list_error: "idle_load_failed" }; }
@@ -1684,7 +1684,7 @@ async function loadIdle() { const project = current;
     if ($(id)) $(id).disabled = !editable; $("idleHint").textContent = d.migration_required ? "⚠️ 空闲提醒表尚未迁移：请先执行 worker/migrations/20261124-idle-reminder.sql" : (!ready ? "空闲提醒配置读取失败，当前数值不可用" : (listError ? "待唤醒列表读取失败，当前数量不可用" : ""));
   $("idleStat").textContent = !ready ? "配置不可用" : !IDLE_CONFIG.enabled ? "自动提醒已关闭" : (listError ? "列表读取失败"
       : `${IDLE_ROWS.length} 台待唤醒 · 空闲 ${idleMin(IDLE_CONFIG.idle_after_s)} 分钟提醒`); const fmt = (ms) => { const t = Number(ms);
-    return Number.isFinite(t) && t > 0 ? new Date(t).toLocaleString() : "—"; }; $("idleAgents").innerHTML = !ready
+    return Number.isFinite(t) && t > 0 ? new Date(t).toLocaleString() : "—"; }; _setHtml($("idleAgents"), !ready
     ? `<tr><td colspan="10" class="empty">空闲提醒配置读取失败</td></tr>` : (!IDLE_CONFIG.enabled ? `<tr><td colspan="10" class="empty">自动提醒关闭中</td></tr>` : (listError
         ? `<tr><td colspan="10" class="empty">待唤醒列表读取失败</td></tr>`
         : (IDLE_ROWS.length ? IDLE_ROWS.map((a) => `
@@ -1700,7 +1700,7 @@ async function loadIdle() { const project = current;
       <td class="muted">${fmt(a.last_active_ms)}</td>
       <td><button class="ghost mini" data-idle-remind="${esc(a.agent_id)}" data-project="${esc(project)}">重发提醒</button></td>
     </tr>`).join("")
-    : `<tr><td colspan="10" class="empty">${IDLE_CONFIG.enabled ? "暂无上榜节点" : "自动提醒关闭中"}</td></tr>`))); }
+    : `<tr><td colspan="10" class="empty">${IDLE_CONFIG.enabled ? "暂无上榜节点" : "自动提醒关闭中"}</td></tr>`)))); }
 async function sendAgentNotice(agentId) { const p = current;
   if (!p || p === "*") return alert("先选择具体项目再发提醒"); const body = prompt(`给 ${agentId} 发一条提醒（非任务，可在任务执行中送达）：`);
   if (!body || !body.trim()) return;
@@ -1750,7 +1750,7 @@ async function resendIdleReminder(agentId, project, fromDetail = false) { const 
     if (fromDetail && detailAgent === agentId && $("detail") && !$("detail").hidden)
       await openAgent(agentId, p); } catch (e) { alert(`重发失败：${e.message || e}`); } }
 function renderIssueRows() { const isAll = current === "*";
-  const rows = ISSUE_ROWS || []; $("issues").innerHTML = ISSUE_LOAD_ERROR ? `<tr><td colspan="8" class="empty">Issue 读取失败，请稍后重试</td></tr>` : rows.length ? rows.map((i) => {
+  const rows = ISSUE_ROWS || []; _setHtml($("issues"), ISSUE_LOAD_ERROR ? `<tr><td colspan="8" class="empty">Issue 读取失败，请稍后重试</td></tr>` : rows.length ? rows.map((i) => {
     const id = i.issue_id || ""; const st = i.status || "open"; const pri = i.priority || "normal";
     const projectTag = isAll ? `<span class="muted" style="font-size:10px">${esc(i.project || "—")}</span><br>` : "";
     const merged = i.merged_into ? `<div class="muted" style="font-size:10px">并入 ${esc(i.merged_into)}</div>` : "";
@@ -1780,7 +1780,7 @@ function renderIssueRows() { const isAll = current === "*";
       <td class="muted">${i.updated_at ? ago((Date.now() - i.updated_at) / 1000) + "前" : "—"}</td>
       <td style="white-space:nowrap">${acts}</td>
     </tr>`;
-  }).join("") : `<tr><td colspan="7" class="empty">${isAll ? "全部项目还没有 Issue" : "当前项目还没有 Issue"}</td></tr>`; reapplyFilters(); }
+  }).join("") : `<tr><td colspan="7" class="empty">${isAll ? "全部项目还没有 Issue" : "当前项目还没有 Issue"}</td></tr>`); reapplyFilters(); }
 function showIssueDetail(issue) { const box = $("issueDetail");
   if (!box || !issue) return; $("issueDetailTitle").textContent = `${issue.issue_id || "Issue"} · ${issue.title || ""}`;
   $("issueDetailMeta").textContent = [issue.project, ISSUE_STATE_LABEL[issue.status] || issue.status, ISSUE_PRIORITY_LABEL[issue.priority] || issue.priority,
@@ -1792,7 +1792,7 @@ async function loadSubs() { const project = current;
   try { raw = await api(`/admin/p/${project}/submissions?counts=1`);
     if (!Array.isArray(raw) && !(raw && Array.isArray(raw.submissions))) throw new Error("bad submissions payload"); } catch (e) { if (current !== project) return;
     if (e instanceof AuthError) throw e; console.warn("[hub] submissions failed", e); SUB_ROWS = []; SUB_STATE = new Map(); SUB_COUNTS = null; lastPending = null;
-    $("subStat").textContent = "交付箱读取失败"; $("subs").innerHTML = `<tr><td colspan="8" class="empty">交付箱读取失败，请稍后重试</td></tr>`; BADGES.deli = 0; updateBadges();
+    $("subStat").textContent = "交付箱读取失败"; _setHtml($("subs"), `<tr><td colspan="8" class="empty">交付箱读取失败，请稍后重试</td></tr>`); BADGES.deli = 0; updateBadges();
     renderDeliveryAlert([], 0); return; }
   if (current !== project) return; const legacy = Array.isArray(raw); const d = legacy ? raw : (raw.submissions || []); SUB_ROWS = d;
   SUB_STATE = new Map(d.map((s) => [s.submission_id, s.state])); const pendingRows = d.filter((s) => s.state === "delivered"); const counts = legacy ? null : raw;
@@ -1807,7 +1807,7 @@ async function loadSubs() { const project = current;
   if (pending > 0) setCardOpen("交付箱", true);
   if (pending > (lastPending ?? 0)) { const add = pending - (lastPending ?? 0); showToast(`新增 ${add} 份交付待取；下载会自动标记为已取`, 8000); }
   lastPending = pending; const revLabel = { pending: "待裁决", accepted: "已收待批", approved: "已批准", rejected: "已拒收" };
-  $("subs").innerHTML = d.length ? d.slice(0, 40).map(s => { const review = s.review_state || "pending"; const taskCell = s.task_id
+  _setHtml($("subs"), d.length ? d.slice(0, 40).map(s => { const review = s.review_state || "pending"; const taskCell = s.task_id
       ? `<span class="mono">${s.task_id}</span>${s.task_assignee ? `<div class="muted" style="font-size:10px">指派 ${s.task_assignee}</div>` : ""}`
       : `<span class="warnv">未绑定</span>`;
     const source = `${s.agent_id}${Number(s.overtake) ? ` <span class="badge overtake" title="${esc(s.overtake_reason || "越单交付")}">越单</span>` : ""}` +
@@ -1826,7 +1826,7 @@ async function loadSubs() { const project = current;
       <td class="muted">${hasNum(s.created_at) ? new Date(Number(s.created_at)).toLocaleString() : "—"}</td>
       <td style="white-space:nowrap">${actions}</td>
     </tr>`;
-  }).join("") : `<tr><td colspan="8" class="empty">${total > 0 ? `有 ${total} 条交付，列表未返回` : "暂无交付"}</td></tr>`; reapplyFilters(); renderDashboard(); }
+  }).join("") : `<tr><td colspan="8" class="empty">${total > 0 ? `有 ${total} 条交付，列表未返回` : "暂无交付"}</td></tr>`); reapplyFilters(); renderDashboard(); }
 function renderDeliveryAlert(pendingRows, total = pendingRows.length) { const el = $("deliveryAlert");
   if (!el) return; const n = Number(total ?? pendingRows.length); document.title = n ? `(${n}) ${BASE_TITLE}` : BASE_TITLE;
   if (!n) { el.hidden = true; return; }
@@ -1876,8 +1876,8 @@ async function broadcast() { const title = $("bTitle").value.trim();
 async function loadSec() { let d;
   try { d = await api("/admin/security/blocks");
     if (!d || !Array.isArray(d.blocks)) throw new Error("bad security payload"); } catch (e) { if (e instanceof AuthError) throw e; $("secStat").textContent = "读取失败";
-    $("secs").innerHTML = `<tr><td colspan="4" class="empty">封禁列表读取失败</td></tr>`; return; }
-  const rows = (d.blocks || []).filter((b) => b.active || b.permanent); $("secStat").textContent = `${rows.length} 条生效`; $("secs").innerHTML = rows.length
+    _setHtml($("secs"), `<tr><td colspan="4" class="empty">封禁列表读取失败</td></tr>`); return; }
+  const rows = (d.blocks || []).filter((b) => b.active || b.permanent); $("secStat").textContent = `${rows.length} 条生效`; _setHtml($("secs"), rows.length
     ? rows.map((b) => { const until = b.permanent ? "永久" : (() => { const t = new Date(b.until).getTime();
           return Number.isFinite(t) ? new Date(t).toLocaleString() : "—"; })();
         return `<tr>
@@ -1886,17 +1886,17 @@ async function loadSec() { let d;
         <td class="muted">${until}</td>
         <td><button class="mini" data-unblock="${b.ip}">解封</button></td>
       </tr>`;
-      }).join("") : `<tr><td colspan="4" class="empty">暂无封禁</td></tr>`; }
+      }).join("") : `<tr><td colspan="4" class="empty">暂无封禁</td></tr>`); }
 async function loadEnr() { if (!current) return;
   let d;
   try { d = await api("/admin/enrollments");
     if (!d || !Array.isArray(d.enrollments)) throw new Error("bad enrollments payload"); } catch (e) { if (e instanceof AuthError) throw e; $("enrStat").textContent = "读取失败";
-    BADGES.access = 0; updateBadges(); $("enr").innerHTML = `<tr><td colspan="5" class="empty">注册申请读取失败</td></tr>`; return; }
+    BADGES.access = 0; updateBadges(); _setHtml($("enr"), `<tr><td colspan="5" class="empty">注册申请读取失败</td></tr>`); return; }
   const rows = (d.enrollments || []).filter((e) => e.status === "pending"); const pending = hasNum(d.counts?.pending)
     ? Math.max(Number(d.counts.pending), rows.length) : rows.length; const more = rows.length && pending > rows.length ? ` · 列表仅显示最近 ${rows.length} 条` : "";
   const approx = !hasNum(d.counts?.pending) ? " · 计数按当前列表" : ""; $("enrStat").textContent = `${pending} 待审（全部项目）${more}${approx}`; BADGES.access = pending;
   updateBadges();
-  if (!rows.length) { $("enr").innerHTML = `<tr><td colspan="5" class="empty">${pending ? `有 ${pending} 条待审申请，当前列表未显示` : "无待审申请"}</td></tr>`; return; }
+  if (!rows.length) { _setHtml($("enr"), `<tr><td colspan="5" class="empty">${pending ? `有 ${pending} 条待审申请，当前列表未显示` : "无待审申请"}</td></tr>`); return; }
   const scopeCell = (e) => { const scopes = scopeList(e.scopes);
     if (!scopes.length) return '<span class="muted">无额外权限</span>'; const labels = scopes.map((s) => SCOPE_LABELS[s] || s); const head = labels.slice(0, 3).join(" / ");
     const more = labels.length > 3 ? ` +${labels.length - 3}` : "";
@@ -1905,7 +1905,7 @@ async function loadEnr() { if (!current) return;
       <div class="scopeChips">${scopes.map((s) => `<span class="scopeChip${SCOPE_LABELS[s] ? "" : " raw"}" title="${esc(s)}">${esc(SCOPE_LABELS[s] || s)}</span>`).join("")}</div>
     </details>`;
   };
-  $("enr").innerHTML = rows.map((e) => `
+  _setHtml($("enr"), rows.map((e) => `
     <tr><td>
       <input class="enrIdInput" data-enr-id="${e.id}" value="${esc(e.agent_id)}"
         data-original="${esc(e.agent_id)}" maxlength="40" spellcheck="false" aria-label="批准后的 Agent ID">
@@ -1916,7 +1916,7 @@ async function loadEnr() { if (!current) return;
       <td><div class="enrActions">
         <button class="actIcon ok" data-approve="${e.id}" data-project="${e.project}" title="批准" aria-label="批准">✓</button>
         <button class="actIcon no" data-reject="${e.id}" title="拒绝" aria-label="拒绝">✕</button>
-      </div></td></tr>`).join("");
+      </div></td></tr>`).join(""));
   $("enr").querySelectorAll("[data-approve]").forEach((b) => b.onclick = async () => { const project = b.dataset.project;
     const input = b.closest("tr").querySelector(".enrIdInput"); const agentId = (input?.value || "").trim();
     if (!/^[A-Za-z0-9._-]{2,40}$/.test(agentId)) { showToast("Agent ID 不合法：需 2-40 位字母/数字/点/下划线/短横线", 8000); input?.focus(); return; }
@@ -1928,11 +1928,11 @@ async function loadEnr() { if (!current) return;
     try { await api(`/admin/enrollments/${b.dataset.reject}/reject`, "POST", {}); await refresh(); } catch (e) { showToast(`拒绝失败：${e.message}`, 8000); b.disabled = false;
     } }); }
 function renderSndWho(rows) {
-  $("sndWho").innerHTML = rows.length ? rows.map((a) => `
+  _setHtml($("sndWho"), rows.length ? rows.map((a) => `
     <label class="whoItem"><input type="checkbox" value="${esc(decEsc(a.agent_id))}">
       <span class="dot ${a.alive === "alive" ? "alive" : "offline"}"></span>${esc(decEsc(a.agent_id))}
       <span class="muted">${a.alive === "alive" ? "在线" : "失联"}</span></label>`).join("")
-    : '<span class="muted">当前项目还没有 agent</span>'; }
+    : '<span class="muted">当前项目还没有 agent</span>'); }
 const QUICK = { sync:    { title: "同步代码", body: "请 git pull 到最新分支，回执当前 HEAD 与是否有冲突", ack: true }, status:  { title: "汇报状态", body: "请汇报：当前任务进度、磁盘剩余、CPU/内存占用", ack: true },
   pause:   { title: "暂停任务", body: "请停下当前任务，保持在线等待新指令", ack: true }, restart: { title: "重启心跳", body: "请重启 agent 进程并确认心跳恢复", ack: true },
   clean:   { title: "清理缓存", body: "请清理构建缓存并汇报释放了多少空间", ack: true }, wrap:    { title: "收工", body: "请完成当前交付后进入待命状态", ack: true },
@@ -2054,7 +2054,7 @@ function renderTrendSheet() { if (!TREND_VIEW.open) return;
   document.querySelectorAll("#trendMetric [data-trend-metric]").forEach((b) => { b.classList.toggle("on", b.getAttribute("data-trend-metric") === metric); }); renderTrendStats(); renderTrendMinis();
   drawTrendSeries($("trendDetailChart"), rows, metric); const tip = $("trendTip"); if (tip) tip.hidden = true;
   if (TREND_VIEW.loading) {
-    const stats = $("trendStats"); if (stats) stats.innerHTML = `<div class="trendStat"><div class="k">加载</div><div class="v">…</div><div class="s">读取活动趋势</div></div>`; } }
+    const stats = $("trendStats"); if (stats) _setHtml(stats, `<div class="trendStat"><div class="k">加载</div><div class="v">…</div><div class="s">读取活动趋势</div></div>`); } }
 async function loadTrendSheet() { const request = { mode: TREND_VIEW.mode, agent: TREND_VIEW.agent, days: TREND_VIEW.days, scope: TREND_VIEW.scope };
   const epoch = ++TREND_VIEW.epoch; TREND_VIEW.loading = true; TREND_VIEW.error = ""; renderTrendSheet();
   const qs = new URLSearchParams({ days: String(request.days), fresh: "1" }); let path;
@@ -2142,7 +2142,7 @@ function renderDashboard() { if (!document.getElementById("dashTaskBar")) return
     staleBtn.onclick = () => showCardFilter("任务", "task", "stale"); }
   const projStrip = $("dashProjects");
   if (projStrip) { const projects = (allProjects || []).filter((p) => p.project !== "*"); projStrip.hidden = current !== "*" || !projects.length;
-    if (!projStrip.hidden) { projStrip.innerHTML = projects.map((p) => { const tasks = (TASK_ROWS || []).filter((t) => (t.project || "") === p.project);
+    if (!projStrip.hidden) { _setHtml(projStrip, projects.map((p) => { const tasks = (TASK_ROWS || []).filter((t) => (t.project || "") === p.project);
         const active = tasks.filter((t) => !["done", "failed"].includes(String(t.state))).length;
         const agents = (window._agents || []).filter((a) => (a.project || "") === p.project); const online = agents.filter((a) => a.alive === "alive").length;
         const c = ISSUE_COUNTS[p.project]; const agentFailed = AGENTS_FAILED_PROJECTS.includes(p.project); const taskFailed = TASK_FAILED_PROJECTS.includes(p.project);
@@ -2153,7 +2153,7 @@ function renderDashboard() { if (!document.getElementById("dashTaskBar")) return
           <i class="dot ${!agentsReady || agentFailed ? "offline" : agents.length && online === agents.length ? "alive" : online > 0 ? "late" : "offline"}"></i>
           <b>${esc(p.display_name || p.project)}</b>
           <span>${activeText} · ${onlineText} · ${issueText}</span></button>`;
-      }).join(""); } }
+      }).join("")); } }
   const subStates = analyticsReady ? ANALYTICS.submission_states : null; const subUnknown = !subStates || typeof subStates !== "object"; const subParts = [
     { key: "delivered", label: "待取", color: chartColor("--chart-msg"), value: subUnknown ? 0 : (Number(subStates.delivered) || 0), unknown: subUnknown },
     { key: "collected", label: "已取", color: chartColor("--chart-sub"), value: subUnknown ? 0 : (Number(subStates.collected) || 0), unknown: subUnknown },
@@ -2182,10 +2182,9 @@ function renderDashboard() { if (!document.getElementById("dashTaskBar")) return
   const daily = analyticsReady ? (ANALYTICS.daily || []) : []; const sums = analyticsReady ? (ANALYTICS.totals || {}) : {}; $("dashTrendTotal").textContent = !analyticsReady
     ? "趋势数据不可用" : daily.length ? `${numOrDash(sums.messages)} 条消息 · ${numOrDash(sums.submissions)} 交付 · ${numOrDash(sums.issues)} Issue` : "暂无趋势数据";
   drawTrend($("dashTrendChart"), daily, analyticsReady ? "暂无活动" : "趋势数据不可用"); const trendLegend = $("dashTrendLegend");
-  if (trendLegend) trendLegend.innerHTML =
-    `<span class="muted" style="display:inline-flex;gap:5px;align-items:center"><i style="width:7px;height:7px;border-radius:2px;background:var(--chart-msg)"></i>消息</span>
+  if (trendLegend) _setHtml(trendLegend, `<span class="muted" style="display:inline-flex;gap:5px;align-items:center"><i style="width:7px;height:7px;border-radius:2px;background:var(--chart-msg)"></i>消息</span>
      <span class="muted" style="display:inline-flex;gap:5px;align-items:center"><i style="width:7px;height:7px;border-radius:2px;background:var(--chart-sub)"></i>交付</span>
-     <span class="muted" style="display:inline-flex;gap:5px;align-items:center"><i style="width:7px;height:7px;border-radius:2px;background:var(--chart-issue)"></i>Issue</span>`;
+     <span class="muted" style="display:inline-flex;gap:5px;align-items:center"><i style="width:7px;height:7px;border-radius:2px;background:var(--chart-issue)"></i>Issue</span>`);
 }
 let dashResizeTimer = null;
 window.addEventListener("resize", () => { clearTimeout(dashResizeTimer);
@@ -2222,11 +2221,11 @@ function renderAgentWork(d, live) { const st = d.stats || {};
     `<div class="agentStat ${cls}"><div class="k">${esc(k)}</div><div class="v">${esc(String(v))}</div><div class="s">${esc(s)}</div></div>`;
   const taskNote = total === null ? "任务统计不可用" : `历史任务 ${total}`; const blockedNote = blocked === null ? "统计不可用" : released === null ? "待取统计不可用"
     : (released ? `另有 ${released} 条待取` : "无"); const deliveryNote = subTotal === null ? "统计不可用" : `待裁决 ${pending ?? "—"} · 拒收 ${rejected ?? "—"}`;
-  const issueNote = issueTotal === null ? "统计不可用" : `open ${issueOpen ?? "—"}`; $("dStats").innerHTML = [
+  const issueNote = issueTotal === null ? "统计不可用" : `open ${issueOpen ?? "—"}`; _setHtml($("dStats"), [
     card("状态", statusText, workText, alive === "alive" ? "ok" : alive === "late" ? "warn" : ""),
     card("执行中", claimed ?? "—", taskNote, "accent"), card("已完成", done ?? "—", rate === null ? "完成率 —" : `完成率 ${rate}%`, "ok"),
     card("阻塞", blocked ?? "—", blockedNote, blocked ? "warn" : ""), card("交付通过", `${approved ?? "—"}/${subTotal ?? "—"}`, deliveryNote),
-    card("Issue", `${issueClosed ?? "—"}/${issueTotal ?? "—"}`, issueNote),].join(""); const taskUnknown = total === null; const parts = [
+    card("Issue", `${issueClosed ?? "—"}/${issueTotal ?? "—"}`, issueNote),].join("")); const taskUnknown = total === null; const parts = [
     { key: "claimed", label: "执行中", value: claimed ?? 0, color: TASK_COLORS.claimed, unknown: taskUnknown },
     { key: "open", label: "待领取", value: n(st.tasks_open) ?? 0, color: TASK_COLORS.open, unknown: taskUnknown },
     { key: "released", label: "待取", value: released ?? 0, color: TASK_COLORS.released, unknown: taskUnknown },
@@ -2237,8 +2236,8 @@ function renderAgentWork(d, live) { const st = d.stats || {};
     : `共 ${total} 条${total > taskList.length
         ? (taskList.length ? ` · 列表仅显示最近 ${taskList.length} 条` : " · 列表未返回")
         : ""}`;
-  $("dTaskLegend").innerHTML = parts.map((p) =>
-    `<span><i class="vizDot" style="background:${p.color}"></i>${p.label} <b>${p.unknown ? "—" : p.value}</b></span>`).join("");
+  _setHtml($("dTaskLegend"), parts.map((p) =>
+    `<span><i class="vizDot" style="background:${p.color}"></i>${p.label} <b>${p.unknown ? "—" : p.value}</b></span>`).join(""));
   drawDonut($("dTaskDonut"), parts, "任务", taskUnknown ? "统计不可用" : "暂无任务"); const bar = (label, value, denom, color) => {
     if (value === null || denom === null || !denom)
       return `<div class="workBar"><div class="t"><span>${esc(label)}</span><b>—</b></div>
@@ -2246,9 +2245,9 @@ function renderAgentWork(d, live) { const st = d.stats || {};
     const at = Math.round(value / denom * 100);
     return `<div class="workBar"><div class="t"><span>${esc(label)}</span><b>${value}/${denom}</b></div>
       <div class="barTrack"><div class="barFill" style="width:${at}%;background:${color}"></div></div></div>`;
-  }; $("dWorkBars").innerHTML = [bar("任务完成率", done, total, TASK_COLORS.done), bar("交付通过率", approved, subTotal, chartColor("--chart-msg")),
-    bar("Issue 关闭率", issueClosed, issueTotal, chartColor("--chart-purple")), bar("阻塞任务", blocked, total, TASK_COLORS.blocked),].join(""); const tasks = d.tasks || [];
-  const tasksMissing = d.stats_available?.tasks === false; $("dTasks").innerHTML = tasks.length ? tasks.map((t) => { const id = t.task_id || t.id || "";
+  }; _setHtml($("dWorkBars"), [bar("任务完成率", done, total, TASK_COLORS.done), bar("交付通过率", approved, subTotal, chartColor("--chart-msg")),
+    bar("Issue 关闭率", issueClosed, issueTotal, chartColor("--chart-purple")), bar("阻塞任务", blocked, total, TASK_COLORS.blocked),].join("")); const tasks = d.tasks || [];
+  const tasksMissing = d.stats_available?.tasks === false; _setHtml($("dTasks"), tasks.length ? tasks.map((t) => { const id = t.task_id || t.id || "";
     const to = Array.isArray(t.to) ? t.to : t.to ? [t.to] : []; const role = t.owner === detailAgent ? "owner" : to.includes(detailAgent) ? "定向"
       : t.released_by === detailAgent ? "释放" : (t.reassigned_from === detailAgent || t.reclaimed_from === detailAgent) ? "曾负责" : "";
     const ts = Number(t.updated_at || t.created_at || 0);
@@ -2259,19 +2258,19 @@ function renderAgentWork(d, live) { const st = d.stats || {};
       ${Number(t.pending_submissions || 0) ? `<span class="warnv">待取 ${Number(t.pending_submissions)}</span>` : ""}
       <span class="when" title="${ts ? new Date(ts).toLocaleString() : ""}">${ts ? ago((Date.now() - ts) / 1000) + "前" : "—"}</span></div>`;
   }).join("") : `<div class="muted">${tasksMissing ? "任务列表读取失败"
-    : (total !== null && total > 0 ? "任务列表未返回" : "暂无任务记录")}</div>`;
+    : (total !== null && total > 0 ? "任务列表未返回" : "暂无任务记录")}</div>`);
   if (!tasksMissing && tasks.length && total !== null && total > tasks.length)
     $("dTasks").insertAdjacentHTML("beforeend", `<div class="muted">列表仅显示最近 ${tasks.length} 条</div>`); const issues = d.issues || [];
   const issuesMissing = d.stats_available?.issues === false; $("dIssueSummary").textContent = issueTotal === null ? "统计不可用" : issuesMissing ? `${issueTotal} 条 · Issue 列表读取失败`
     : `${issueTotal} 条 · open ${issueOpen ?? "—"}${issueTotal > issues.length
         ? (issues.length ? ` · 列表仅显示最近 ${issues.length} 条` : " · 列表未返回")
         : ""}`;
-  $("dIssues").innerHTML = issues.length ? issues.map((i) => { const ts = Number(i.created_at || 0);
+  _setHtml($("dIssues"), issues.length ? issues.map((i) => { const ts = Number(i.created_at || 0);
     return `<div class="workRow"><span class="badge ${i.status === "open" ? "issue-open" : "issue-closed"}">${esc(i.status)}</span>
       <span class="tid">${esc(i.issue_id)}</span><span class="wtitle">${esc(i.title || "—")}</span>
       <span class="when" title="${ts ? new Date(ts).toLocaleString() : ""}">${ts ? ago((Date.now() - ts) / 1000) + "前" : "—"}</span></div>`;
   }).join("") : `<div class="muted">${issuesMissing ? "Issue 列表读取失败"
-    : (issueTotal !== null && issueTotal > 0 ? "Issue 列表未返回" : "暂无上报 Issue")}</div>`;
+    : (issueTotal !== null && issueTotal > 0 ? "Issue 列表未返回" : "暂无上报 Issue")}</div>`);
   if (!issuesMissing && issues.length && issueTotal !== null && issueTotal > issues.length)
     $("dIssues").insertAdjacentHTML("beforeend", `<div class="muted">列表仅显示最近 ${issues.length} 条</div>`); }
 function setActivityRange(days) { document.querySelectorAll("#dActivityRange [data-da-days]").forEach((b) => {
@@ -2294,19 +2293,19 @@ const LAUNCH_KIND_LABELS = { window: "窗口注入", tmux: "tmux 注入", notify
 function renderClientLaunch(client, available, fallbackSummary) { const box = $("dLaunch");
   if (!box) return; const txt = (v) => esc(decEsc(v == null ? "" : v));
   if (available === false) {
-    box.innerHTML = `<div class="launchTop"><div class="cap">客户端启动</div>
+    _setHtml(box, `<div class="launchTop"><div class="cap">客户端启动</div>
       <span class="launchBadge unknown">启动参数读取失败</span></div>
-      <div class="scopeHint">客户端状态暂时读不到；稍后刷新详情重试，其它详情不受影响。</div>`;
+      <div class="scopeHint">客户端状态暂时读不到；稍后刷新详情重试，其它详情不受影响。</div>`);
     return; }
   const launch = client && client.launch && typeof client.launch === "object" ? client.launch : null;
   const summary = fallbackSummary || (client && client.launch_summary) || null;
   if (!launch) { const auto = summary ? summary.auto === true : null; const badge = auto === true ? `<span class="launchBadge on">消息自动投送：开启</span>`
       : auto === false ? `<span class="launchBadge off">消息自动投送：关闭</span>` : `<span class="launchBadge unknown">启动参数未上报</span>`;
     const kind = summary && summary.kind && summary.kind !== "none" ? ` · ${txt(LAUNCH_KIND_LABELS[summary.kind] || summary.kind)}` : "";
-    box.innerHTML = `<div class="launchTop"><div class="cap">客户端启动</div>${badge}</div>
+    _setHtml(box, `<div class="launchTop"><div class="cap">客户端启动</div>${badge}</div>
       <div class="scopeHint">${summary
         ? `名册摘要${kind}；完整启动参数未上报，升级并重启客户端后自动采集。`
-        : "客户端尚未上报启动参数；旧版客户端升级并重启后自动采集。"}</div>`;
+        : "客户端尚未上报启动参数；旧版客户端升级并重启后自动采集。"}</div>`);
     return; }
   const delivery = launch.delivery && typeof launch.delivery === "object" ? launch.delivery : {};
   const effective = launch.effective && typeof launch.effective === "object" ? launch.effective : {}; const auto = delivery.auto === true;
@@ -2325,7 +2324,7 @@ function renderClientLaunch(client, available, fallbackSummary) { const box = $(
     const val = txt(v || "—"); const cp = copy && v && String(v) !== "—"
       ? `<button type="button" class="mini copyField" data-copy="${val}" title="复制">复制</button>` : "";
     return `<div class="launchKv"><span>${txt(k)}</span><b class="${warn ? "warnv" : ""}">${val}</b>${cp}</div>`; };
-  box.innerHTML = `<div class="launchTop"><div class="cap">客户端启动</div>
+  _setHtml(box, `<div class="launchTop"><div class="cap">客户端启动</div>
       <span class="launchBadge ${auto ? "on" : "off"}">消息自动投送：${txt(autoText)}</span></div>
     <div class="launchMeta">启动 ${txt(started)} · 最后上报 ${lastAt !== null ? txt(fmtLast(lastAt)) : "—"}</div>
     <div class="launchGrid">
@@ -2348,7 +2347,7 @@ function renderClientLaunch(client, available, fallbackSummary) { const box = $(
       <div class="launchSection"><div class="cap">生效配置</div><pre class="launchPre">${txt(effectiveJson)}</pre></div>
       <div class="launchSection"><div class="cap">参数来源</div><pre class="launchPre">${txt(sourcesJson)}</pre></div>
     </details>
-    <div class="scopeHint" style="margin-top:6px">由客户端心跳随连接上报；token、代理密码等敏感值已脱敏。</div>`;
+    <div class="scopeHint" style="margin-top:6px">由客户端心跳随连接上报；token、代理密码等敏感值已脱敏。</div>`);
 }
 function autoForwardLabel(v) { return v === "on" ? "强制开启" : v === "off" ? "强制关闭" : "跟随本地"; }
 function controlPending(remote, applied) { return !!remote && Number(remote.rev || 0) > Number(applied || 0); }
@@ -2358,7 +2357,7 @@ function renderAgentControl(client, live) { const box = $("dControl");
   const mode = remote?.auto_forward || "inherit"; const launch = client?.launch || null; const project = live?.project || current;
   const effectiveAuto = launch?.delivery?.auto === true; const hb = remote?.heartbeat_s != null ? Number(remote.heartbeat_s) : ""; const status = remote
     ? `${autoForwardLabel(mode)} · 实际投送${effectiveAuto ? "开" : "关"} · rev ${remote.rev ?? "—"}${pending ? "（等待客户端应用）" : "（已应用）"}` : "跟随本地启动参数";
-  box.innerHTML = `<div class="launchTop"><div class="cap">远程运行控制</div>
+  _setHtml(box, `<div class="launchTop"><div class="cap">远程运行控制</div>
       <span class="launchBadge ${pending ? "off" : "unknown"}">${pending ? "等待应用" : "已下发"}</span></div>
     <div class="launchMeta">${txt(status)}</div>
     <div class="ctrlGrid">
@@ -2377,7 +2376,7 @@ function renderAgentControl(client, live) { const box = $("dControl");
       <button class="mini" id="dCtrlSave" type="button">应用远程参数</button>
       <button class="ghost mini" id="dCtrlFollow" type="button">恢复跟随本地</button>
     </div>
-    <div class="ctrlHint" id="dCtrlHint">远程参数只影响自动投送、debug 日志和心跳周期；心跳 15–300 秒，留空/0 表示跟随本地。下次客户端心跳后生效。</div>`;
+    <div class="ctrlHint" id="dCtrlHint">远程参数只影响自动投送、debug 日志和心跳周期；心跳 15–300 秒，留空/0 表示跟随本地。下次客户端心跳后生效。</div>`);
   const save = async (payload) => { const btn = $("dCtrlSave");
     if (btn) btn.disabled = true;
     try { await api(`/admin/p/${encodeURIComponent(project)}/agent/${encodeURIComponent(detailAgent)}/control`, "POST", payload); showToast("远程参数已下发，等待客户端下一次心跳应用");
@@ -2392,9 +2391,9 @@ function renderAgentControl(client, live) { const box = $("dControl");
 function renderAgentDiag(client, live, available) { const box = $("dDiag");
   if (!box) return; const txt = (v) => esc(decEsc(v == null ? "" : v));
   if (available === false) {
-    box.innerHTML = `<div class="launchTop"><div class="cap">客户端诊断</div>
+    _setHtml(box, `<div class="launchTop"><div class="cap">客户端诊断</div>
       <span class="launchBadge unknown">读取失败</span></div>
-      <div class="scopeHint">客户端异常和 debug 日志暂时读不到。</div>`;
+      <div class="scopeHint">客户端异常和 debug 日志暂时读不到。</div>`);
     return; }
   const debug = client?.debug || null; const errors = Array.isArray(client?.client_errors) ? client.client_errors : [];
   const errorWindowMs = Number(client?.error_window_ms ?? 30 * 60_000); const errorWindowMin = Math.max(1, Math.round(errorWindowMs / 60_000));
@@ -2417,7 +2416,7 @@ function renderAgentDiag(client, live, available) { const box = $("dDiag");
     remote_control: client?.remote_control || live?.remote_control || null, control_applied_rev: client?.control_applied_rev ?? live?.remote_control?.applied_rev ?? null,
     delivery_health: health, debug_enabled: !!debug?.enabled, debug_logs: logs, error_window_ms: errorWindowMs, error_count_total: totalErrors,
     recent_client_errors: recentErrors, client_errors: errors, };
-  box.innerHTML = `<div class="launchTop"><div class="cap">客户端诊断</div>
+  _setHtml(box, `<div class="launchTop"><div class="cap">客户端诊断</div>
       <span class="launchBadge ${debug?.enabled ? "on" : "unknown"}">debug ${debug?.enabled ? "已开启" : "关闭"}</span>
       <span class="launchBadge ${healthCls}" style="margin-left:6px">${txt(healthLabel)}</span>
       <span class="launchBadge ${recentErrors.length ? "off" : "unknown"}" style="margin-left:6px">异常 ${recentErrors.length}（近${errorWindowMin}分）</span>
@@ -2428,7 +2427,7 @@ function renderAgentDiag(client, live, available) { const box = $("dDiag");
     <div class="diagList">${errRows || `<div class="muted">近${errorWindowMin}分钟暂无异常上报${totalErrors > 0 ? `（历史 ${totalErrors} 条已保留在诊断包）` : ""}</div>`}</div>
     <div class="cap" style="margin-top:8px">debug 日志${logs.length ? ` · ${logs.length} 条` : ""}</div>
     <div class="diagList">${logRows || `<div class="muted">${debug?.enabled ? "暂无日志" : "debug 关闭；开启后随心跳上传最近日志"}</div>`}</div>
-    <div class="ctrlHint">列表只显示近${errorWindowMin}分钟异常；更早的记录仍保留在复制诊断包中。debug 关闭时不传日志，历史记录保留上一次上传内容。</div>`;
+    <div class="ctrlHint">列表只显示近${errorWindowMin}分钟异常；更早的记录仍保留在复制诊断包中。debug 关闭时不传日志，历史记录保留上一次上传内容。</div>`);
   const copy = $("dDiagCopy");
   if (copy) copy.onclick = async () => { const text = JSON.stringify(pkg, null, 2);
     try { await navigator.clipboard.writeText(text); showToast("诊断包已复制到剪贴板"); } catch { const ta = document.createElement("textarea");
@@ -2456,12 +2455,12 @@ const SCOPE_OPTIONS = [...TASK_SCOPES, "heartbeat", "poll", "report", "ack", "pu
 function scopeList(raw) { return (Array.isArray(raw) ? raw : String(raw || "").split(",")).map((x) => String(x).trim()).filter(Boolean); }
 function renderScopeEditor(scopes) { const box = $("dScopes");
   if (!box) return; const now = new Set(scopes);
-  if (!scopes.length && detailRole === "admin") { box.innerHTML = `<div class="scopeHint">管理身份已包含全部权限；留空保存即可，也可额外勾选。</div>`; return; }
-  box.innerHTML = SCOPE_OPTIONS.map((s) => `
+  if (!scopes.length && detailRole === "admin") { _setHtml(box, `<div class="scopeHint">管理身份已包含全部权限；留空保存即可，也可额外勾选。</div>`); return; }
+  _setHtml(box, SCOPE_OPTIONS.map((s) => `
     <label class="${now.has(s) ? "on" : ""}" title="${esc(s)}">
       <input type="checkbox" value="${esc(s)}" ${now.has(s) ? "checked" : ""}>
       <span class="mono">${esc(s)}</span><span class="cap">${esc(SCOPE_LABELS[s] || "")}</span>
-    </label>`).join("");
+    </label>`).join(""));
   box.querySelectorAll("input").forEach((el) => { el.onchange = () => el.closest("label")?.classList.toggle("on", el.checked); }); }
 function setDetailReady(on) { detailReady = on;
   for (const id of DETAIL_ACTIONS) { const el = $(id);
@@ -2501,16 +2500,16 @@ function openAgent(id, project, days = detailDays) { detailDays = [7, 30, 90].in
       if (!detailHistoryPushed) { try { history.pushState({ synapseDetail: true }, "", location.href); detailHistoryPushed = true; } catch {} } }
     ov.scrollTop = 0; }
   $("dName").textContent = id; $("dMeta").textContent = "加载中…"; document.querySelectorAll("#detail [data-dq]").forEach((b) => { b.dataset.da = id; });
-  $("dMsgs").innerHTML = $("dSubs").innerHTML = ""; refreshRecentBlock();
-  $("dStats").innerHTML = $("dTasks").innerHTML = $("dIssues").innerHTML = ""; $("dLaunch").innerHTML = `<div class="scopeHint">客户端启动参数加载中…</div>`;
-  $("dControl").innerHTML = `<div class="scopeHint">远程运行控制加载中…</div>`; $("dDiag").innerHTML = `<div class="scopeHint">客户端诊断日志加载中…</div>`;
-  $("dWorkBars").innerHTML = ""; $("dTaskLegend").innerHTML = ""; $("dTaskTotal").textContent = ""; $("dIssueSummary").textContent = "";
+  _setHtml($("dMsgs"), $("dSubs").innerHTML = ""); refreshRecentBlock();
+  _setHtml($("dStats"), $("dTasks").innerHTML = $("dIssues").innerHTML = ""); _setHtml($("dLaunch"), `<div class="scopeHint">客户端启动参数加载中…</div>`);
+  _setHtml($("dControl"), `<div class="scopeHint">远程运行控制加载中…</div>`); _setHtml($("dDiag"), `<div class="scopeHint">客户端诊断日志加载中…</div>`);
+  _setHtml($("dWorkBars"), ""); _setHtml($("dTaskLegend"), ""); $("dTaskTotal").textContent = ""; $("dIssueSummary").textContent = "";
   $("dPermSummary").textContent = "加载中…"; setActivityRange(detailDays); $("dActivityMeta").textContent = `${detailDays} 天 · 加载中…`; $("dActivityNote").textContent = "";
   for (const id of ["cActMsg", "cActSub", "cActIssue"]) { const cv = $(id); const g = cv && cv.getContext("2d");
     if (cv && g) { cv.width = cv.width; g.clearRect(0, 0, cv.width, cv.height); } }
-  if (!sameAgentRefresh) { $("dToken").innerHTML = ""; const pd = $("dPermDetails"); if (pd) pd.open = false; }
+  if (!sameAgentRefresh) { _setHtml($("dToken"), ""); const pd = $("dPermDetails"); if (pd) pd.open = false; }
   $("dRole").textContent = "加载中…";
-  if (!sameAgentRefresh) $("dScopes").innerHTML = ""; const idleRemindBtn = $("dIdleRemind");
+  if (!sameAgentRefresh) _setHtml($("dScopes"), ""); const idleRemindBtn = $("dIdleRemind");
   if (idleRemindBtn) idleRemindBtn.hidden = true; setDetailReady(false); api(`/admin/p/${current}/agent/${encodeURIComponent(id)}?days=${detailDays}`).then((d) => {
     if (id !== detailAgent) return; LAST_DETAIL = d; setDetailReady(true); const hb = (d.hb || []).slice().reverse(); const role = d.agent?.role || "agent";
     const scopes = scopeList(d.agent?.scopes);
@@ -2533,7 +2532,7 @@ function openAgent(id, project, days = detailDays) { detailDays = [7, 30, 90].in
     renderScopeEditor(scopes); fillDetailProjects(); const hbVal = (k) => hb.map((x) => hasNum(x[k]) ? Number(x[k]) : null);
     drawLine($("cCpu"), hbVal("cpu_pct"), chartColor("--chart-cpu")); drawLine($("cMem"), hbVal("mem_used_mb"), chartColor("--chart-mem"));
     drawLine($("cDisk"), hbVal("disk_used_pct"), chartColor("--chart-disk")); renderAgentActivity(d.activity || { days: detailDays, available: false, daily: [] });
-    $("dMsgs").innerHTML = d.messages_available === false ? `<div class="muted">消息读取失败</div>` : ((d.messages || []).slice().reverse().map((m) => {
+    _setHtml($("dMsgs"), d.messages_available === false ? `<div class="muted">消息读取失败</div>` : ((d.messages || []).slice().reverse().map((m) => {
       const pl = m.payload || {}; const done = m.kind === "done" || pl.status === "done" || (pl.task && pl.task.state === "done");
       const pend = done ? pendingFor(String(m.sender || "")) : 0; const text = String(messageText(m)); const kindLabel = m.kind === "released"
         ? (`已交付${hasNum(pl.pending_submissions) ? ` · 待取 ${Number(pl.pending_submissions)}` : ""}`) : (done && pend ? "完成待取" : (m.kind || ""));
@@ -2542,9 +2541,9 @@ function openAgent(id, project, days = detailDays) { detailDays = [7, 30, 90].in
         <span class="muted" title="${text}">${text.slice(0, 46)}${pend
           ? ` <span class="warnv">· 交付待取 ${pend}</span>` : ""}</span>
         <span class="muted" style="margin-left:auto">${hasNum(m.at) ? new Date(Number(m.at)).toLocaleTimeString() : ""}</span></div>`;
-    }).join("") || `<div class="muted">暂无</div>`); const subsMissing = d.stats_available?.submissions === false;
+    }).join("") || `<div class="muted">暂无</div>`)); const subsMissing = d.stats_available?.submissions === false;
     const subTotal = hasNum(d.stats?.submissions_total) ? Number(d.stats.submissions_total) : null;
-    $("dSubs").innerHTML = subsMissing ? `<div class="muted">交付列表读取失败</div>` : (d.submissions || []).map((x) => `
+    _setHtml($("dSubs"), subsMissing ? `<div class="muted">交付列表读取失败</div>` : (d.submissions || []).map((x) => `
       <div class="row subrow"><span class="mono subid">${esc(x.submission_id)}</span><button type="button" class="mini copyField" data-copy="${esc(x.submission_id)}" title="复制 submission ID">复制</button><span>${x.kind}</span>
         <span class="badge ${x.state}">${x.state}</span>
         <span class="badge ${x.review_state || "pending"}">${{pending:"待裁决",accepted:"已收待批",approved:"已批准",rejected:"已拒收"}[x.review_state || "pending"] || "待裁决"}</span>
@@ -2553,32 +2552,32 @@ function openAgent(id, project, days = detailDays) { detailDays = [7, 30, 90].in
           ? `<button class="ghost" data-collect="${x.submission_id}">下载并取走</button>`
           : `<button class="ghost" data-dl="${x.submission_id}">下载</button>`}
         <span class="muted" style="margin-left:auto">${hasNum(x.created_at) ? new Date(Number(x.created_at)).toLocaleString() : "—"}</span></div>`).join("")
-      || `<div class="muted">${subTotal !== null && subTotal > 0 ? "交付列表未返回" : "暂无"}</div>`;
+      || `<div class="muted">${subTotal !== null && subTotal > 0 ? "交付列表未返回" : "暂无"}</div>`);
     if (!subsMissing && (d.submissions || []).length && subTotal !== null && subTotal > (d.submissions || []).length)
       $("dSubs").insertAdjacentHTML("beforeend", `<div class="muted">${(d.submissions || []).length
         ? `列表仅显示最近 ${(d.submissions || []).length} 条`
         : "列表未返回"}</div>`);
     (d.submissions || []).forEach((x) => SUB_STATE.set(x.submission_id, x.state)); refreshRecentBlock(); }).catch((e) => {
     $("dMeta").textContent = "加载失败：" + e.message;
-    $("dLaunch").innerHTML = `<div class="launchTop"><div class="cap">客户端启动</div>
-      <span class="launchBadge unknown">详情读取失败</span></div>`;
-    $("dControl").innerHTML = `<div class="launchTop"><div class="cap">远程运行控制</div>
-      <span class="launchBadge unknown">详情读取失败</span></div>`;
-    $("dDiag").innerHTML = `<div class="launchTop"><div class="cap">客户端诊断</div>
-      <span class="launchBadge unknown">详情读取失败</span></div>`;
-    $("dStats").innerHTML = `<div class="muted">详情读取失败，无法显示统计</div>`; $("dTaskTotal").textContent = "统计不可用"; $("dIssueSummary").textContent = "统计不可用";
-    $("dTasks").innerHTML = `<div class="muted">详情读取失败</div>`; $("dIssues").innerHTML = `<div class="muted">详情读取失败</div>`;
-    $("dSubs").innerHTML = `<div class="muted">详情读取失败</div>`; $("dMsgs").innerHTML = `<div class="muted">详情读取失败</div>`; refreshRecentBlock(); setDetailReady(false);
+    _setHtml($("dLaunch"), `<div class="launchTop"><div class="cap">客户端启动</div>
+      <span class="launchBadge unknown">详情读取失败</span></div>`);
+    _setHtml($("dControl"), `<div class="launchTop"><div class="cap">远程运行控制</div>
+      <span class="launchBadge unknown">详情读取失败</span></div>`);
+    _setHtml($("dDiag"), `<div class="launchTop"><div class="cap">客户端诊断</div>
+      <span class="launchBadge unknown">详情读取失败</span></div>`);
+    _setHtml($("dStats"), `<div class="muted">详情读取失败，无法显示统计</div>`); $("dTaskTotal").textContent = "统计不可用"; $("dIssueSummary").textContent = "统计不可用";
+    _setHtml($("dTasks"), `<div class="muted">详情读取失败</div>`); _setHtml($("dIssues"), `<div class="muted">详情读取失败</div>`);
+    _setHtml($("dSubs"), `<div class="muted">详情读取失败</div>`); _setHtml($("dMsgs"), `<div class="muted">详情读取失败</div>`); refreshRecentBlock(); setDetailReady(false);
   }); }
 function renderToken(boxId, tok, note, hintText = "只显示这一次，关掉就没了；旧 token 已同时作废。") { const box = $(boxId);
-  if (!box) return; box.innerHTML = ""; const noteRow = document.createElement("div"); noteRow.className = "row";
-  noteRow.innerHTML = `<span class="muted">${esc(note)}</span>`; const tokenRow = document.createElement("div"); tokenRow.className = "row";
+  if (!box) return; _setHtml(box, ""); const noteRow = document.createElement("div"); noteRow.className = "row";
+  _setHtml(noteRow, `<span class="muted">${esc(note)}</span>`); const tokenRow = document.createElement("div"); tokenRow.className = "row";
   const code = document.createElement("code"); code.className = "mono"; code.style.cssText = "word-break:break-all;flex:1"; code.textContent = tok;
   const copy = document.createElement("button"); copy.className = "ghost"; copy.textContent = "复制"; copy.onclick = async () => { try {
       await navigator.clipboard.writeText(tok); copy.textContent = "已复制"; } catch { copy.textContent = "长按选中复制"; } }; tokenRow.append(code, copy);
   const hint = document.createElement("div"); hint.className = "row muted"; hint.textContent = hintText; box.append(noteRow, tokenRow, hint); }
 function renderTokenError(boxId, message) { const box = $(boxId);
-  if (!box) return; box.innerHTML = ""; const row = document.createElement("div"); row.className = "row muted"; row.textContent = `操作失败：${message}`;
+  if (!box) return; _setHtml(box, ""); const row = document.createElement("div"); row.className = "row muted"; row.textContent = `操作失败：${message}`;
   box.appendChild(row); }
 function showToken(tok, note) { renderToken("dToken", tok, note); }
 async function signToken(agentId, role, ttl, boxId, label) { const scopes = baseScopesForRole(role);
@@ -2610,7 +2609,7 @@ $("btnIssueToken").onclick = async () => { if (!current || current === "*") retu
   try { await signToken(agentId, role, ttl, "issueTokenBox", "生成 token"); await loadAgents().catch(() => {}); } catch (e) { renderTokenError("issueTokenBox", e.message || e); } };
 $("dRevoke").onclick = async () => { if (!detailAgent || !current || !detailReady) return;
   if (!confirm(`吊销 ${detailAgent} 的全部 token？该 agent 会立刻断开。`)) return; await api("/admin/agents", "DELETE", { project: current, agent_id: detailAgent });
-  $("dToken").innerHTML = `<div class="row muted">已吊销。</div>`; openAgent(detailAgent); };
+  _setHtml($("dToken"), `<div class="row muted">已吊销。</div>`); openAgent(detailAgent); };
 async function changeAgentProject(keepSource) { if (!detailAgent || !current || !detailReady) return;
   const to = $("dMoveTo").value;
   if (!to || to === current) return renderTokenError("dToken", "请选择一个其它项目"); const ttl = Number($("dTtl").value || 30);
@@ -2666,7 +2665,7 @@ function bindAutoRefresh() { const sel = $("autoRef");
 function addFilter(card, placeholder, opts) { if (card.querySelector(".filterbar")) return;
   const bar = document.createElement("div"); bar.className = "filterbar"; let sel = null;
   if (opts && opts.items) { sel = document.createElement("select"); sel.className = "filterSel";
-    sel.innerHTML = opts.items.map((o) => `<option value="${o.v}">${o.label}</option>`).join(""); bar.append(sel); }
+    _setHtml(sel, opts.items.map((o) => `<option value="${o.v}">${o.label}</option>`).join("")); bar.append(sel); }
   const inp = document.createElement("input"); inp.type = "search"; inp.placeholder = placeholder; const cnt = document.createElement("span");
   cnt.className = "muted"; bar.append(inp, cnt); const body = card.querySelector(".cardBody");
   if (body) body.insertBefore(bar, body.firstChild); else card.querySelector("h2").after(bar); card._filterSel = sel; card._filterInput = inp; const apply = () => {
@@ -2728,8 +2727,8 @@ function updateBadges() { const bar = $("tabs");
 function cardsAll() { return [...document.querySelectorAll(".card")]; }
 function titleOf(c) { return (c.querySelector("h2")?.textContent || "").trim(); }
 function bindTabs() { const bar = $("tabs");
-  if (!bar || bar.dataset.done) return; bar.dataset.done = "1"; bar.innerHTML = GROUPS.map((g) =>
-    `<button data-tab="${g.id}">${g.label}<span class="cnt" data-cnt="${g.id}"></span></button>`).join("");
+  if (!bar || bar.dataset.done) return; bar.dataset.done = "1"; _setHtml(bar, GROUPS.map((g) =>
+    `<button data-tab="${g.id}">${g.label}<span class="cnt" data-cnt="${g.id}"></span></button>`).join(""));
   const saved = localStorage.getItem("hub.tab") || "overview"; const apply = (id) => { ACTIVE_TAB = id; const g = GROUPS.find((x) => x.id === id) || GROUPS[0];
     cardsAll().forEach((c) => { const t = titleOf(c); const inGroup = g.cards.some((name) => t.startsWith(name));
       const anyGroup = GROUPS.some((x) => x.cards.some((n) => t.startsWith(n))); c.style.display = !anyGroup || inGroup ? "" : "none";
@@ -2792,11 +2791,11 @@ async function loadMsgs() { if (!current) return;
   try { d = await api(`/admin/p/${project}/messages?limit=120`);
     if (!d || !Array.isArray(d.messages)) throw new Error("bad messages payload"); } catch (e) { if (current !== project) return;
     if (e instanceof AuthError) throw e; console.warn("[hub] messages failed", e); $("msgStat").textContent = "消息读取失败";
-    $("msgs").innerHTML = `<tr><td colspan="6" class="empty">消息读取失败，请稍后重试</td></tr>`; BADGES.msg = 0; updateBadges(); return; }
+    _setHtml($("msgs"), `<tr><td colspan="6" class="empty">消息读取失败，请稍后重试</td></tr>`); BADGES.msg = 0; updateBadges(); return; }
   if (current !== project) return; const rows = (d.messages || []).slice().reverse(); MSG_ROWS = rows; MSG_MAX = rows.reduce((a, m) => Math.max(a, m.seq || 0), 0);
   const lastSeen = Number(localStorage.getItem("hub.lastSeq") || 0); BADGES.msg = rows.filter((m) => (m.seq || 0) > lastSeen).length;
   if (ACTIVE_TAB === "msg") { markMsgSeen(); } else { updateBadges(); }
-  $("msgStat").textContent = rows.length ? `最近 ${rows.length} 条 · 点击行看完整内容` : ""; $("msgs").innerHTML = rows.length ? rows.map((m) => {
+  $("msgStat").textContent = rows.length ? `最近 ${rows.length} 条 · 点击行看完整内容` : ""; _setHtml($("msgs"), rows.length ? rows.map((m) => {
     const pl = m.payload || {}; const task = pl.task && typeof pl.task === "object" ? pl.task : {}; const txt = String(messageText(m));
     const done = m.kind === "done" || pl.status === "done" || task.state === "done"; const pending = done ? pendingFor(String(m.sender || "")) : 0;
     const kindLabel = done && pending ? "完成待取" : (m.kind || "");
@@ -2812,7 +2811,7 @@ async function loadMsgs() { if (!current) return;
     <tr class="msgDetail" data-msg-detail="${m.seq}" hidden>
       <td colspan="6"><pre style="margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--fg-soft)">${JSON.stringify(m, null, 2)}</pre></td>
     </tr>`;
-  }).join("") : `<tr><td colspan="6" class="empty">暂无消息</td></tr>`; reapplyFilters(); }
+  }).join("") : `<tr><td colspan="6" class="empty">暂无消息</td></tr>`); reapplyFilters(); }
 async function loadStats(fresh = false) { if (!current) return;
   const scope = current; const qs = new URLSearchParams();
   if (scope !== "*") qs.set("project", scope);
@@ -2823,7 +2822,7 @@ async function loadStats(fresh = false) { if (!current) return;
   if (scope !== current) return; STATS_DATA = d || {}; STATS_STATE = "ready"; renderStats(); }
 function renderStats() { const host = $("stats");
   if (!host) return;
-  if (!STATS_DATA) { host.innerHTML = `<div class="stat"><div class="k">${STATS_STATE === "error" ? "统计不可用" : "加载中"}</div><div class="v">—</div></div>`;
+  if (!STATS_DATA) { _setHtml(host, `<div class="stat"><div class="k">${STATS_STATE === "error" ? "统计不可用" : "加载中"}</div><div class="v">—</div></div>`);
     $("ovAt").textContent = STATS_STATE === "error" ? "读取失败" : "—"; return; }
   const d = STATS_DATA; const subKnown = d.submissions && typeof d.submissions === "object"; const sub = subKnown ? d.submissions : {};
   const issue = d.issues && typeof d.issues === "object" ? d.issues : {}; const subVals = Object.values(sub).filter(hasNum).map(Number);
@@ -2835,8 +2834,8 @@ function renderStats() { const host = $("stats");
     ["注册 agent", numOrDash(d.agents_active)], ["24h 有心跳", numOrDash(d.agents_heartbeat_24h)],
     ["待审注册", numOrDash(d.enrollments_pending), d.scope === "*" ? "全部项目" : "当前项目", "warn"], ["项目", numOrDash(d.projects)],
     ["交付", numOrDash(total), `待取 ${numOrDash(subKnown ? sub.delivered : undefined)}`, "accent"], ["Issue (open)", numOrDash(issue.open), issueNote, "warn"],];
-  host.innerHTML = items.map(([k, v, note, cls]) =>
-    `<div class="stat${cls ? " " + cls : ""}"><div class="k">${k}</div><div class="v">${v}${note ? `<span class="sub">${note}</span>` : ""}</div></div>`).join("");
+  _setHtml(host, items.map(([k, v, note, cls]) =>
+    `<div class="stat${cls ? " " + cls : ""}"><div class="k">${k}</div><div class="v">${v}${note ? `<span class="sub">${note}</span>` : ""}</div></div>`).join(""));
   const at = d.generated_at ?? d.at; const stamp = hasNum(at) ? new Date(Number(at)).toLocaleTimeString() : "—";
   const scopeText = d.scope === "*" ? "全部项目" : (d.scope || current); $("ovAt").textContent = STATS_STATE === "stale"
     ? `${stamp} · ${scopeText} · 上次成功，刷新失败` : `${stamp} · ${scopeText}${d.cached ? " · 缓存" : ""}`; }
@@ -2860,9 +2859,9 @@ function setProjectPanels(enabled) { document.body.classList.toggle("view-all", 
   if (enabled) { const hint = $("sndHint");
     if (!hint.textContent || hint.textContent.startsWith("全部项目")) { hint.textContent = "按 agent 的 poll 周期（默认 8~60s）送达"; }
     $("bHint").textContent = ""; return; }
-  $("taskStat").textContent = "加载全部项目任务…"; $("tasks").innerHTML = `<tr><td colspan="8" class="empty">加载全部项目任务…</td></tr>`; $("subStat").textContent = "全部项目视图不汇总";
-  $("subs").innerHTML = `<tr><td colspan="8" class="empty">选择具体项目查看交付箱</td></tr>`; $("msgStat").textContent = "";
-  $("msgs").innerHTML = `<tr><td colspan="6" class="empty">选择具体项目查看消息流</td></tr>`; $("sndWho").innerHTML = ""; $("sndHint").textContent = "全部项目视图为只读；请选择具体项目后再发送";
+  $("taskStat").textContent = "加载全部项目任务…"; _setHtml($("tasks"), `<tr><td colspan="8" class="empty">加载全部项目任务…</td></tr>`); $("subStat").textContent = "全部项目视图不汇总";
+  _setHtml($("subs"), `<tr><td colspan="8" class="empty">选择具体项目查看交付箱</td></tr>`); $("msgStat").textContent = "";
+  _setHtml($("msgs"), `<tr><td colspan="6" class="empty">选择具体项目查看消息流</td></tr>`); _setHtml($("sndWho"), ""); $("sndHint").textContent = "全部项目视图为只读；请选择具体项目后再发送";
   $("bHint").textContent = "全部项目视图为只读；请选择具体项目后再广播"; const alertEl = $("deliveryAlert");
   if (alertEl) alertEl.hidden = true; document.title = BASE_TITLE; BADGES.deli = 0; BADGES.msg = 0; BADGES.task = 0; updateBadges(); TASK_ROWS = []; TASK_LOADED = false;
   TASK_PARTIAL = 0; TASK_FAILED_PROJECTS = []; SUB_ROWS = []; SUB_STATE = new Map(); SUB_COUNTS = null; lastPending = null; const ov = $("detail");

@@ -1312,7 +1312,7 @@ async function activeTaskLimitFor(env: Env, project: string, agentId: string): P
   const d: any = r && r.ok ? await r.json().catch(() => ({})) : {}; const n = Number(d?.limit ?? 0); return Number.isFinite(n) && n > 0 ? n : ACTIVE_TASK_LIMIT; }
 async function listMyTasks(env: Env, project: string, url: URL, agentId: string) { const raw = Number(url.searchParams.get("limit") ?? 50);
   const limit = Number.isFinite(raw) ? Math.max(1, Math.min(100, raw)) : 50;
-  const [allTasks, taskLim] = await Promise.all([projectTasks(env, project), activeTaskLimitFor(env, project, agentId)]);
+  const [allTasks, taskLim] = await Promise.all([projectTasks(env, project, "", agentId), activeTaskLimitFor(env, project, agentId)]);
   const mine = allTasks.filter((t: any) => taskBelongsToAgent(t, agentId)).sort((a: any, b: any) => Number(b.updated_at ?? b.created_at ?? 0) - Number(a.updated_at ?? a.created_at ?? 0));
   const active = mine.filter((t: any) => t.state === "claimed" && t.owner === agentId).length; const tasks = mine.slice(0, limit).map((t: any) => agentTaskView(t, agentId));
   return json({ tasks, count: tasks.length, mine: true, quota: { limit: taskLim, active_tasks: active } }); }
@@ -1600,15 +1600,18 @@ function normalizeRefs(raw: unknown): { refs: NormalizedRef[]; error?: string } 
     if (rr.bytes !== undefined && Number.isFinite(Number(rr.bytes))) item.bytes = Number(rr.bytes); refs.push(item); }
   return { refs }; }
 const _ptInflight = new Map<string, Promise<any[]>>();
-async function projectTasks(env: Env, project: string, state = ""): Promise<any[]> {
-  const ck = `pt:${project}:${state}`;
+async function projectTasks(env: Env, project: string, state = "", agent = ""): Promise<any[]> {
+  const ck = `pt:${project}:${state}:${agent}`;
   const hit = _isoCache.get(ck);
   if (hit && hit.exp > Date.now()) return hit.val;
   const inflight = _ptInflight.get(ck);
   if (inflight) return inflight;
   const p = (async () => {
     const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
-    const url = state ? `https://do/tasks/list?state=${encodeURIComponent(state)}` : "https://do/tasks/list";
+    const qs: string[] = [];
+    if (state) qs.push(`state=${encodeURIComponent(state)}`);
+    if (agent) qs.push(`agent=${encodeURIComponent(agent)}`);
+    const url = qs.length ? `https://do/tasks/list?${qs.join("&")}` : "https://do/tasks/list";
     const r = await stub.fetch(new Request(url));
     const d: any = await r.json().catch(() => ({}));
     const list = Array.isArray(d?.tasks) ? d.tasks : [];
@@ -2332,7 +2335,10 @@ async function verifyAccessJwt(req: Request, env: Env): Promise<{ email?: string
   if (!audOk) return null; const keys = await accessKeys(team); const jwk = keys.find((k) => k.kid === header.kid);
   if (!jwk) return null; const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
   const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64urlToBytes(s), new TextEncoder().encode(`${h}.${p}`)); return ok ? { email: payload.email } : null; }
-async function loadPolicy(env: Env): Promise<{ mode: "all" | "list"; projects: string[] }> { const row = await env.DB.prepare("SELECT mode, projects_json FROM admin_policy WHERE scope = '*'").first<any>();
+async function loadPolicy(env: Env): Promise<{ mode: "all" | "list"; projects: string[] }> {
+  return isoCached("policy", 15_000, () => _loadPolicy(env));
+}
+async function _loadPolicy(env: Env): Promise<{ mode: "all" | "list"; projects: string[] }> { const row = await env.DB.prepare("SELECT mode, projects_json FROM admin_policy WHERE scope = '*'").first<any>();
   if (!row) return { mode: "all", projects: [] }; let projects: string[] = [];
   try { projects = JSON.parse(row.projects_json ?? "[]"); } catch { projects = []; }
   return { mode: row.mode === "list" ? "list" : "all", projects }; }

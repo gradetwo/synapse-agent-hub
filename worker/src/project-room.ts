@@ -521,7 +521,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       case "observability": return this.observability(body);
       case "ci/status": return this.ciStatus();
       case "tasks/submission-settled": return this.submissionSettled(body);
-      case "tasks/list": return this.listTasks(url.searchParams.get("state"));
+      case "tasks/list": return this.listTasks(url.searchParams.get("state"), url.searchParams.get("agent"));
       case "tasks/active-load": return this.activeLoad(body);
       case "tasks/get":    return this.getTask(body);
       case "tasks/create": return this.createTask(body);
@@ -1372,10 +1372,22 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (!agentId) return json({ error: "agent_id_required" }, 422);
     if (b?.seen === true) await this.markAgentAlive(agentId); return json({ agent_id: agentId, ...(await this.activeTaskLoad(agentId)),
                   limit: await this.activeTaskLimit(agentId) }); }
-  private async listTasks(stateFilter: string | null = null) { const now = Date.now(); const sf = stateFilter ? String(stateFilter).trim() : "";
-    const ckey = `${sf}:${this.st.taskVer}:${this.st.agentVer}:${Math.floor(now / 1000)}`;
+  private async listTasks(stateFilter: string | null = null, agentFilter: string | null = null) {
+    const now = Date.now(); const sf = stateFilter ? String(stateFilter).trim() : ""; const af = agentFilter ? String(agentFilter).trim() : "";
+    const ckey = `${sf}:${af}:${this.st.taskVer}:${this.st.agentVer}:${Math.floor(now / 1000)}`;
     if (this.listTasksCache?.key === ckey) { return new Response(this.listTasksCache.body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
-    const sourceTasks = sf ? this.st.tasksWithState(sf) : [...this.st.tasks.values()];
+    let sourceTasks: any[];
+    if (af) {
+      const seen = new Set<string>(); sourceTasks = [];
+      for (const t of [...this.st.tasksForOwner(af), ...this.st.tasksForTo(af)]) {
+        const tid = String(t?.task_id ?? t?.id ?? "");
+        if (tid && !seen.has(tid)) { seen.add(tid); if (!sf || t.state === sf) sourceTasks.push(t); }
+      }
+    } else if (sf === "active") {
+      sourceTasks = this.st.tasksWithStates("open", "claimed", "blocked", "released");
+    } else {
+      sourceTasks = sf ? this.st.tasksWithState(sf) : [...this.st.tasks.values()];
+    }
     const r = { values: () => sourceTasks }; const agents = new Map<string, any>();
     for (const a of (await this.st.list<any>({ prefix: "agent:" })).values()) agents.set(a.agent_id, a); const queuedBy = new Map<string, any[]>();
     for (const t of r.values()) { const anyT: any = t;
@@ -1987,7 +1999,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         `stuck_owner_failover：${String(t.to)} work=busy/surface=idle，${this.dispatchStateOf(t)} 单已改派`); moved++; }
     return { moved, skipped: moved ? undefined : "no_idle_same_kind" }; }
   private async releaseOrphanClaims(now: number) { const minMs = Math.max(60_000, Number((this.env as any).ORPHAN_IDLE_MS ?? 30 * 60_000));
-    const tasks = await this.listRawTasks(); let released = 0; let headless = 0; let headlessSkipped = 0; let interactiveSkipped = 0;
+    const tasks = this.st.tasksWithState("claimed"); let released = 0; let headless = 0; let headlessSkipped = 0; let interactiveSkipped = 0;
     for (const t of tasks) { if (!t || t.state !== "claimed" || !t.owner) continue;
       if (Number(t.pending_submissions ?? 0) > 0) continue;
       if (now - Number(t.claimed_at ?? t.updated_at ?? now) < minMs) continue; const rec: any = await this.st.get(`agent:${t.owner}`).catch(() => null);
