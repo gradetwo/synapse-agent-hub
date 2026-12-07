@@ -134,7 +134,16 @@ POST /admin/p/{project}/tasks/allocate-id     # 只预取任务号，body {id_pr
 POST /admin/p/{project}/tasks/close           # 完成
 POST /admin/p/{project}/tasks/reclaim         # 取回；活跃租约需 force:true
 POST /admin/p/{project}/tasks/reassign        # 转派；活跃租约需 force:true
+POST /admin/p/{project}/tasks/hold            # 单条/批量 Hold 或解除，body {task_ids, hold, reason?}
 ```
+
+**任务 Hold / 暂停（2026-12-08）**：
+
+- `POST /admin/p/{project}/tasks/hold`，body `{ task_ids: string[], hold: boolean, reason?: string }`；`task_ids` 也接受单条 `task_id` 字符串，服务端去重，单次最多 100 条。
+- `hold:true` 后任务写入 `hold/hold_reason/hold_at/hold_by`，`dispatch_state:"held"`，清空 `notified_at/next_retry_at`，并保留 `to` 原定向关系；`claim` 返回 `409 task_on_hold`，`claim-next`、队列提升、自动重派、通知超时回收和租约回收都会跳过它。
+- 可 Hold 的任务：`open`、`blocked`、`released`；`done/failed` 拒绝。`claimed` 任务允许设置 Hold，但**不中断当前执行**，只阻止完成/释放后的再次派发；要立即停止先走 `tasks/reclaim`（活跃租约需 `force:true`）。
+- `hold:false` 解除：`open` 恢复 `dispatch_state:"queued"`，有 `to` 时立即尝试重派；`claimed` 恢复 `active`；`blocked/released` 回到 `closed`。响应返回 `{ok, hold, held, released, skipped, results:[{task_id,ok,state,dispatch_state,error?,warning?}]}`。
+- 审计事件：open/blocked/released 写 `task.held`（`work_item:false`，客户端会清掉该任务已排队的工作项）；claimed 写 `task.hold_notice`（不关闭客户端 active）；解除写 `task.hold_released`。非 admin 调用返回 `admin_required`。
 
 **任务号分配（2026-12-07）**：客户端不得再按“读最大值 + 1”或时间戳自行拼号。
 

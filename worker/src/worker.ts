@@ -322,7 +322,7 @@ async function authenticate(req: Request, env: Env, project: string) { const bea
   if (ttl > 0) { if (_isoCache.size > 512) _isoCache.clear(); _isoCache.set(ckey, { exp: now + ttl, val: res }); }
   return res; }
 const ADMIN_ACTIONS = new Set(["tasks/list", "tasks/get", "tasks/active-load", "tasks/create", "tasks/allocate-id", "tasks/timeline", "tasks/submission-settled", "tasks/revive-for-submit", "tasks/blocked-aging",
-  "tasks/annotate-block", "observability", "ci/status", "broadcast", "agent/list", "agent/get", "agent/control", "agent/activity", "agents/config", "agents/idle-list", "agents/idle-remind", "agent/remove",
+  "tasks/hold", "tasks/annotate-block", "observability", "ci/status", "broadcast", "agent/list", "agent/get", "agent/control", "agent/activity", "agents/config", "agents/idle-list", "agents/idle-remind", "agent/remove",
   "webhook/get", "webhook/set", "webhook/test", "snapshot", "cron/tick",]);
 function need(action: string): string | null { if (action.startsWith("heartbeat")) return "heartbeat";
   if (action.startsWith("ack")) return "ack";
@@ -802,6 +802,14 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required"); const r = await stub.fetch(new Request("https://do/tasks/update-body", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, project, sender: "admin" }), }));
       const d: any = await r.json().catch(() => ({})); return Response.json(d, { status: r.status }); }
+    if (action === "tasks/hold" && req.method === "POST") { const b: any = await req.json().catch(() => ({}));
+      const raw = Array.isArray(b.task_ids) ? b.task_ids : typeof b.task_ids === "string" ? [b.task_ids] : b.task_id ? [b.task_id] : [];
+      const ids = [...new Set<string>(raw.map((x: any) => String(x ?? "").trim()).filter((x: string) => !!x))];
+      if (!ids.length) return err(422, "task_ids_required"); if (ids.length > 100) return err(422, "too_many_tasks");
+      if (ids.some((x) => x.length > 128)) return err(422, "bad_task_id");
+      const r = await stub.fetch(new Request("https://do/tasks/admin-hold", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ project, sender: "admin", task_ids: ids, hold: b.hold !== false, reason: String(b.reason ?? "").slice(0, 240) }), }));
+      return Response.json(await r.json().catch(() => ({})), { status: r.status }); }
     if (action === "tasks/merge" && req.method === "POST") { const b: any = await req.json().catch(() => ({}));
       if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required"); const r = await stub.fetch(new Request("https://do/tasks/admin-merge", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, project, sender: "admin" }), }));
@@ -833,7 +841,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       const r = await stub.fetch(new Request("https://do/tasks/create", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...b, project, sender: "admin", max_per_min: quota.maxMsgsPerMin, enforce_agent_limit: false }), }));
       const d: any = await r.json().catch(() => ({}));
-      if (r.ok && d?.task_id && b.to) { const ar = await stub.fetch(new Request("https://do/agent/list")); const ad: any = await ar.json().catch(() => ({ agents: [] }));
+      if (r.ok && d?.task_id && b.to && !d.hold) { const ar = await stub.fetch(new Request("https://do/agent/list")); const ad: any = await ar.json().catch(() => ({ agents: [] }));
         const hb = (ad.agents ?? []).find((a: any) => a.agent_id === b.to); const seen = Number(hb?.last_seen_ms ?? hb?.last_hb_ms ?? 0);
         const age = seen > 0 ? Date.now() - seen : Infinity; d.wake = d.wake ?? { channel: "inbox", target: b.to, online: age <= 300_000,
                              alive: age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline" }; const warning = await taskLoadWarning(stub, String(b.to));

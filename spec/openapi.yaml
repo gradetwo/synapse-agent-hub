@@ -1278,6 +1278,33 @@ paths:
       responses:
         '200': { description: '已转派，返回 task；目标已 claim 任务>5 时附 warning，仍转派' }
         '409': { description: task_done / task_active_lease }
+  /admin/p/{project}/tasks/hold:
+    post:
+      summary: 单条或批量 Hold / 解除 Hold 任务
+      description: hold=true 后任务进入 dispatch_state=held，claim 返回 409 task_on_hold，claim-next/队列提升/自动回收跳过；claimed 任务只设置标志、不中断当前执行，需先 reclaim 才能立即停止。单次最多 100 条。
+      parameters:
+        - $ref: '#/components/parameters/Project'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hold]
+              properties:
+                task_ids:
+                  oneOf:
+                    - type: array
+                      maxItems: 100
+                      items: { type: string }
+                    - type: string
+                task_id: { type: string, description: 兼容单条调用；与 task_ids 二选一 }
+                hold: { type: boolean }
+                reason: { type: string, maxLength: 240 }
+      responses:
+        '200': { description: '{ ok, hold, held, released, skipped, results:[{task_id, ok, state, dispatch_state, error?, warning?}] }' }
+        '403': { description: admin_required }
+        '422': { description: task_ids_required / too_many_tasks / bad_task_id }
   /admin/p/{project}/issues:
     get:
       summary: Issue 台账

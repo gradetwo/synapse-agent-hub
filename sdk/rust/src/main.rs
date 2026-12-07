@@ -489,7 +489,7 @@ fn event_task_id(event: &Value) -> Option<&str> { event["task_id"].as_str().or_e
 fn event_closes_active(cfg: &Cfg, event: &Value) -> bool { let Some(kind) = event["type"].as_str() else { return false; };
     if !matches!(kind, "task.done" | "task.released" | "task.blocked" | "task.failed"
         | "task.dead_lettered" | "task.retry_scheduled" | "task.reopened"
-        | "task.reclaimed" | "task.reassigned" | "task.requeued")
+        | "task.reclaimed" | "task.reassigned" | "task.requeued" | "task.held")
     { return false; }
     let Some(id) = event_task_id(event) else { return false; };
     if active_task_id(cfg).as_deref() != Some(id) { return false; }
@@ -530,11 +530,12 @@ impl SurfacePump {
                 if is_task_lifecycle(&m) { if idx < self.pending.len() { self.pending.remove(idx); }
                     self.pending.retain(|p| !same_message(p, &m)); let tid = lifecycle_task_id(&m).map(|s| s.to_string());
                     let kind = m["kind"].as_str().unwrap_or("<missing>"); let closes = matches!(kind, "done" | "released" | "blocked" | "open" | "reclaimed"
-                             | "reassigned_away" | "reclaimed_away" | "closed"); let known_non_close = matches!(kind, "claimed" | "updated" | "task.updated" | "task.claimed"
+                             | "reassigned_away" | "reclaimed_away" | "closed" | "held"); let known_non_close = matches!(kind, "claimed" | "updated" | "task.updated" | "task.claimed"
                              | "task.released" | "task.dispatched" | "task.queued"
                              | "task.created" | "task.reopened" | "task.retried"
                              | "task.retry_scheduled" | "task.failed" | "task.dead_lettered"
-                             | "task.merged" | "reassigned" | "requeued" | "dead_lettered");
+                             | "task.merged" | "reassigned" | "requeued" | "dead_lettered"
+                             | "hold_notice" | "hold_released");
                     if !closes && !known_non_close { eprintln!("[surface] 未知任务生命周期消息 kind={kind} seq={} task={:?}，已出队；请升级客户端或检查协议", seq, tid); }
                     if let Some(id) = &tid { if active.as_deref() == Some(id.as_str()) { active_task_clear(&self.cfg, Some(id)); active = None;
                             let mut st = self.status.lock().unwrap(); st.active_task = None; st.active_seq = 0; st.state = "idle".into(); }

@@ -107,8 +107,16 @@ tr:hover td{background:var(--surface-hover)}
 .badge.claimed{color:var(--accent-text);border-color:var(--accent-border-soft);background:var(--surface-accent)}
 .badge.released{color:var(--warn-text);border-color:var(--warn-border);background:var(--surface-warn)}
 .badge.blocked{color:var(--bad-text);border-color:var(--bad-border);background:var(--surface-bad)}
+.badge.held{color:var(--warn-text);border-color:var(--warn-border);background:var(--surface-warn)}
 .blockedReason{color:var(--warn-text);border-left:2px solid var(--warn-border-strong); padding-left:6px;margin-top:4px;font-size:11px;line-height:1.45;white-space:normal;
 max-width:320px;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.holdReason{color:var(--warn-text);border-left:2px solid var(--warn-border-strong);padding-left:6px;margin-top:4px;font-size:11px;line-height:1.45;white-space:normal;
+max-width:360px;overflow-wrap:anywhere}
+.taskHoldBar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 14px 10px;border-bottom:1px solid var(--line-soft)}
+.taskHoldBar #taskHoldSel{font-size:12px;min-width:52px}
+.taskHoldBar button{min-height:34px;padding:0 10px;font-size:13px}
+.taskPick{width:15px;height:15px;margin:0 5px 0 0;vertical-align:-2px;accent-color:var(--accent)}
+@media(max-width:720px){.taskHoldBar{padding:6px 2px 8px}.taskHoldBar button{flex:1 1 auto}}
 .badge.done{color:var(--ok-soft);border-color:var(--ok-border);background:var(--surface-ok)}
 .badge.failed{color:var(--bad-text);border-color:var(--bad-border);background:var(--surface-bad)}
 .badge.pending{color:var(--warn-text);border-color:var(--warn-border);background:var(--surface-warn)}
@@ -766,7 +774,12 @@ font-size:12px;line-height:1.2;white-space:nowrap;touch-action:manipulation}
 <option value="0">P0 · 最紧急</option> <option value="1">P1 · 高</option> <option value="2" selected>P2 · 普通</option> <option value="3">P3 · 低</option> </select> </label>
 <label>截止时间<input id="taskDeadline" type="datetime-local" autocomplete="off"></label>
 <label>最多尝试<input id="taskMaxAttempts" type="number" min="1" max="10" value="3"></label> </div>
-<label>正文<textarea id="taskBody" placeholder="补丁范围、验收口径、依赖任务…"></textarea></label> </div> <table> <thead><tr>
+<label>正文<textarea id="taskBody" placeholder="补丁范围、验收口径、依赖任务…"></textarea></label> </div>
+<div class="taskHoldBar" id="taskHoldBar"><span class="muted" id="taskHoldSel">已选 0</span>
+<button type="button" class="ghost" id="taskHoldPick">全选当前</button>
+<button type="button" class="ghost" id="taskHoldApply">Hold 选中</button>
+<button type="button" class="ghost" id="taskHoldClear">解除选中</button>
+<span class="muted" style="font-size:11px">Hold 会暂停领取与重派；执行中的任务先取回再停止。</span></div> <table> <thead><tr>
 <th>任务</th><th>状态</th><th>执行节点</th><th>租约</th><th class="num">待取</th><th class="num">裁决</th><th>更新</th><th>操作</th> </tr></thead>
 <tbody id="tasks"><tr><td colspan="8" class="empty">选择具体项目查看任务</td></tr></tbody> </table> </div> <div class="card" id="obsCard">
 <h2>效率观测 <span class="muted" id="obsStat">—</span></h2> <div class="scopeHint" style="padding:0 14px 10px;margin:0">
@@ -1320,14 +1333,27 @@ function taskRow(t, isAll) { const id = String(t.task_id || t.id || "");
   const st = String(t.state || "open"); const assigned = String(t.to || t.owner || "");
   const { tr, cells } = makeTableRow(["", "", "", "", "num", "num", "muted", ""]); tr.dataset.taskId = id;
   tr.dataset.state = st; tr.dataset.stale = taskIsStale(t) ? "1" : "0"; tr.dataset.review = String(Number(t.pending_review ?? 0));
+  tr.dataset.hold = t.hold === true ? "1" : "0";
   tr.dataset.project = String(t.project || current); const proj = document.createElement("span"); proj.className = "muted"; proj.style.fontSize = "10px";
   const br = document.createElement("br");
   if (isAll) { proj.textContent = decEsc(t.project || "—"); } else { proj.hidden = true; br.hidden = true; }
   const idSpan = document.createElement("span"); idSpan.className = "mono"; idSpan.textContent = decEsc(id); const title = document.createElement("div");
   title.className = "muted"; title.style.whiteSpace = "normal"; title.style.maxWidth = "240px"; title.textContent = decEsc(t.title || "");
-  cells[0].append(proj, br, idSpan, title); const stateBadge = document.createElement("span");
-  const known = ["open", "claimed", "released", "blocked", "done", "failed"]; stateBadge.className = `badge ${known.includes(st) ? st : "open"}`;
-  stateBadge.textContent = st === "blocked" ? "阻塞等待" : taskStateLabel(st, t); cells[1].append(stateBadge);
+  cells[0].append(proj, br, idSpan, title); const picked = document.createElement("input"); picked.type = "checkbox"; picked.className = "taskPick";
+  picked.dataset.taskPick = id; picked.title = isAll ? "全部项目视图只读" : "选择该任务做批量 Hold"; picked.disabled = !!isAll;
+  cells[0].prepend(picked); const stateBadge = document.createElement("span");
+  const held = t.hold === true; const known = ["open", "claimed", "released", "blocked", "done", "failed"];
+  stateBadge.className = `badge ${held ? "held" : (known.includes(st) ? st : "open")}`;
+  stateBadge.textContent = held ? (st === "claimed" ? "执行中 · Hold" : "已 Hold") : (st === "blocked" ? "阻塞等待" : taskStateLabel(st, t));
+  if (held) { const reason = String(t.hold_reason || "").trim() || "管理侧暂停"; const by = String(t.hold_by || "admin").trim();
+    const at = Number(t.hold_at || 0); stateBadge.title = `Hold：${reason}；操作人 ${by}${at ? `；${new Date(at).toLocaleString()}` : ""}`;
+  }
+  cells[1].append(stateBadge);
+  if (held) { const reason = String(t.hold_reason || "").trim() || "管理侧暂停"; const by = String(t.hold_by || "admin").trim();
+    const at = Number(t.hold_at || 0); const hint = document.createElement("div"); hint.className = "holdReason";
+    hint.textContent = `Hold：${reason}${by ? ` · ${by}` : ""}${at ? ` · ${new Date(at).toLocaleString()}` : ""}`
+      + (st === "claimed" ? " · 当前执行不中断，先取回可立即停止" : "");
+    cells[0].append(hint); }
   if (st === "blocked") { const reason = String(t.blocked_reason || "").trim(); const by = String(t.blocked_by || t.released_by || "").trim();
     const unblock = String(t.unblock_when || "").trim(); const bits = ["不要开工", reason && reason !== "unspecified" ? `原因：${reason}` : "原因：未说明",
       by ? `发起：${by}` : "", unblock ? `解除：${unblock}` : "",].filter(Boolean); stateBadge.title = bits.join("；");
@@ -1377,6 +1403,10 @@ function taskRow(t, isAll) { const id = String(t.task_id || t.id || "");
     reclaim.textContent = "取回"; const select = document.createElement("select"); select.className = "mini taskRow"; select.dataset.taskAssignee = id;
     fillAgentOptions(select, assigned, true); const reassign = document.createElement("button"); reassign.type = "button"; reassign.className = "ghost mini";
     reassign.dataset.taskReassign = id; reassign.textContent = "转派"; const extra = [];
+    if (t.hold === true) { const hb = document.createElement("button"); hb.type = "button"; hb.className = "ghost mini"; hb.dataset.taskHoldRelease = id;
+      hb.textContent = "解除 Hold"; hb.title = "恢复领取与派发；open 任务会按原定向关系重新排队"; extra.push(hb); }
+    else if (st !== "done" && st !== "failed") { const hb = document.createElement("button"); hb.type = "button"; hb.className = "ghost mini"; hb.dataset.taskHold = id;
+      hb.textContent = "Hold"; hb.title = st === "claimed" ? "暂停后续重派；当前执行不会中断，先取回可立即停止" : "暂停领取与派发，保留原定向关系"; extra.push(hb); }
     if (st === "blocked") { const abn = document.createElement("button"); abn.type = "button"; abn.className = "ghost mini"; abn.dataset.taskAnnotate = id;
       abn.textContent = "补录阻塞"; abn.title = "补录/修正阻塞原因与解除条件（不改任务状态）"; extra.push(abn); }
     if (st === "failed" || t.dead_letter === true) { const retry = document.createElement("button"); retry.type = "button"; retry.className = "ghost mini";
@@ -1386,6 +1416,21 @@ function taskRow(t, isAll) { const id = String(t.task_id || t.id || "");
     cells[7].append(tl, document.createTextNode(" "), close, document.createTextNode(" "),...extra.flatMap((b) => [b, document.createTextNode(" ")]),
                     reclaim, document.createTextNode(" "), select, document.createTextNode(" "), reassign); }
   cells[7].style.whiteSpace = "nowrap"; return tr; }
+function taskSelectedIds() { return [...document.querySelectorAll("#tasks [data-task-pick]:checked")].map((x) => x.dataset.taskPick).filter(Boolean); }
+function syncTaskHoldBar() { const n = taskSelectedIds().length; const sel = $("taskHoldSel"); if (sel) sel.textContent = `已选 ${n}`;
+  for (const id of ["taskHoldApply", "taskHoldClear"]) { const b = $(id); if (b) b.disabled = current === "*" || n === 0; } }
+async function taskHoldSelected(hold) { if (current === "*") return alert("先选择具体项目再操作任务");
+  const ids = taskSelectedIds(); if (!ids.length) return alert("先勾选要操作的任务");
+  if (ids.length > 100) return alert("单次最多操作 100 个任务，请减少勾选后分批执行");
+  let reason = ""; if (hold) { reason = prompt(`给 ${ids.length} 个任务设置 Hold 原因（可留空）`, "管理侧暂停，暂不领取/开发"); if (reason === null) return; }
+  const label = hold ? "Hold" : "解除 Hold"; if (!confirm(`对 ${ids.length} 个任务执行「${label}」？${hold ? "\n执行中的任务不会被中断，只阻止后续重派；要立即停止请先取回。" : ""}`)) return;
+  try { const r = await api(`/admin/p/${current}/tasks/hold`, "POST", { task_ids: ids, hold, reason });
+    const held = Number(r.held ?? 0), released = Number(r.released ?? 0), skipped = Number(r.skipped ?? 0);
+    const failed = (r.results || []).filter((x) => !x.ok).slice(0, 2).map((x) => `${x.task_id}:${x.error || "失败"}`).join("，");
+    const warns = (r.results || []).filter((x) => x.warning).length;
+    showToast(`已${hold ? " Hold" : "解除 Hold"}：${hold ? held : released} 个${skipped ? `，跳过 ${skipped} 个` : ""}${warns ? `，${warns} 个执行中` : ""}${failed ? `；${failed}` : ""}`, 8000);
+    await loadTasks(); syncTaskHoldBar();
+  } catch (e) { alert(`${label}失败：${e.message || e}`); } }
 function fmtDur(ms) { if (ms === null || ms === undefined || ms === "") return "—";
   const n = Number(ms);
   if (!Number.isFinite(n) || n < 0) return "—";
@@ -1585,7 +1630,7 @@ function taskLease(t) { if (t.state !== "claimed") return { text: t.lease_left_m
   if (!hasNum(t.lease_left_ms)) return { text: "—", cls: "" };
   if (Number(t.lease_left_ms) <= 0) return { text: "已过期", cls: "badv" }; const s = Math.ceil(Number(t.lease_left_ms) / 1000); return t.owner_online === false
     ? { text: "节点离线", cls: "badv" } : { text: `${s}s`, cls: s <= 60 ? "warnv" : "" }; }
-function taskStateLabel(s, t) { if (s === "open") { if (!t || !t.to) return "待领取";
+function taskStateLabel(s, t) { if (t?.hold === true) return "已 Hold"; if (s === "open") { if (!t || !t.to) return "待领取";
     if (Number(t.retry_in_ms ?? 0) > 0) return "待重试";
     if (t.dispatch_state === "queued") return "排队中";
     if (t.dispatch_state === "notified") return "已下发";
@@ -1626,7 +1671,7 @@ async function loadTasks() { const project = current;
   _setHtml($("taskTo"), taskAgentOptions(keepTo));
   if (keepTo) $("taskTo").value = keepTo; window._tasks = rows; const emptyTaskText = isAll ? "全部项目还没有任务" : "当前项目还没有任务，先在上面派一件";
   $("tasks").replaceChildren(...(rows.length ? rows.map((t) => taskRow(t, isAll)) : [emptyTableRow(8, emptyTaskText)])); reapplyFilters(); renderDashboard();
-  syncBulkAvailability(); }
+  syncBulkAvailability(); syncTaskHoldBar(); }
 const ISSUE_STATE_LABEL = { open: "待处理", closed: "已关闭", merged: "已合并" };
 const ISSUE_PRIORITY_LABEL = { low: "低", normal: "普通", high: "高", urgent: "紧急" };
 function issueCountsOf(d, list) { const c = d && !Array.isArray(d) ? d.counts : null;
@@ -2697,9 +2742,9 @@ function bindFilters() { document.querySelectorAll(".card").forEach((c) => { con
         { v: "review:approved", label: "已批准" }, { v: "review:rejected", label: "已拒收" },], test: (row, v) => v === "all"
         || (v.startsWith("review:") ? (row.dataset.review || "") === v.slice(7) : (row.dataset.state || "") === v), });
     else if (/^任务/.test(t)) addFilter(c, "搜任务号 / 标题 / 节点", { items: [{ v: "all", label: "全部" }, { v: "stale", label: "滞留" },
-        { v: "open", label: "待领取" }, { v: "claimed", label: "执行中" }, { v: "released", label: "已交付待取" }, { v: "blocked", label: "已阻塞" },
+        { v: "held", label: "已 Hold" }, { v: "open", label: "待领取" }, { v: "claimed", label: "执行中" }, { v: "released", label: "已交付待取" }, { v: "blocked", label: "已阻塞" },
         { v: "failed", label: "死信/失败" }, { v: "done", label: "已完成" }, { v: "review:pending", label: "待裁决" },], test: (row, v) => v === "all"
-        || (v === "review:pending" ? Number(row.dataset.review || 0) > 0 : (v === "stale" ? row.dataset.stale === "1" : (row.dataset.state || "") === v)), });
+        || (v === "review:pending" ? Number(row.dataset.review || 0) > 0 : (v === "stale" ? row.dataset.stale === "1" : (v === "held" ? row.dataset.hold === "1" : (row.dataset.state || "") === v))), });
     else if (/^Issue/.test(t)) addFilter(c, "搜编号 / 标题 / 报告者", { items: [{ v: "all", label: "全部" }, { v: "open", label: "待处理" },
         { v: "closed", label: "已关闭" }, { v: "merged", label: "已合并" }, { v: "dispatched", label: "已派发" }, { v: "priority:urgent", label: "紧急" },
         { v: "priority:high", label: "高优先级" }, { v: "priority:normal", label: "普通优先级" }, { v: "priority:low", label: "低优先级" },], test: (row, v) => v === "all"
@@ -3050,6 +3095,12 @@ $("btnTaskCreate").onclick = async () => { if (current === "*") return alert("�
     if ($("taskDeadline")) $("taskDeadline").value = "";
     if ($("taskPriority")) $("taskPriority").value = "2";
     if ($("taskMaxAttempts")) $("taskMaxAttempts").value = "3"; await loadTasks(); setCardOpen("任务", true); } finally { $("btnTaskCreate").disabled = false; } };
+$("taskHoldPick").onclick = () => { const picks = [...document.querySelectorAll("#tasks [data-task-pick]")].filter((x) => !x.disabled);
+  const allOn = picks.length > 0 && picks.every((x) => x.checked); picks.forEach((x) => { x.checked = !allOn; }); syncTaskHoldBar(); };
+$("taskHoldApply").onclick = () => taskHoldSelected(true);
+$("taskHoldClear").onclick = () => taskHoldSelected(false);
+document.addEventListener("change", (e) => { if (e.target && e.target.matches && e.target.matches("[data-task-pick]")) syncTaskHoldBar(); });
+syncTaskHoldBar();
 document.addEventListener("click", async (e) => { const el = e.target;
   const dash = el.closest && el.closest("[data-dash-task],[data-dash-sub],[data-dash-agent],[data-dash-issue]");
   if (dash) { const taskState = dash.getAttribute("data-dash-task");
@@ -3058,7 +3109,7 @@ document.addEventListener("click", async (e) => { const el = e.target;
     const agentState = dash.getAttribute("data-dash-agent");
     if (agentState) return showCardFilter("名册", "overview", agentState); const issueState = dash.getAttribute("data-dash-issue");
     if (issueState) return showCardFilter("Issue", "issue", issueState); }
-  const btn = el.closest && el.closest("[data-revoke],[data-detail],[data-idle-remind],[data-dl],[data-collect],[data-sub-approve],[data-sub-reject],[data-unblock],[data-collect-all],[data-goto-delivery],[data-goto-project],[data-proj-edit],[data-task-close],[data-task-reclaim],[data-task-reassign],[data-task-annotate],[data-task-retry],[data-task-timeline],[data-task-merge],[data-task-requeue],[data-issue-close],[data-issue-reopen],[data-issue-merge],[data-issue-dispatch],[data-issue-view]");
+  const btn = el.closest && el.closest("[data-revoke],[data-detail],[data-idle-remind],[data-dl],[data-collect],[data-sub-approve],[data-sub-reject],[data-unblock],[data-collect-all],[data-goto-delivery],[data-goto-project],[data-proj-edit],[data-task-close],[data-task-reclaim],[data-task-reassign],[data-task-annotate],[data-task-retry],[data-task-timeline],[data-task-merge],[data-task-requeue],[data-task-hold],[data-task-hold-release],[data-issue-close],[data-issue-reopen],[data-issue-merge],[data-issue-dispatch],[data-issue-view]");
   if (btn) { const iv = btn.getAttribute("data-issue-view");
     if (iv) { const sep = iv.indexOf("|"); const project = iv.slice(0, sep), id = iv.slice(sep + 1);
       const issue = (ISSUE_ROWS || []).find((x) => (x.issue_id || "") === id && (x.project || current) === project);
@@ -3111,6 +3162,18 @@ document.addEventListener("click", async (e) => { const el = e.target;
     if (sap) return reviewSub(sap, "approved"); const srj = btn.getAttribute("data-sub-reject");
     if (srj) return reviewSub(srj, "rejected"); const ub = btn.getAttribute("data-unblock");
     if (ub) { if (!confirm(`解除 ${ub} 的封禁？`)) return; await api("/admin/security/unblock", "POST", { ip: ub }); return loadSec(); }
+    const th = btn.getAttribute("data-task-hold"); const thr = btn.getAttribute("data-task-hold-release");
+    if (th || thr) { if (current === "*") return alert("先选择具体项目再操作任务"); const id = th || thr;
+      const row = (window._tasks || []).find((x) => String(x.task_id || x.id || "") === id); const st = String(row?.state || "");
+      if (th && st === "claimed" && !confirm(`任务 ${id} 正在执行。\nHold 只阻止后续领取/重派，不会中断当前执行；要立即停止请先用「取回」。\n继续设置 Hold？`)) return;
+      let reason = ""; if (th) { reason = prompt(`设置 ${id} 的 Hold 原因（可留空）`, st === "claimed" ? "管理侧暂停，当前执行完后不再重派" : "管理侧暂停，暂不领取/开发");
+        if (reason === null) return; }
+      try { const r = await api(`/admin/p/${current}/tasks/hold`, "POST", { task_ids: [id], hold: !!th, reason });
+        const item = (r.results || [])[0] || {}; if (item.ok === false) return alert(`操作失败：${item.error || "未知错误"}`);
+        const warn = item.warning ? `；⚠️ ${item.warning}` : ""; showToast(`已${th ? " Hold" : "解除 Hold"} ${id}${warn}`, warn ? 12000 : 5000);
+        await loadTasks(); syncTaskHoldBar();
+      } catch (e) { alert(`操作失败：${e.message || e}`); }
+      return; }
     const tt = btn.getAttribute("data-task-timeline");
     if (tt) { await showTaskTimeline(tt); return; }
     const trt = btn.getAttribute("data-task-retry");

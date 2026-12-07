@@ -48,13 +48,15 @@
 
 | 类别 | 类型 |
 |---|---|
-| 任务 | `task.created`、`task.queued`、`task.dispatched`、`task.claimed`、`task.released`、`task.blocked`、`task.done`、`task.reopened`、`task.reclaimed`、`task.reassigned`、`task.failed`、`task.retry_scheduled`、`task.retried`、`task.dead_lettered`、`task.merged`、`task.requeued`、`task.updated` |
+| 任务 | `task.created`、`task.queued`、`task.dispatched`、`task.claimed`、`task.released`、`task.blocked`、`task.done`、`task.reopened`、`task.reclaimed`、`task.reassigned`、`task.failed`、`task.retry_scheduled`、`task.retried`、`task.dead_lettered`、`task.merged`、`task.requeued`、`task.held`、`task.hold_notice`、`task.hold_released`、`task.updated` |
 | 交付 | `submission.created`、`submission.reviewed`、`submission.collected`、`submission.archived` |
 | Issue | `issue.created`、`issue.closed`、`issue.reopened`、`issue.merged`、`issue.dispatched`、`issue.updated` |
 | CI | `ci.status`（main CI 红/绿/待定） |
 | 通知 | `announcement.created`、`notice.created`、`system.notice`、`report.created`、`issue.created`、`status.changed`、`alert.created` |
 
 `task.queued` 是单飞队列新增的事件：任务已创建但目标节点并发槽已满，管理端和客户端都能立刻看到“在排队”，不用等真正下发。
+
+`task.held` 表示任务被管理侧暂停，`work_item:false`，客户端应丢弃该任务已排队但未执行的工作项；`task.hold_notice` 只通知已有 active claim 的任务被 Hold，不关闭当前执行；`task.hold_released` 表示解除暂停，之后按原定向关系重新排队/派发。
 
 ## 3. 客户端接入
 
