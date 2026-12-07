@@ -1576,6 +1576,13 @@ fn proxy_for(target_host: &str) -> Option<&'static ProxyCfg> { let p = PROXY_CFG
     for pat in no_proxy.split(',') { let pat = pat.trim().trim_start_matches('.');
         if !pat.is_empty() && (target_host == pat || target_host.ends_with(&format!(".{pat}"))) { return None; } }
     Some(p) }
+/** 心跳专用 HTTP 客户端：禁用连接池，避免代理断开 TLS 后继续复用死连接
+ *  （ISS-MX6FX1UZ：REST heartbeat 持续 unexpected EOF，而 WS 正常）。 */
+fn heartbeat_agent(cfg: &Cfg) -> Agent { let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(40))
+        .max_idle_connections(0).max_idle_connections_per_host(0)
+        .user_agent(concat!("synapse-agent/", env!("CARGO_PKG_VERSION"), " (rust)"));
+    if let Some(p) = proxy_for(&host_of(&cfg.endpoint)) { if let Ok(up) = ureq::Proxy::new(&p.url) { b = b.proxy(up); } }
+    b.build() }
 fn host_of(url: &str) -> String { url.split("://").nth(1).unwrap_or(url).split(['/', ':', '?']).next().unwrap_or("").to_string() }
 fn proxy_tunnel(proxy: &ProxyCfg, target_host: &str, target_port: u16) -> Result<TcpStream, String> { let addr = format!("{}:{}", proxy.host, proxy.port)
         .to_socket_addrs().map_err(|e| format!("代理解析失败 {}：{e}", proxy.display))?.next().ok_or_else(|| format!("代理解析无结果 {}", proxy.display))?;
@@ -1725,14 +1732,17 @@ fn deliver_ws(cfg: &Cfg, agent: &Agent, base: &str, journal: &Arc<Mutex<Vec<Valu
 fn run_poll(cfg: &Cfg, agent: &Agent, base: &str, max_duration: Option<Duration>) { let poll_s = crate::profile::detect()["poll_s"].as_u64().unwrap_or(4).max(1);
     let journal: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(journal_load(&cfg.dir))); let last_msg = Arc::new(AtomicU64::new(0));
     let poll_stop = Arc::new(AtomicBool::new(false)); let surface_status = Arc::new(Mutex::new(SurfaceStatus::default())); let mut surface_pump = if cfg.surface_forward() {
-        Some(SurfacePump::new(cfg, journal.clone(), surface_status.clone())) } else { None }; let hb_handle = { let (cfg2, agent2, base2, journal2, last2, stop2, surface2) =
-            (cfg.clone_lite(), agent.clone(), base.to_string(), journal.clone(), last_msg.clone(), poll_stop.clone(), surface_status.clone()); thread::spawn(move || {
+        Some(SurfacePump::new(cfg, journal.clone(), surface_status.clone())) } else { None }; let hb_handle = { let (cfg2, base2, journal2, last2, stop2, surface2) =
+            (cfg.clone_lite(), base.to_string(), journal.clone(), last_msg.clone(), poll_stop.clone(), surface_status.clone()); thread::spawn(move || {
+            let hb_agent = heartbeat_agent(&cfg2);
             let mut hb: u64 = 0; let mut need_launch = true;
             loop { if stop2.load(Ordering::Relaxed) { break; }
                 hb += 1; let st = surface2.lock().unwrap().clone(); let queue_len = if cfg2.surface_forward() { st.queue_len } else { journal2.lock().unwrap().len() };
-                let sent_full = need_launch; let body = heartbeat_payload(&cfg2, hb, queue_len, &journal2, &surface2, sent_full); let res = agent2
-                    .post(&format!("{}/p/{}/heartbeat", base2, cfg2.project)).set("authorization", &format!("Bearer {}", cfg2.token)).set("x-sdk-version", env!("CARGO_PKG_VERSION")).send_json(body);
-                let ok = handle_heartbeat_result(res, &mut need_launch, &cfg2, &agent2, &base2);
+                let sent_full = need_launch; let body = heartbeat_payload(&cfg2, hb, queue_len, &journal2, &surface2, sent_full); let res = hb_agent
+                    .post(&format!("{}/p/{}/heartbeat", base2, cfg2.project)).set("authorization", &format!("Bearer {}", cfg2.token)).set("connection", "close").set("x-sdk-version", env!("CARGO_PKG_VERSION")).send_json(body.clone());
+                let res = if res.is_err() { hb_agent.post(&format!("{}/p/{}/heartbeat", base2, cfg2.project)).set("authorization", &format!("Bearer {}", cfg2.token))
+                    .set("connection", "close").set("x-sdk-version", env!("CARGO_PKG_VERSION")).send_json(body) } else { res };
+                let ok = handle_heartbeat_result(res, &mut need_launch, &cfg2, &hb_agent, &base2);
                 if !ok { eprintln!("[poll] heartbeat 失败 hb={hb}"); }
                 write_run_state(&cfg2.dir, &json!({ "connected": ok, "transport": "poll", "last_hb_ok": ok, "last_hb_ms": now_ms() as u64,
                     "last_msg_ms": last2.load(Ordering::Relaxed), "queue": queue_len, "unacked": journal2.lock().unwrap().len(),
@@ -1853,9 +1863,9 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool { let ws_base = base.rep
                     Err(e) => { fails += 1; eprintln!("[ws] 连接失败({fails}/6)：{e}");
                         if fails >= 6 { eprintln!("[ws] 连续失败，回退轮询"); break; } } }
                 thread::sleep(Duration::from_secs(jitter(backoff))); backoff = (backoff * 2).min(30); } }); }
-    drop(tx); { let (agent2, base2, proj, tok, aid, dir2) = (agent.clone(), base.to_string(), cfg.project.clone(), cfg.token.clone(), cfg.agent_id.clone(), cfg.dir.clone());
+    drop(tx); { let (base2, proj, tok, aid, dir2) = (base.to_string(), cfg.project.clone(), cfg.token.clone(), cfg.agent_id.clone(), cfg.dir.clone());
         let st = state.clone(); let conn3 = connected.clone(); let q3 = queue.clone(); let last3 = last_msg.clone(); let journal3 = journal.clone(); let stop3 = stop.clone();
-        let gate3 = state_gate.clone(); let surface4 = surface_status.clone(); let cfg4 = cfg.clone_lite(); thread::spawn(move || { let mut hb = 0u64;
+        let gate3 = state_gate.clone(); let surface4 = surface_status.clone(); let cfg4 = cfg.clone_lite(); thread::spawn(move || { let hb_agent = heartbeat_agent(&cfg4); let mut hb = 0u64;
             let mut need_launch = true;
             loop { if stop3.load(Ordering::Relaxed) { break; }
                 hb += 1; let (ws, ph, _q) = { let g = st.lock().unwrap(); (g.0.clone(), g.1.clone(), g.2) }; let queue_now = q3.load(Ordering::Relaxed);
@@ -1868,8 +1878,10 @@ fn run_ws(cfg: &Cfg, agent: &Agent, base: &str) -> bool { let ws_base = base.rep
                                   "launch_hash": launch_hash, "debug": debug_payload(), "errors": errors_payload(), "delivery_health": delivery_health_payload(),
                                   "queue": queue_now, "unacked": unacked});
                 if need_launch { body["launch"] = launch; }
-                let res = agent2.post(&format!("{}/p/{}/heartbeat", base2, proj)).set("authorization", &format!("Bearer {}", tok)).send_json(body);
-                let ok = handle_heartbeat_result(res, &mut need_launch, &cfg4, &agent2, &base2); let _g = gate3.lock().unwrap();
+                let res = hb_agent.post(&format!("{}/p/{}/heartbeat", base2, proj)).set("authorization", &format!("Bearer {}", tok)).set("connection", "close").send_json(body.clone());
+                let res = if res.is_err() { hb_agent.post(&format!("{}/p/{}/heartbeat", base2, proj)).set("authorization", &format!("Bearer {}", tok))
+                    .set("connection", "close").send_json(body) } else { res };
+                let ok = handle_heartbeat_result(res, &mut need_launch, &cfg4, &hb_agent, &base2); let _g = gate3.lock().unwrap();
                 let connected_now = conn3.load(Ordering::Relaxed); write_run_state(&dir2, &json!({ "connected": connected_now, "transport": "ws", "last_hb_ok": ok,
                     "last_hb_ms": now_ms() as u64, "last_msg_ms": last3.load(Ordering::Relaxed), "queue": queue_now, "unacked": unacked,
                     "surface": {"kind": surface_kind(&cfg4), "state": surf.state, "active_task_id": surf.active_task.clone(), "queue": surf.queue_len},

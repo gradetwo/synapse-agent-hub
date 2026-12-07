@@ -1756,8 +1756,13 @@ function validateReceiptText(text: string, baseSha: string, opts: { kind?: strin
   if (fields.base && /^[a-f0-9]{7,64}$/i.test(fields.base)) { const rb = String(fields.base).toLowerCase(); const sb = String(baseSha).toLowerCase();
     if (!(rb.startsWith(sb) || sb.startsWith(rb))) issues.push("receipt_base_mismatch"); }
   return issues; }
-async function submissionReceiptBase(env: Env, project: string, refs: NormalizedRef[]): Promise<string | null> { const receipt = refs.find((r) => { const n = refBaseName(r);
-    return /(^|[-_.])(receipt|回执)([-_.]|$)/i.test(n) || n.startsWith("receipt") || n.startsWith("回执"); });
+function isReceiptRefName(n: string): boolean { return /(^|[-_.])(receipt|回执)([-_.]|$)/i.test(n) || n.startsWith("receipt") || n.startsWith("回执"); }
+function isTextReceiptRef(r: NormalizedRef): boolean { return /\.(md|markdown|txt|ya?ml)$/i.test(refBaseName(r)); }
+function pickReceiptRef(refs: NormalizedRef[]): NormalizedRef | undefined {
+  const named = refs.filter((r) => isReceiptRefName(refBaseName(r)));
+  return named.find(isTextReceiptRef) || named.find((r) => !/\.(zip|patch|diff|docx|pdf|html?)$/i.test(refBaseName(r))) || named[0];
+}
+async function submissionReceiptBase(env: Env, project: string, refs: NormalizedRef[]): Promise<string | null> { const receipt = pickReceiptRef(refs);
   if (!receipt) return null;
   try { const obj = await env.BLOBS.get(`p/${project}/artifacts/${receipt.sha256}`);
     if (!obj || Number(obj.size ?? 0) > PATCH_MAX_BYTES) return null; const fields = parseReceiptFields(await obj.text());
@@ -1768,8 +1773,13 @@ function receiptDeclaredPaths(text: string): string[] { const fields = parseRece
   for (const key of RECEIPT_PATH_FIELDS) { const v = fields[key];
     if (!v) continue;
     for (const tok of String(v).split(/[,;，；、\s]+/)) {
-      const p = tok.replace(/^[`'"]+|[`'"]+$/g, "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+      const p = tok.replace(/^[`'"]+|[`'"]+$/g, "")
+        .replace(/^[\(\[\{<【（「《]+/, "")
+        .replace(/[\)\]\}>】）」》]+$/, "")
+        .replace(/[.,;:!?，。；：！？]+$/, "")
+        .replace(/\\/g, "/").replace(/^\.\//, "").trim();
       if (!p || /^<.*>$/.test(p)) continue;
+      if (/^(?:\/|[A-Za-z]:[\\/]|~[\\/])/.test(p)) continue; // 机器本地绝对路径不作为随交付产物校验
       if (/^(n\/?a|none|no|not[_-]?applicable|不适用|无|-|—)$/i.test(p)) continue;
       if (!/[./]/.test(p) || p.length > 200) continue;
       if (/^([/\\]|~[/\\]|[A-Za-z]:[/\\])/.test(p)) continue; out.add(p); } }
@@ -2042,8 +2052,7 @@ async function deliveryFormatContentMissing(env: Env, project: string, kindRaw: 
   if (!docLike && kind !== "patch" && kind !== "bundle") return []; const c: any = checksRaw && typeof checksRaw === "object" ? checksRaw : {};
   const testsApplicable = !(c?.applicable === false || (c?.tests && typeof c.tests === "object" && c.tests.applicable === false));
   const pick = (re: RegExp, fallback?: (n: string) => boolean) => refs.find((r) => re.test(refBaseName(r)) || (fallback ? fallback(refBaseName(r)) : false));
-  const patchRef = docLike ? undefined : pick(/\.(patch|diff)$/i, (n) => /patch|diff/.test(n)); const receiptRef = pick(/(^|[-_.])(receipt|回执)([-_.]|$)/i,
-                          (n) => n.startsWith("receipt") || n.startsWith("回执")); const issues: string[] = [];
+  const patchRef = docLike ? undefined : pick(/\.(patch|diff)$/i, (n) => /patch|diff/.test(n)); const receiptRef = pickReceiptRef(refs); const issues: string[] = [];
   const read = async (ref: NormalizedRef, label: string): Promise<string | null> => { try { const obj = await env.BLOBS.get(`p/${project}/artifacts/${ref.sha256}`);
       if (!obj) { issues.push(`${label}_blob_missing`); return null; }
       if (Number(obj.size ?? 0) > PATCH_MAX_BYTES) { issues.push("patch_too_large"); return null; }
@@ -2054,6 +2063,8 @@ async function deliveryFormatContentMissing(env: Env, project: string, kindRaw: 
     if (bad) issues.push(bad); const exists = await baseCommitExists(env, project, baseSha, repoOverride);
     if (exists === false) issues.push("base_sha_not_remote"); }
   const receiptText = receiptRef ? await read(receiptRef, "receipt") : null;
+  if (receiptRef && !isTextReceiptRef(receiptRef)) issues.push("receipt_ref_not_text");
+  if (receiptText && Object.keys(parseReceiptFields(receiptText)).length === 0) issues.push("receipt_parse_empty");
   if (containsSecret(`${patchText ?? ""}\n${receiptText ?? ""}`)) issues.push("secret_detected");
   if (receiptText) { issues.push(...validateReceiptText(receiptText, baseSha, { kind, testsApplicable }));
     issues.push(...await receiptArtifactsMissing(env, project, refs, receiptText)); }
@@ -2073,7 +2084,7 @@ function deliveryChecksMissing(kindRaw: unknown, checksRaw: unknown): string[] {
 function deliveryFormatError(project: string, kind: string, missing: string[]) { const expected: Record<string, string> = { patch_file: "*.patch 或 *.diff（代码补丁）", receipt_file: "RECEIPT.md 或 *-receipt.*（执行回执）",
     report_body: "*.md / *.txt / *.pdf（报告正文）", checks_tests: 'checks 里带 {"tests":{"passed":N,"failed":M}} 或 suites[]；文档单用 kind=doc，或声明 {"tests":{"applicable":false,"reason":"..."}}', patch_content_invalid: "合法 unified diff：文件头、@@ hunk 头、hunk 行数完整", patch_header_missing: "补丁需含 diff --git 或 ---/+++ 文件头", patch_file_header_missing: "补丁需至少一个文件头",
     patch_hunk_missing: "补丁需至少一个 @@ hunk", patch_hunk_mismatch: "@@ 声明的旧/新行数必须与实际的 -/+/空格行数一致", patch_too_large: "补丁不超过 8MB", secret_detected: "补丁/回执正文不得包含密钥、私钥或访问令牌；请先清理再提交", patch_blob_missing: "补丁 blob 在 R2 中可读",
-    patch_read_failed: "补丁 blob 可读取", receipt_blob_missing: "回执 blob 在 R2 中可读", receipt_read_failed: "回执 blob 可读取", receipt_commit_invalid: "receipt.commit 只能是 7–64 位十六进制，行尾不要写注解；注解另起一行用 # 开头",
+    patch_read_failed: "补丁 blob 可读取", receipt_blob_missing: "回执 blob 在 R2 中可读", receipt_read_failed: "回执 blob 可读取", receipt_ref_not_text: "回执必须是单独的 .md / .markdown / .txt / .yaml 文件；不要把 zip、PDF 或补丁文件命名为 RECEIPT 作为回执", receipt_parse_empty: "回执文件没有解析出任何字段；请确认上传的是独立可读的 RECEIPT.md，且含 base/branch/commit/box/fmt/clippy/tests/logs", receipt_commit_invalid: "receipt.commit 只能是 7–64 位十六进制，行尾不要写注解；注解另起一行用 # 开头",
     receipt_base_invalid: "receipt.base 只能是 7–64 位十六进制，行尾不要写注解；注解另起一行用 # 开头", receipt_base_mismatch: "receipt.base 必须与提交的 base_sha 一致", base_sha_not_remote: "base_sha 必须存在于配置的远端仓库（可通过 GITHUB_REPO 配置）", receipt_path_missing: "回执 logs/artifacts 里的相对路径必须随交付上传（refs 文件名或 zip 内条目能对上）；机器本地证据请写绝对路径或说明，别写相对路径",
     receipt_field_not_applicable: "代码交付的 fmt/clippy/tests 必须是真实结论；文档单请用 kind=doc，或在 checks 里声明 tests:{applicable:false}", }; const codeOf = (m: string) => m.split(":")[0]; return json({ error: "delivery_format_incomplete", kind,
                 missing, required: missing.map((m) => expected[codeOf(m)] ?? m), retryable: false, example: { kind: "patch", refs: ["<sha256>:patch.diff", "<sha256>:RECEIPT.md"],

@@ -690,6 +690,19 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       if (t.state === "claimed" && t.owner && t.owner !== me && Number(t.lease_until ?? 0) > Date.now()) continue;
       if (t.state === "done" || t.state === "blocked" || t.state === "released") continue; out.push(m); }
     return out; }
+  private async idleCutoff(me: string): Promise<number> { try { const row: any = await this.env.DB.prepare(
+      `SELECT last_active_ms, idle_since_ms FROM agent_idle WHERE project = ? AND agent_id = ?`
+    ).bind(this.projectSlug(), me).first<any>();
+    return Math.max(Number(row?.last_active_ms ?? 0), Number(row?.idle_since_ms ?? 0)); } catch (e) {
+    console.warn("idle reminder stale check failed", me, e); return 0; } }
+  private async dropStaleIdleReminders(messages: Msg[], me: string): Promise<Msg[]> { const isIdleReminder = (m: any) =>
+      m.kind === "idle_reminder" && String(m.to ?? "") === me;
+    if (!messages.some(isIdleReminder)) return messages;
+    const cutoff = await this.idleCutoff(me);
+    if (!cutoff) return messages;
+    return messages.filter((m) => { if (!isIdleReminder(m)) return true;
+      const parsed = Date.parse(String(m.ts ?? "")); const ts = Number.isFinite(parsed) ? parsed : Number(m.ts ?? 0);
+      return !(Number.isFinite(ts) && ts > 0 && ts < cutoff); }); }
   private projectName(): string { try { return String((this.state.id as any).name ?? ""); } catch { return ""; } }
   private projectSlug(): string { return this.projectName().replace(/^v9:/, ""); }
   private async room(): Promise<string> { let ep = await this.st.get<string>("epoch");
@@ -907,7 +920,9 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     since = Math.max(0, Number.isFinite(since) ? since : 0); limit = Math.max(1, Math.min(500, Number.isFinite(limit) ? limit : 100));
     const icSlot = `${me ?? ""}|${since}|${topics ?? ""}|${limit}|${desc ? 1 : 0}|${eventRole}`; const icVer = `${this.st.msgVer}:${this.st.taskVer}`;
     const hit = this.inboxCache.get(icSlot);
-    if (hit && hit.key === icVer) { return new Response(hit.body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
+    if (hit && hit.key === icVer) { const hitHasIdle = !!me && me !== "*" && String(hit.body ?? "").includes("idle_reminder");
+      const hitIdle = Number(hit.idleCutoff ?? 0); const nowIdle = hitHasIdle ? await this.idleCutoff(String(me)) : hitIdle;
+      if (!hitHasIdle || (nowIdle > 0 && nowIdle === hitIdle)) { return new Response(hit.body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); } }
     const total = (await this.st.get<number>("seq")) ?? 0;
     if (since >= total) { const epoch = await this.room();
       const body = JSON.stringify({ messages: [], events: [], next_cursor: since, next_event_cursor: since, epoch, has_more: false });
@@ -921,14 +936,16 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const hot = this.st.inboxSlice(since, limit, desc); let messages: Msg[] = archived.length ? [...archived, ...hot] : hot;
     if (topics) { const t = topics.split(",").map((x) => x.trim()).filter(Boolean); messages = messages.filter((m) => t.includes(m.topic)); }
     const rawMessages = messages; let visible = messages.filter((m: any) => this.agentCanSee(m, me));
-    if (me && me !== "*") visible = await this.dropStaleTaskAnnouncements(visible, me); const page = desc ? visible.slice(-limit) : visible.slice(0, limit);
+    if (me && me !== "*") visible = await this.dropStaleTaskAnnouncements(visible, me); if (me && me !== "*") visible = await this.dropStaleIdleReminders(visible, me); const page = desc ? visible.slice(-limit) : visible.slice(0, limit);
     const lastRawSeq = rawMessages.length ? rawMessages[rawMessages.length - 1].seq : since; const next = desc ? (page.length ? page[page.length - 1].seq : lastRawSeq)
       : (page.length < limit ? lastRawSeq : page[page.length - 1].seq); const epoch = await this.room(); const eventAtt = { me: me === "*" ? "*" : me,
-      role: (me === "*" || me === null) ? "admin" : (eventRole === "observer" ? "observer" : "agent") }; const eventRows: ClientEvent[] = []; for (let i = 0; i < rawMessages.length; i++) { const e = this.clientEventOf(rawMessages[i]); if (e && this.eventVisible(e, eventAtt)) eventRows.push(e); }
+      role: (me === "*" || me === null) ? "admin" : (eventRole === "observer" ? "observer" : "agent") }; const eventRows: ClientEvent[] = []; for (const m of visible) { const e = this.clientEventOf(m); if (e && this.eventVisible(e, eventAtt)) eventRows.push(e); }
     const eventPage = desc ? eventRows.slice(-limit) : eventRows.slice(0, limit); const events = eventPage; const nextEvent = desc
       ? (eventPage.length ? eventPage[eventPage.length - 1].seq : lastRawSeq) : (eventPage.length < limit ? lastRawSeq : eventPage[eventPage.length - 1].seq);
     const body = jsonBody({ messages: page, events, next_cursor: next, next_event_cursor: nextEvent, epoch, has_more: rawMessages.length > page.length });
-    if (body.length <= 131072) { if (this.inboxCache.size >= 64) this.inboxCache.clear(); this.inboxCache.set(icSlot, { key: icVer, body }); }
+    if (body.length <= 131072) { if (this.inboxCache.size >= 64) this.inboxCache.clear();
+      const idleCutoff = me && me !== "*" && body.includes("idle_reminder") ? await this.idleCutoff(me) : 0;
+      this.inboxCache.set(icSlot, { key: icVer, body, idleCutoff }); }
     return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
   private async eventsFeed(url: URL) { const since = Number(url.searchParams.get("since") ?? 0);
     const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") ?? 100))); const me = url.searchParams.get("agent");
