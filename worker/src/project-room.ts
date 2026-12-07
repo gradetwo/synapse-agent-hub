@@ -210,11 +210,37 @@ class CachedStorage { private hydrated = false;
   async get<T = any>(k: string): Promise<T | undefined> { if (k.startsWith("task:")) return this.tasks.get(k);
     if (k.startsWith("agent:")) return this.agents.get(k);
     if (k.startsWith("msg:")) return this.msgBySeq.get(Number(k.slice(4))); return this.kv.get(k); }
-  async put(k: string | Record<string, any>, v?: any): Promise<void> { if (typeof k === "object" && k !== null) {
-      for (const [key, val] of Object.entries(k)) this.applyLocalPut(key, val); await this.raw.put(k); return; }
-    this.applyLocalPut(k, v); await this.raw.put(k, v); }
-  putDeferred(entries: Record<string, any>): void { for (const [key, val] of Object.entries(entries)) this.applyLocalPut(key, val);
-    this.state.waitUntil(this.raw.put(entries).catch(() => {})); }
+  private dirtyPuts = new Map<string, any>();
+  private flushScheduled = false;
+  private scheduleFlush(): void { this.flushScheduled = true; }
+  flush(): void {
+    this.flushScheduled = false;
+    if (!this.dirtyPuts.size) return;
+    const batch: Record<string, any> = {};
+    for (const [k, v] of this.dirtyPuts) batch[k] = v;
+    this.dirtyPuts.clear();
+    this.state.waitUntil(this.raw.put(batch).catch(() => {}));
+  }
+  async put(k: string | Record<string, any>, v?: any): Promise<void> {
+    if (typeof k === "object" && k !== null) {
+      for (const [key, val] of Object.entries(k)) { this.applyLocalPut(key, val); this.dirtyPuts.set(key, val); }
+      this.scheduleFlush(); return;
+    }
+    this.applyLocalPut(k, v); this.dirtyPuts.set(k, v); this.scheduleFlush();
+  }
+  putDeferred(entries: Record<string, any>): void {
+    for (const [key, val] of Object.entries(entries)) { this.applyLocalPut(key, val); this.dirtyPuts.set(key, val); }
+    this.scheduleFlush();
+  }
+  tasksWithStates(...states: string[]): any[] {
+    const out: any[] = [];
+    for (const st of states) {
+      const s = this.tasksByState.get(st);
+      if (!s || !s.size) continue;
+      for (const k of s) { const t = this.tasks.get(k); if (t) out.push(t); }
+    }
+    return out;
+  }
   private applyLocalPut(k: string, v: any) { if (k.startsWith("task:")) this.indexTask(k, v); else if (k.startsWith("agent:")) { this.agents.set(k, v); this.agentVer++; }
     else if (k.startsWith("msg:")) { const m = v as Msg;
       if (m && typeof m.seq === "number") { if (!this.msgBySeq.has(m.seq)) { this.msgBySeq.set(m.seq, m); const ring = this.msgRing; this.msgVer++;
@@ -263,7 +289,7 @@ class CachedStorage { private hydrated = false;
   getAlarm(): Promise<number | null> { return this.raw.getAlarm ? this.raw.getAlarm() : Promise.resolve(null); } }
 export class ProjectRoom implements DurableObject { private st: CachedStorage;
   private dispatchGate: Promise<unknown> = Promise.resolve(); private taskIdGate: Promise<unknown> = Promise.resolve(); private listTasksCache: any = null;
-  private agentsCache: any = null; private inboxCache = new Map<string, any>(); constructor(private state: DurableObjectState, private env: Env) {
+  private agentsCache: any = null; private inboxCache = new Map<string, any>(); private obsCache: any = null; constructor(private state: DurableObjectState, private env: Env) {
     this.st = new CachedStorage(state.storage, state); }
   private serializeDispatch<T>(fn: () => Promise<T>): Promise<T> { const previous = this.dispatchGate; let release!: () => void;
     this.dispatchGate = new Promise<void>((resolve) => { release = resolve; }); return previous.then(fn).finally(release); }
@@ -312,7 +338,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (next === t) return t; const id = String(next?.task_id ?? next?.id ?? "");
     if (!id) return next; await this.st.put(`task:${id}`, next); return next; }
   private async healOpenTaskStates(now = Date.now(), tasks?: any[]): Promise<{ healed: number; scanned: number }> { let healed = 0; let scanned = 0;
-    for (const t of tasks ?? await this.listRawTasks()) { if (!t || t.state !== "open") continue; scanned++; const raw = String((t as any).dispatch_state ?? "");
+    for (const t of tasks ?? this.st.tasksWithState("open")) { if (!t || t.state !== "open") continue; scanned++; const raw = String((t as any).dispatch_state ?? "");
       if (raw === "queued" || raw === "notified") continue; const next = this.normalizeOpenDispatch(t, now);
       if (next === t) continue; const id = String((next as any).task_id ?? (next as any).id ?? "");
       if (!id) continue; await this.st.put(`task:${id}`, next); healed++; }
@@ -342,7 +368,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     this.st.putDeferred({ [`agent:${agentId}`]: { ...rec, last_hb_ms: now, last_api_ms: now } }); }
   private seenMs(rec: any): number { return Math.max(Number(rec?.last_hb_ms ?? 0), Number(rec?.last_api_ms ?? 0)); }
   private reclaimSkip: string | null = null; private async dispatchDiagnostics(agentId: string, now = Date.now()) { this.reclaimSkip = null;
-    const tasks = await this.listRawTasks(); const mine = tasks.filter((t: any) => t && t.to === agentId && t.state === "open");
+    const tasks = this.st.tasksWithState("open"); const mine = this.st.tasksForTo(agentId).filter((t: any) => t && t.to === agentId && t.state === "open");
     const publicOpen = tasks.filter((t: any) => t && !t.to && t.state === "open");
     const others = tasks.filter((t: any) => t && t.to && t.to !== agentId && t.state === "open"
       && ["queued", "notified"].includes(this.dispatchStateOf(t))).slice(0, RECLAIM_SCAN_MAX); let offline = 0;
@@ -350,7 +376,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       directed_queued: mine.filter((t: any) => this.dispatchStateOf(t) === "queued").length,
       directed_notified: mine.filter((t: any) => this.dispatchStateOf(t) === "notified").length, public_open: publicOpen.length,
       retry_waiting: tasks.filter((t: any) => Number(t?.next_retry_at ?? 0) > now).length, other_queues_queued: others.length, other_queues_offline: offline, }; }
-  private async reclaimStaleDispatch(project: string, agentId: string): Promise<any | null> { const now = Date.now(); const tasks = await this.listRawTasks();
+  private async reclaimStaleDispatch(project: string, agentId: string): Promise<any | null> { const now = Date.now(); const tasks = this.st.tasksWithState("open");
     const mineInFlight = tasks.some((t: any) => t && t.to === agentId && !this.isTerminalDispatch(t)
       && ["queued", "notified", "active"].includes(this.dispatchStateOf(t)));
     if (mineInFlight) { this.reclaimSkip = "mine_in_flight"; return null; }
@@ -404,7 +430,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     return { notified: true, dispatch_state: "notified", seq, max_parallel: max }; }
   private async expireUnclaimedNotifications(now: number) { const staleMs = Math.max(60_000, Number((this.env as any).NOTIFIED_STALE_MS ?? NOTIFIED_STALE_MS));
     const publicMs = Math.max(staleMs, Number((this.env as any).NOTIFIED_PUBLIC_MS ?? NOTIFIED_PUBLIC_MS));
-    const maxAttempts = Math.max(1, Number((this.env as any).NOTIFIED_MAX_ATTEMPTS ?? NOTIFIED_MAX_ATTEMPTS)); const tasks = await this.listRawTasks(); let requeued = 0;
+    const maxAttempts = Math.max(1, Number((this.env as any).NOTIFIED_MAX_ATTEMPTS ?? NOTIFIED_MAX_ATTEMPTS)); const tasks = this.st.tasksWithState("open"); let requeued = 0;
     let released = 0; let clearedActive = 0; let skipped = 0;
     for (const t of tasks) { if (!t || t.state !== "open" || !t.to) continue;
       if (this.dispatchStateOf(t) !== "notified") continue; const target = String(t.to); const rec: any = await this.st.get(`agent:${target}`).catch(() => null);
@@ -436,7 +462,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
                      active_task_matched: activeThis }, dedupe_key: `notified-requeue:${id}:${count}:${now}`, }).catch(() => {}); requeued++; } }
     return { requeued, released, cleared_active: clearedActive, skipped }; }
   private async promoteIdleQueues(now: number) { const by = new Map<string, { count: number; project: string }>();
-    for (const t of await this.listRawTasks()) { if (!t || t.state !== "open" || !t.to || this.dispatchStateOf(t) !== "queued") continue;
+    for (const t of this.st.tasksWithState("open")) { if (!t || t.state !== "open" || !t.to || this.dispatchStateOf(t) !== "queued") continue;
       if (t.claim_only === true || !this.retryReady(t, now)) continue; const id = String(t.to);
       const cur = by.get(id) ?? { count: 0, project: String(t.project ?? this.projectName()) }; cur.count++; by.set(id, cur); }
     let promoted = 0; let agents = 0; let skipped = 0;
@@ -452,7 +478,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const targetRec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
     if (this.agentStuck(targetRec, Date.now())) return []; const max = await this.agentMaxParallel(agentId); let inFlight = await this.directedInFlight(agentId);
     const promoted: any[] = [];
-    while (inFlight < max) { const now = Date.now(); const queued = (await this.listRawTasks())
+    while (inFlight < max) { const now = Date.now(); const queued = this.st.tasksForTo(agentId)
         .filter((t: any) => t.to === agentId && t.state === "open" && this.dispatchStateOf(t) === "queued" && t.claim_only !== true && this.retryReady(t, now))
         .sort((a: any, b: any) => this.compareQueue(a, b, now)); const t = queued[0];
       if (!t) break; const taskId = String(t.task_id ?? t.id ?? ""); const count = Number(t.dispatch_count ?? 0) + 1; const retried = Number(t.attempts ?? 0) > 0;
@@ -464,7 +490,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       promoted.push({ task_id: taskId, seq, retried, attempts: Number(t.attempts ?? 0) }); inFlight++; }
     return promoted; }
   async fetch(req: Request): Promise<Response> { try { await this.st.ensureHydrated(); return await this.handle(req); } catch (e: any) {
-      if (e instanceof DoError) return json({ error: e.code, ...publicErrorDetail(e.detail) }, e.status); throw e; } }
+      if (e instanceof DoError) return json({ error: e.code, ...publicErrorDetail(e.detail) }, e.status); throw e; }  finally { this.st.flush(); } }
   private async handle(req: Request): Promise<Response> { const url = new URL(req.url);
     const action = url.pathname.replace(/^\/do\//, "/").replace(/^\/+/, "");
     const body: any = req.method === "GET" ? null : await req.json().catch(() => null); const caller = String(body?.agent_id ?? "").trim();
@@ -1037,14 +1063,14 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       if (load.active_tasks >= limit) continue; return id; }
     return null; }
   private async hasClaimableNext(agentId: string, excludeTaskId: string): Promise<boolean> { if (!agentId) return false; const now = Date.now();
-    const tasks = await this.listRawTasks(); return tasks.some((t: any) => { const id = String(t?.task_id ?? t?.id ?? "");
+    const tasks = this.st.tasksWithStates("open", "claimed"); return tasks.some((t: any) => { const id = String(t?.task_id ?? t?.id ?? "");
       if (!id || id === excludeTaskId || t.dead_letter === true) return false;
       if (!this.retryReady(t, now)) return false; const state = String(t.state ?? "");
       if (t.to === agentId) { if (state === "open") return true; return state === "claimed" && Number(t.lease_until ?? 0) < now; }
       if (t.to) return false; return state === "open" || (state === "claimed" && Number(t.lease_until ?? 0) < now); }); }
   private async claimNext(b: any) { const agentId = String(b?.agent_id ?? "").trim();
     if (!agentId) return json({ error: "agent_id_required", hint: "claim-next 必须带真实 agent_id；由 Worker 注入，节点不要自己伪造。" }, 422); const project = String(b?.project ?? this.projectName()); const now = Date.now();
-    await this.markAgentAlive(agentId); const tasks = await this.listRawTasks(); const taskIdOf = (t: any) => String(t?.task_id ?? t?.id ?? "");
+    await this.markAgentAlive(agentId); const tasks = this.st.tasksWithStates("open", "claimed"); const taskIdOf = (t: any) => String(t?.task_id ?? t?.id ?? "");
     const excluded = new Set<string>((Array.isArray(b?.exclude_task_ids) ? b.exclude_task_ids : []).map((x: any) => String(x ?? "").trim()).filter(Boolean));
     if (b?.single_flight !== false) { const active = tasks.filter((t: any) => t && taskIdOf(t) && !excluded.has(taskIdOf(t)) && t.state === "claimed" && t.owner === agentId
           && Number(t.lease_until ?? 0) > now).sort((a: any, b2: any) => this.compareQueue(a, b2, now))[0];
@@ -1659,7 +1685,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
   private async setAlarmAt(at: number) { const storage: any = this.st;
     if (typeof storage.setAlarm !== "function") return; const current = typeof storage.getAlarm === "function" ? await storage.getAlarm().catch(() => null) : null;
     if (current && Number(current) > 0 && Number(current) <= at) return; await storage.setAlarm(at).catch(() => {}); }
-  private async processRetries() { const now = Date.now(); let due = 0; let retried = 0; const tasks = await this.listRawTasks();
+  private async processRetries() { const now = Date.now(); let due = 0; let retried = 0; const tasks = this.st.tasksWithState("open");
     for (const t of tasks) { if (!t || t.state !== "open" || !t.next_retry_at || Number(t.next_retry_at) > now) continue;
       const project = String(t.project ?? this.projectName()); const cleared = { ...t, next_retry_at: null, updated_at: now };
       await this.st.put(`task:${t.task_id ?? t.id}`, cleared); due++;
@@ -1669,14 +1695,17 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
           payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", work_item: false, attempts: Number(t.attempts ?? 0), pool: true, message: "公共池任务退避结束，可重新领取。" },
           dedupe_key: `task-retry-ready:${t.task_id ?? t.id}:${now}`, }).catch(() => {}); } }
     let next = Infinity;
-    for (const t of await this.listRawTasks()) { if (t?.state === "open" && t.next_retry_at) next = Math.min(next, Number(t.next_retry_at)); }
+    for (const t of this.st.tasksWithState("open")) { if (t?.state === "open" && t.next_retry_at) next = Math.min(next, Number(t.next_retry_at)); }
     if (next < Infinity) await this.setAlarmAt(next); return { due, retried }; }
   async alarm() { await this.st.ensureHydrated();
     try { await this.flushWebhooks(); } catch (e) { console.warn("webhook alarm failed", e); }
     try { await this.processRetries(); } catch (e) { console.warn("retry alarm failed", e); }
     try { await this.cleanupDedupe((await this.st.get<number>("seq")) ?? 0); } catch (e) { console.warn("dedupe cleanup failed", e); } }
   private async ciStatus() { const latest: any = await this.st.get("ci:latest"); return json({ ci: latest ?? null, latest: latest ?? null }); }
-  private async observability(b: any) { const now = Date.now(); const rawWindow = Number(b?.window_ms ?? 24 * 60 * 60_000); const windowMs = Number.isFinite(rawWindow)
+  private async observability(b: any) {
+    const now = Date.now(); const rawWindow = Number(b?.window_ms ?? 24 * 60 * 60_000);
+    const obsKey = `${this.st.taskVer}:${this.st.agentVer}:${this.st.msgVer}:${rawWindow}:${Math.floor(now / 2000)}`;
+    if (this.obsCache?.key === obsKey) return new Response(this.obsCache.body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); const windowMs = Number.isFinite(rawWindow)
       ? Math.max(60 * 60_000, Math.min(7 * 24 * 60 * 60_000, rawWindow)) : 24 * 60 * 60_000; const tasks = await this.listRawTasks();
     const agents = [...(await this.st.list<any>({ prefix: "agent:" })).values()];
     const doneWindow = tasks.filter((t: any) => t.state === "done" && Number(t.closed_at ?? 0) >= now - windowMs);
@@ -1728,7 +1757,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       .sort((a: any, b: any) => Number(b.dead_lettered_at ?? b.last_failed_at ?? 0)
         - Number(a.dead_lettered_at ?? a.last_failed_at ?? 0)).slice(0, 20).map((t: any) => ({ task_id: t.task_id ?? t.id, title: t.title ?? "", to: t.to ?? null,
         attempts: Number(t.attempts ?? 0), max_attempts: Number(t.max_attempts ?? DEFAULT_MAX_ATTEMPTS),
-        last_error: t.last_error ?? null, at: t.dead_lettered_at ?? t.last_failed_at ?? t.updated_at ?? 0, })); return json({ generated_at: now, window_ms: windowMs,
+        last_error: t.last_error ?? null, at: t.dead_lettered_at ?? t.last_failed_at ?? t.updated_at ?? 0, })); const _obsBody = JSON.stringify({ generated_at: now, window_ms: windowMs,
       dead_letters_total: deadLetters.length, queue_alerts_total: queueAlertsAll.length, recent_dead_returned: recentDead.length, queue_alerts_returned: queueAlerts.length,
       summary: { tasks_total: tasks.length, active: tasks.filter((t: any) => !["done", "failed"].includes(String(t.state))).length,
         wip: tasks.filter((t: any) => t.state === "claimed" || (!!t.to && !this.isTerminalDispatch(t) && this.dispatchStateOf(t) === "notified")).length,
@@ -1740,7 +1769,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         throughput_per_hour: Math.round((doneWindow.length / (windowMs / 3_600_000)) * 100) / 100, }, public_pool: { open: publicPool.length,
         claimed: tasks.filter((t: any) => !t.to && t.state === "claimed").length, oldest_age_ms: publicPool.length
           ? Math.max(0, ...publicPool.map((t: any) => Math.max(0, now - Number(t.created_at ?? now)))) : 0, }, lanes, recent_dead: recentDead, queue_alerts: queueAlerts,
-      health: { status: health, reasons: healthReasons }, }); }
+      health: { status: health, reasons: healthReasons }, }); this.obsCache = { key: obsKey, body: _obsBody }; return new Response(_obsBody, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
   private async taskTimeline(b: any) { const id = this.taskIdOf(b);
     if (!id) return json({ error: "task_id_required" }, 422); const t: any = await this.st.get(`task:${id}`);
     if (!t) return json({ error: "not_found", task_id: id }, 404); const project = String(b?.project ?? t.project ?? this.projectName()); const room = await this.room();
@@ -1791,12 +1820,17 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       task_id: id, task: { ...t, dispatch_state: this.dispatchStateOf(t), effective_priority: this.effectivePriority(t),
                            retry_in_ms: t.next_retry_at ? Math.max(0, Number(t.next_retry_at) - Date.now()) : null }, issue: (linkedIssueRows.results ?? [])[0] ?? null, ci,
       events: limited, count: limited.length, truncated: events.length > 200, }); }
-  private async snapshot() { const seq = (await this.st.get<number>("seq")) ?? 0; const now = Date.now();
+  private snapCache: any = null;
+  private async snapshot() {
+    const now = Date.now();
+    const sk = `${this.st.taskVer}:${this.st.agentVer}:${this.st.msgVer}:${Math.floor(now / 1000)}`;
+    if (this.snapCache?.key === sk) return new Response(this.snapCache.body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } });
+    const seq = (await this.st.get<number>("seq")) ?? 0;
     const agentRecs = await this.st.list<any>({ prefix: "agent:" }); const agents = [...agentRecs.values()].map((a) => { const seen = this.seenMs(a);
       const age = seen > 0 ? now - seen : Infinity; return { ...a, last_seen_ms: seen, alive: age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline",
                age_s: Number.isFinite(age) ? Math.round(age / 1000) : null }; }); const taskRecs = await this.st.list<Task>({ prefix: "task:" });
     return json({ seq, agents, tasks: [...taskRecs.values()] }); }
-  private async releaseDeadOwnerClaims(now: number) { const tasks = await this.listRawTasks(); let released = 0;
+  private async releaseDeadOwnerClaims(now: number) { const tasks = this.st.tasksWithState("claimed"); let released = 0;
     for (const t of tasks) { if (!t || t.state !== "claimed" || !t.owner) continue;
       if (Number(t.pending_submissions ?? 0) > 0) continue; const claimedAt = Number(t.claimed_at ?? t.updated_at ?? now);
       if (now - claimedAt < RECLAIM_MIN_IDLE_MS) continue; const hbAge = await this.agentHbAge(String(t.owner), now);
@@ -1876,7 +1910,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     for (const a of agents) { const id = String(a.agent_id ?? ""); const since = Number(a.ghost_since_ms ?? 0);
       if (!id || !since || now - since < grace) continue; const activeId = await this.agentGhostActive(a, now);
       if (activeId) ghost.set(id, activeId); }
-    if (!ghost.size) return { released: 0, agents: 0 }; const tasks = await this.listRawTasks(); let released = 0;
+    if (!ghost.size) return { released: 0, agents: 0 }; const tasks = this.st.tasksWithState("claimed"); let released = 0;
     for (const t of tasks) { if (!t || t.state !== "claimed" || !t.owner) continue; const ghostTask = ghost.get(String(t.owner));
       if (!ghostTask) continue;
       if (Number(t.pending_submissions ?? 0) > 0) continue;
@@ -1924,7 +1958,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
           stuck_alert_count: 0, stuck_last_alert_ms: 0 }); } }
     return { stuck }; }
   private async failoverStuckNotifications(now: number, maxMoves = 3) { const agents = [...(await this.st.list<any>({ prefix: "agent:" })).values()];
-    const byId = new Map<string, any>(agents.map((a: any) => [String(a.agent_id ?? ""), a])); const tasks = await this.listRawTasks();
+    const byId = new Map<string, any>(agents.map((a: any) => [String(a.agent_id ?? ""), a])); const tasks = this.st.tasksWithState("open");
     const stuckOwners = new Set<string>(); const ghostGrace = this.ghostGraceMs();
     for (const a of agents) if (this.agentStuck(a, now)) stuckOwners.add(String(a.agent_id ?? ""));
     for (const a of agents) { const since = Number(a.ghost_since_ms ?? 0);
@@ -1991,7 +2025,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         action: interactive ? "redispatch" : "release_to_pool", actor: "system:cron", extra: { owner_surface_state: String(s.state ?? ""), claim_id: claimKey || null,
                  redispatch_to_owner: interactive }, }); released++; }
     return { released, headless, headless_skipped: headlessSkipped, interactive_skipped: interactiveSkipped }; }
-  private async blockedAgingRows(now: number) { const tasks = (await this.listRawTasks()).filter((t: any) => t && t.state === "blocked"); return tasks.map((t: any) => {
+  private async blockedAgingRows(now: number) { const tasks = this.st.tasksWithState("blocked"); return tasks.map((t: any) => {
       const since = Number(t.blocked_at ?? 0) || Number(t.updated_at ?? t.created_at ?? now); const reason = String(t.blocked_reason ?? "").trim();
       const unblock = String(t.unblock_when ?? "").trim(); return { task_id: String(t.task_id ?? t.id ?? ""), title: String(t.title ?? ""),
         blocked_for_ms: Math.max(0, now - since), blocked_at: since || null, blocked_by: t.blocked_by ?? t.released_by ?? null,
@@ -2027,7 +2061,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       sender: "admin", topic: "task", kind: "blocked_annotated", payload: { task_id: id, blocked_reason: task.blocked_reason ?? null,
                  unblock_when: task.unblock_when ?? null, blocked_by: task.blocked_by }, dedupe_key: `blocked-annotate:${id}:${now}` }).catch(() => {});
     return json({ ok: true, task }); }
-  private async settleReleasedBacklog(now: number, maxClose = 40) { const tasks = (await this.listRawTasks()).filter((t: any) =>
+  private async settleReleasedBacklog(now: number, maxClose = 40) { const tasks = this.st.tasksWithState("released").filter((t: any) =>
       t && t.state === "released" && Number(t.pending_submissions ?? 0) === 0);
     if (!tasks.length) return { closed: 0, remaining: 0 }; const project = String((tasks[0] as any).project ?? this.projectName());
     const ids = tasks.map((t: any) => String(t.task_id ?? t.id ?? "")); const blocking = new Map<string, number>();
@@ -2046,7 +2080,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         payload: { task_id: id, title: t.title ?? "", closed_by: "collection", backlog: true, message: "交付均已取走，自动结单。" }, dedupe_key: `close:${id}` }).catch(() => {});
       closed++; }
     return { closed, remaining: Math.max(0, closable.length - closed) }; }
-  private async pingStalledClaims(now: number) { const tasks = await this.listRawTasks(); const agents = new Map<string, any>();
+  private async pingStalledClaims(now: number) { const tasks = this.st.tasksWithState("claimed"); const agents = new Map<string, any>();
     for (const a of (await this.st.list<any>({ prefix: "agent:" })).values())
       agents.set(String(a.agent_id ?? ""), a); let pinged = 0; let finalized = 0; let released = 0;
     for (const t of tasks) { if (!t || t.state !== "claimed" || !t.owner) continue;
@@ -2084,7 +2118,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
           dedupe_key: `stall-alert:${id}` }).catch(() => {}); }
       pinged++; }
     return { pinged, finalized, released }; }
-  private async rebalanceOfflineQueues(now: number, maxMoves = 6) { const tasks = await this.listRawTasks(); const hb = new Map<string, number>();
+  private async rebalanceOfflineQueues(now: number, maxMoves = 6) { const tasks = this.st.tasksWithState("open"); const hb = new Map<string, number>();
     for (const a of (await this.st.list<any>({ prefix: "agent:" })).values())
       hb.set(String(a.agent_id ?? ""), Number(a.last_hb_ms ?? 0)); const age = (id: string) => { const v = hb.get(id) ?? 0; return v ? now - v : Infinity; };
     const idle: { id: string }[] = [];
@@ -2101,7 +2135,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     for (const t of stale) { if (moved >= maxMoves) break; const target = idle.shift();
       if (!target) break; await this.reassignStaleDispatch(project, t, target.id, true); moved++; }
     return { moved }; }
-  private async dedupeDuplicateTasks(now: number, maxClose = 20) { const tasks = await this.listRawTasks(); const groups = new Map<string, any[]>();
+  private async dedupeDuplicateTasks(now: number, maxClose = 20) { const tasks = this.st.tasksWithStates("open", "claimed", "blocked"); const groups = new Map<string, any[]>();
     for (const t of tasks) { if (!t || t.dedupe_allowed) continue; const title = String(t.title ?? "").trim(); const body = String(t.body ?? "").trim();
       if (!title && !body) continue; const created = Number(t.created_at ?? t.updated_at ?? 0);
       const fp = `${taskFingerprint(t)}\u0002${Math.floor(created / TASK_DEDUPE_BATCH_MS)}`; const arr = groups.get(fp) ?? []; arr.push(t); groups.set(fp, arr); }

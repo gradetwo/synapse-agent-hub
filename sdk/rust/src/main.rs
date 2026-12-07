@@ -406,9 +406,9 @@ fn fetch_events(cfg: &Cfg, agent: &Agent, base: &str) -> Option<Vec<Value>> { le
         return Some(events); }
     None }
 fn publish_events(cfg: &Cfg, agent: &Agent, base: &str) { if let Some(events) = fetch_events(cfg, agent, base) { for e in events { deliver_client_event(cfg, &e); } } }
-fn cursor_get(dir: &PathBuf) -> u64 { fs::read_to_string(dir.join("cursor.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["seq"].as_u64())
-        .unwrap_or(0) }
-fn cursor_set(dir: &PathBuf, seq: u64) { atomic_write(&dir.join("cursor.json"), json!({"seq": seq, "at": now_ms()}).to_string().as_bytes()); }
+#[derive(serde::Deserialize)] struct CursorSeq { seq: Option<u64> }
+fn cursor_get(dir: &PathBuf) -> u64 { fs::read_to_string(dir.join("cursor.json")).ok().and_then(|s| serde_json::from_str::<CursorSeq>(&s).ok()).and_then(|v| v.seq).unwrap_or(0) }
+fn cursor_set(dir: &PathBuf, seq: u64) { let s = format!("{{\"seq\":{seq},\"at\":{}}}", now_ms()); atomic_write(&dir.join("cursor.json"), s.as_bytes()); }
 fn atomic_write(path: &std::path::Path, data: &[u8]) { let tmp = path.with_extension(format!("tmp.{}.{:?}", std::process::id(), std::thread::current().id()));
     if fs::write(&tmp, data).is_err() { return; }
     #[cfg(unix)]
@@ -437,7 +437,8 @@ fn backup_private_config(path: &std::path::Path) -> Result<PathBuf, String> { le
 fn journal_path(dir: &PathBuf) -> PathBuf { dir.join("inflight.json") }
 fn journal_load(dir: &PathBuf) -> Vec<Value> { let mut items: Vec<Value> = fs::read_to_string(journal_path(dir)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v["items"].as_array().cloned()).unwrap_or_default(); items.sort_by_key(|m| m["seq"].as_u64().unwrap_or(0)); items }
-fn journal_save(dir: &PathBuf, items: &[Value]) { atomic_write(&journal_path(dir), json!({"items": items}).to_string().as_bytes()); }
+#[derive(serde::Serialize)] struct JournalRef<'a> { items: &'a [Value] }
+fn journal_save(dir: &PathBuf, items: &[Value]) { if let Ok(buf) = serde_json::to_vec(&JournalRef { items }) { atomic_write(&journal_path(dir), &buf); } }
 fn seq_of(m: &Value) -> Option<u64> { m["seq"].as_u64() }
 fn task_id_of(m: &Value) -> Option<&str> { m["payload"]["task_id"].as_str().or_else(|| m["payload"]["task"]["task_id"].as_str()).filter(|s| !s.is_empty()) }
 fn is_work_item(m: &Value) -> bool { let topic = m["topic"].as_str().unwrap_or("");

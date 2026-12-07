@@ -12,6 +12,15 @@ const BUILD_TAG = "claimable-task-id-20261207";
 const SDK_VERSION = "0.6.3";
 function randomHex(n: number): string { return [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join(""); }
 const _isoCache = new Map<string, { exp: number; val: any }>();
+const _shaCache = new Map<string, string>();
+async function sha256Cached(s: string): Promise<string> {
+  const hit = _shaCache.get(s);
+  if (hit) return hit;
+  const h = await sha256(s);
+  if (_shaCache.size > 256) _shaCache.clear();
+  _shaCache.set(s, h);
+  return h;
+}
 async function isoCached<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> { const now = Date.now();
   const hit = _isoCache.get(key);
   if (hit && hit.exp > now) return hit.val as T; const val = await load();
@@ -298,7 +307,7 @@ async function wsConnect(req: Request, env: Env, project: string, url: URL) { if
   const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)); return stub.fetch(new Request("https://do/ws", {
     headers: { upgrade: "websocket", "x-agent-id": agentId, "x-role": role }, })); }
 async function authenticate(req: Request, env: Env, project: string) { const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
-  if (!bearer) return { ok: false, status: 401, reason: "missing_token" as string }; const sha = await sha256(bearer); const ckey = `auth:${project}:${sha}`;
+  if (!bearer) return { ok: false, status: 401, reason: "missing_token" as string }; const sha = await sha256Cached(bearer); const ckey = `auth:${project}:${sha}`;
   const now = Date.now(); const hit = _isoCache.get(ckey);
   if (hit && hit.exp > now) return hit.val; let row: any;
   try { row = await env.DB.prepare(
@@ -371,7 +380,10 @@ function normalizeGithubBranch(v: any): string { const s = String(v ?? "").trim(
 type GithubRuntimeConfig = { repo: string;
   branch: string; repoSource: "project" | "env" | "unset"; branchSource: "project" | "env" | "default"; envRepo: string; envBranch: string;
   tokenConfigured: boolean; updatedBy: string; updatedAt: number | null; };
-async function githubConfig(env: Env, project = ""): Promise<GithubRuntimeConfig> { let row: any = null;
+async function githubConfig(env: Env, project = ""): Promise<GithubRuntimeConfig> {
+  return isoCached(`gh:${project}`, 30_000, () => _loadGithubConfig(env, project));
+}
+async function _loadGithubConfig(env: Env, project = ""): Promise<GithubRuntimeConfig> { let row: any = null;
   if (project) { try { row = await env.DB.prepare("SELECT github_repo, github_branch, updated_by, updated_at FROM projects WHERE project = ?").bind(project).first<any>(); } catch {  } }
   const envRepo = normalizeGithubRepo(env.GITHUB_REPO); const envBranch = normalizeGithubBranch(env.GITHUB_BRANCH); const projectRepo = normalizeGithubRepo(row?.github_repo);
   const projectBranch = normalizeGithubBranch(row?.github_branch); const repo = projectRepo || envRepo; const branch = projectBranch || envBranch || "main";
