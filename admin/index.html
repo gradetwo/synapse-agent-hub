@@ -2500,8 +2500,8 @@ function openAgent(id, project, days = detailDays) { detailDays = [7, 30, 90].in
       if (!detailHistoryPushed) { try { history.pushState({ synapseDetail: true }, "", location.href); detailHistoryPushed = true; } catch {} } }
     ov.scrollTop = 0; }
   $("dName").textContent = id; $("dMeta").textContent = "加载中…"; document.querySelectorAll("#detail [data-dq]").forEach((b) => { b.dataset.da = id; });
-  _setHtml($("dMsgs"), $("dSubs").innerHTML = ""); refreshRecentBlock();
-  _setHtml($("dStats"), $("dTasks").innerHTML = $("dIssues").innerHTML = ""); _setHtml($("dLaunch"), `<div class="scopeHint">客户端启动参数加载中…</div>`);
+  _setHtml($("dMsgs"), ""); _setHtml($("dSubs"), ""); refreshRecentBlock();
+  _setHtml($("dStats"), ""); _setHtml($("dTasks"), ""); _setHtml($("dIssues"), ""); _setHtml($("dLaunch"), `<div class="scopeHint">客户端启动参数加载中…</div>`);
   _setHtml($("dControl"), `<div class="scopeHint">远程运行控制加载中…</div>`); _setHtml($("dDiag"), `<div class="scopeHint">客户端诊断日志加载中…</div>`);
   _setHtml($("dWorkBars"), ""); _setHtml($("dTaskLegend"), ""); $("dTaskTotal").textContent = ""; $("dIssueSummary").textContent = "";
   $("dPermSummary").textContent = "加载中…"; setActivityRange(detailDays); $("dActivityMeta").textContent = `${detailDays} 天 · 加载中…`; $("dActivityNote").textContent = "";

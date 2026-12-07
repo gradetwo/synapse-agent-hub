@@ -172,7 +172,7 @@ function publicErrorDetail(detail: unknown): Record<string, number> { const out:
 function utf8Bytes(text: string): number { return new TextEncoder().encode(text).length; }
 class CachedStorage { private hydrated = false;
   private hydrating: Promise<void> | null = null; readonly tasks = new Map<string, any>(); readonly agents = new Map<string, any>(); readonly kv = new Map<string, any>();
-  readonly tasksByTo = new Map<string, Set<string>>(); readonly tasksByOwner = new Map<string, Set<string>>(); readonly tasksByState = new Map<string, Set<string>>();
+  readonly tasksByTo = new Map<string, Set<string>>(); readonly tasksByOwner = new Map<string, Set<string>>(); readonly tasksByActor = new Map<string, Set<string>>(); readonly tasksByState = new Map<string, Set<string>>();
   readonly activeByFp = new Map<string, string>(); readonly activeByDedupe = new Map<string, string>();
   readonly rateBuckets = new Map<string, { min: number; count: number }>(); public msgRing: Msg[] = []; private msgBySeq = new Map<number, Msg>();
   public eventBySeq = new Map<number, ClientEvent | null>(); public taskVer = 0; public agentVer = 0; public msgVer = 0;
@@ -181,7 +181,13 @@ class CachedStorage { private hydrated = false;
     if (this.hydrating) return this.hydrating; this.hydrating = (async () => { const all = await this.raw.list<any>(); const msgs: Msg[] = [];
       for (const [k, v] of all) { if (k.startsWith("task:")) { this.indexTask(k, v); } else if (k.startsWith("agent:")) { this.agents.set(k, v);
         } else if (k.startsWith("msg:")) { const m = v as Msg;
-          if (m && typeof m.seq === "number" && !this.msgBySeq.has(m.seq)) { this.msgBySeq.set(m.seq, m); msgs.push(m); } } else if (!k.startsWith("rate:")) {
+          if (m && typeof m.seq === "number" && !this.msgBySeq.has(m.seq)) {
+            this.msgBySeq.set(m.seq, m); msgs.push(m);
+            if (msgs.length > LATEST_KEEP * 2) {
+              msgs.sort((a, b) => a.seq - b.seq);
+              for (const drop of msgs.splice(0, msgs.length - LATEST_KEEP)) this.msgBySeq.delete(drop.seq);
+            }
+          } } else if (!k.startsWith("rate:")) {
           this.kv.set(k, v); } }
       msgs.sort((a, b) => a.seq - b.seq);
       if (msgs.length > LATEST_KEEP) { for (const drop of msgs.splice(0, msgs.length - LATEST_KEEP)) this.msgBySeq.delete(drop.seq); }
@@ -192,9 +198,11 @@ class CachedStorage { private hydrated = false;
   private delIdx(map: Map<string, Set<string>>, key: string, id: string) { if (!key) return; const s = map.get(key);
     if (s) { s.delete(id); if (s.size === 0) map.delete(key); } }
   private unindexTask(k: string, prev: any) { if (!prev) return;
-    if (typeof prev.to === "string") this.delIdx(this.tasksByTo, prev.to, k);
-    else if (Array.isArray(prev.to)) for (const x of prev.to) this.delIdx(this.tasksByTo, String(x), k);
-    if (prev.owner) this.delIdx(this.tasksByOwner, String(prev.owner), k);
+    if (typeof prev.to === "string") { this.delIdx(this.tasksByTo, prev.to, k); this.delIdx(this.tasksByActor, prev.to, k); }
+    else if (Array.isArray(prev.to)) for (const x of prev.to) { this.delIdx(this.tasksByTo, String(x), k); this.delIdx(this.tasksByActor, String(x), k); }
+    if (prev.owner) { this.delIdx(this.tasksByOwner, String(prev.owner), k); this.delIdx(this.tasksByActor, String(prev.owner), k); }
+    if (prev.released_by) this.delIdx(this.tasksByActor, String(prev.released_by), k);
+    if (prev.blocked_by) this.delIdx(this.tasksByActor, String(prev.blocked_by), k);
     if (prev.state) this.delIdx(this.tasksByState, String(prev.state), k); const fp = taskFingerprint(prev);
     if (this.activeByFp.get(fp) === k) this.activeByFp.delete(fp); const dk = String(prev.dedupe_key ?? "");
     if (dk && this.activeByDedupe.get(dk) === k) this.activeByDedupe.delete(dk); }
@@ -202,8 +210,11 @@ class CachedStorage { private hydrated = false;
     if (prev) this.unindexTask(k, prev);
     if (!t) { this.tasks.delete(k); return; }
     this.tasks.set(k, t); this.taskVer++;
-    if (typeof t.to === "string") this.addIdx(this.tasksByTo, t.to, k); else if (Array.isArray(t.to)) for (const x of t.to) this.addIdx(this.tasksByTo, String(x), k);
-    if (t.owner) this.addIdx(this.tasksByOwner, String(t.owner), k);
+    if (typeof t.to === "string") { this.addIdx(this.tasksByTo, t.to, k); this.addIdx(this.tasksByActor, t.to, k); }
+    else if (Array.isArray(t.to)) for (const x of t.to) { this.addIdx(this.tasksByTo, String(x), k); this.addIdx(this.tasksByActor, String(x), k); }
+    if (t.owner) { this.addIdx(this.tasksByOwner, String(t.owner), k); this.addIdx(this.tasksByActor, String(t.owner), k); }
+    if (t.released_by) this.addIdx(this.tasksByActor, String(t.released_by), k);
+    if (t.blocked_by) this.addIdx(this.tasksByActor, String(t.blocked_by), k);
     if (t.state) this.addIdx(this.tasksByState, String(t.state), k);
     if (TASK_DEDUPE_ACTIVE_STATES.includes(String(t.state ?? ""))) { this.activeByFp.set(taskFingerprint(t), k); const dk = String(t.dedupe_key ?? "");
       if (dk) this.activeByDedupe.set(dk, k); } }
@@ -228,14 +239,17 @@ class CachedStorage { private hydrated = false;
     if (!source.size) return;
     const entries = [...source.entries()];
     source.clear();
+    let writtenCount = 0;
     let chunk: Record<string, any> = {};
     let count = 0;
     let bytes = 0;
     const flushChunk = async () => {
       if (!count) return;
       const toWrite = chunk;
+      const n = count;
       chunk = {}; count = 0; bytes = 0;
       await this.raw.put(toWrite);
+      writtenCount += n;
     };
     try {
       for (let i = 0; i < entries.length; i++) {
@@ -246,7 +260,10 @@ class CachedStorage { private hydrated = false;
       }
       await flushChunk();
     } catch (e) {
-      for (const [k, v] of Object.entries(chunk)) if (!source.has(k)) source.set(k, v);
+      for (let j = writtenCount; j < entries.length; j++) {
+        const [k, v] = entries[j];
+        if (!source.has(k)) source.set(k, v);
+      }
       throw e;
     }
   }
@@ -332,6 +349,10 @@ class CachedStorage { private hydrated = false;
     if (!s || !s.size) return []; const out: any[] = [];
     for (const k of s) { const t = this.tasks.get(k); if (t) out.push(t); }
     return out; }
+  tasksForActor(agentId: string): any[] {
+    const s = this.tasksByActor.get(agentId); if (!s || !s.size) return [];
+    const out: any[] = []; for (const k of s) { const t = this.tasks.get(k); if (t) out.push(t); } return out;
+  }
   tasksForOwner(agentId: string): any[] { const s = this.tasksByOwner.get(agentId);
     if (!s || !s.size) return []; const out: any[] = [];
     for (const k of s) { const t = this.tasks.get(k); if (t) out.push(t); }
@@ -552,10 +573,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       await this.st.flushNow();
       return res;
     } catch (e: any) {
-      if (e instanceof DoError) {
-        await this.st.flushNow().catch(() => {});
-        return json({ error: e.code, ...publicErrorDetail(e.detail) }, e.status);
-      }
+      await this.st.flushNow().catch((fe) => console.warn("error-path flush failed", fe));
+      if (e instanceof DoError) return json({ error: e.code, ...publicErrorDetail(e.detail) }, e.status);
       throw e;
     } finally {
       this.st.endScope();
@@ -1447,11 +1466,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (this.listTasksCache?.key === ckey) { return new Response(this.listTasksCache.body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
     let sourceTasks: any[];
     if (af) {
-      const seen = new Set<string>(); sourceTasks = [];
-      for (const t of [...this.st.tasksForOwner(af), ...this.st.tasksForTo(af)]) {
-        const tid = String(t?.task_id ?? t?.id ?? "");
-        if (tid && !seen.has(tid)) { seen.add(tid); if (!sf || t.state === sf) sourceTasks.push(t); }
-      }
+      sourceTasks = sf ? this.st.tasksForActor(af).filter((t: any) => t.state === sf) : this.st.tasksForActor(af);
     } else if (sf === "active") {
       sourceTasks = this.st.tasksWithStates("open", "claimed", "blocked", "released");
     } else {
@@ -1791,8 +1806,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       try { await this.flushWebhooks(); } catch (e) { console.warn("webhook alarm failed", e); }
       try { await this.processRetries(); } catch (e) { console.warn("retry alarm failed", e); }
       try { await this.cleanupDedupe((await this.st.get<number>("seq")) ?? 0); } catch (e) { console.warn("dedupe cleanup failed", e); }
-      await this.st.flushNow();
     } finally {
+      await this.st.flushNow().catch((fe) => console.warn("alarm flush failed", fe));
       this.st.endScope();
     }
   }

@@ -9,7 +9,7 @@ const ADMIN_SCOPES = ["admin", ...AGENT_SCOPES, "artifact.read"];
 const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 const BUILD_TAG = "perf-hardened-20261207";
-const SDK_VERSION = "0.6.3";
+const SDK_VERSION = "0.7.0";
 function randomHex(n: number): string { return [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join(""); }
 const _isoCache = new Map<string, { exp: number; val: any }>();
 const _shaCache = new Map<string, string>();
@@ -1261,7 +1261,7 @@ function zipStream(entries: ZipEntry[]): ReadableStream<Uint8Array> { const enc 
     async cancel() { try { await iterator.return(undefined); } catch {} }, }); }
 async function listPublicTasks(env: Env, project: string, url: URL) { const raw = Number(url.searchParams.get("limit") ?? 50);
   const limit = Number.isFinite(raw) ? Math.max(1, Math.min(100, raw)) : 50; const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
-  const r = await stub.fetch(new Request("https://do/tasks/list"));
+  const r = await stub.fetch(new Request("https://do/tasks/list?state=open"));
   if (!r.ok) return err(r.status, "task_list_failed"); const d: any = await r.json().catch(() => ({ tasks: [] })); const tasks = (d.tasks ?? [])
     .filter((t: any) => t && t.state === "open" && !t.to && !t.owner).sort((a: any, b: any) => Number(a.effective_priority ?? a.priority ?? 2)
       - Number(b.effective_priority ?? b.priority ?? 2) || Number(a.deadline_at ?? Infinity) - Number(b.deadline_at ?? Infinity)
@@ -1270,7 +1270,7 @@ async function listPublicTasks(env: Env, project: string, url: URL) { const raw 
       attempts: Number(t.attempts ?? 0), max_attempts: Number(t.max_attempts ?? 3), created_at: t.created_at ?? 0, updated_at: t.updated_at ?? 0,
       ...(t.issue_id ? { issue_id: t.issue_id } : {}), })); return json({ tasks, count: tasks.length, limit }); }
 async function listBlockedTasks(env: Env, project: string, url: URL) { const raw = Number(url.searchParams.get("limit") ?? 50);
-  const limit = Number.isFinite(raw) ? Math.max(1, Math.min(200, raw)) : 50; const all = (await projectTasks(env, project, "open")).filter((t: any) => t && t.state === "blocked");
+  const limit = Number.isFinite(raw) ? Math.max(1, Math.min(200, raw)) : 50; const all = (await projectTasks(env, project, "blocked")).filter((t: any) => t && t.state === "blocked");
   const tasks = all.sort((a: any, b: any) => Number(b.blocked_at ?? 0) - Number(a.blocked_at ?? 0)).slice(0, limit).map((t: any) => {
       const raw = String(t.blocked_reason ?? "").trim(); const reason = raw && raw !== "unspecified" ? raw : ""; return {
         task_id: t.task_id ?? t.id ?? "", title: t.title ?? "", blocked_at: Number(t.blocked_at ?? 0),
@@ -2086,7 +2086,7 @@ async function taskMeta(env: Env, project: string, taskId: string): Promise<any 
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project, task_id: taskId }), }));
   if (!r.ok) return null; return r.json<any>().catch(() => null); }
 async function publishTaskBrief(env: Env, project: string, taskId: string, to: string, reason: string): Promise<any | null> {
-  const _tr = await env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)).fetch(new Request("https://do/tasks/get", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ task_id: taskId }) })).then((r) => r.ok ? r.json<any>() : null).catch(() => null); const t = _tr?.task ?? null;
+  const _tr = await env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)).fetch(new Request("https://do/tasks/get", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ task_id: taskId }) })).then((r) => r.ok ? r.json<any>() : null).catch(() => null); const t = _tr?.task ?? (_tr && (_tr.task_id || _tr.id) ? _tr : null);
   if (!t || !to) return null; const quota = await projectQuota(env, project); const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
   const r = await stub.fetch(new Request("https://do/publish", { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ project, sender: "admin", topic: "task", kind: "task", to,

@@ -9,7 +9,7 @@ export type WorkState = "busy" | "idle" | "blocked";
 export interface Work { state: WorkState; taskId?: string; phase?: string; progressPct?: number }
 export interface ClientOptions { endpoint: string; project: string; token: string; agentId: string;
   stateDir?: string; heartbeatS?: number; }
-const VERSION = "0.6.3";
+const VERSION = "0.7.0";
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
 function readText(path: string): string | null { try { return readFileSync(path, "utf8"); } catch { return null; } }
