@@ -211,27 +211,64 @@ class CachedStorage { private hydrated = false;
     if (k.startsWith("agent:")) return this.agents.get(k);
     if (k.startsWith("msg:")) return this.msgBySeq.get(Number(k.slice(4))); return this.kv.get(k); }
   private dirtyPuts = new Map<string, any>();
-  private flushScheduled = false;
-  private scheduleFlush(): void { this.flushScheduled = true; }
-  flush(): void {
-    this.flushScheduled = false;
-    if (!this.dirtyPuts.size) return;
-    const batch: Record<string, any> = {};
-    for (const [k, v] of this.dirtyPuts) batch[k] = v;
-    this.dirtyPuts.clear();
-    this.state.waitUntil(this.raw.put(batch).catch(() => {}));
+  private deferredPuts = new Map<string, any>();
+  private inScope = 0;
+  private bgFlushScheduled = false;
+  beginScope(): void { this.inScope++; }
+  endScope(): void { if (this.inScope > 0) this.inScope--; }
+  private scheduleBgFlush(): void {
+    if (this.inScope > 0 || this.bgFlushScheduled) return;
+    this.bgFlushScheduled = true;
+    queueMicrotask(() => {
+      this.bgFlushScheduled = false;
+      this.state.waitUntil(this.flushNow().catch((e) => console.warn("bg flush failed", e)));
+    });
+  }
+  private async putChunked(source: Map<string, any>): Promise<void> {
+    if (!source.size) return;
+    const entries = [...source.entries()];
+    source.clear();
+    let chunk: Record<string, any> = {};
+    let count = 0;
+    let bytes = 0;
+    const flushChunk = async () => {
+      if (!count) return;
+      const toWrite = chunk;
+      chunk = {}; count = 0; bytes = 0;
+      await this.raw.put(toWrite);
+    };
+    try {
+      for (let i = 0; i < entries.length; i++) {
+        const [k, v] = entries[i];
+        const est = k.length + (v === undefined ? 4 : JSON.stringify(v).length);
+        if (count >= 128 || (count > 0 && bytes + est > 8 * 1024 * 1024)) await flushChunk();
+        chunk[k] = v; count++; bytes += est;
+      }
+      await flushChunk();
+    } catch (e) {
+      for (const [k, v] of Object.entries(chunk)) if (!source.has(k)) source.set(k, v);
+      throw e;
+    }
+  }
+  async flushNow(): Promise<void> {
+    if (this.dirtyPuts.size) await this.putChunked(this.dirtyPuts);
+    if (this.deferredPuts.size) this.state.waitUntil(this.putChunked(this.deferredPuts).catch((e) => console.warn("deferred flush failed", e)));
   }
   async put(k: string | Record<string, any>, v?: any): Promise<void> {
     if (typeof k === "object" && k !== null) {
-      for (const [key, val] of Object.entries(k)) { this.applyLocalPut(key, val); this.dirtyPuts.set(key, val); }
-      this.scheduleFlush(); return;
+      for (const [key, val] of Object.entries(k)) { this.applyLocalPut(key, val); this.deferredPuts.delete(key); this.dirtyPuts.set(key, val); }
+      this.scheduleBgFlush(); return;
     }
-    this.applyLocalPut(k, v); this.dirtyPuts.set(k, v); this.scheduleFlush();
+    this.applyLocalPut(k, v); this.deferredPuts.delete(k); this.dirtyPuts.set(k, v); this.scheduleBgFlush();
   }
   putMemOnly(k: string, v: any): void { this.applyLocalPut(k, v); }
   putDeferred(entries: Record<string, any>): void {
-    for (const [key, val] of Object.entries(entries)) { this.applyLocalPut(key, val); this.dirtyPuts.set(key, val); }
-    this.scheduleFlush();
+    for (const [key, val] of Object.entries(entries)) {
+      this.applyLocalPut(key, val);
+      if (this.dirtyPuts.has(key)) this.dirtyPuts.set(key, val);
+      else this.deferredPuts.set(key, val);
+    }
+    this.scheduleBgFlush();
   }
   tasksWithStates(...states: string[]): any[] {
     const out: any[] = [];
@@ -247,20 +284,37 @@ class CachedStorage { private hydrated = false;
       if (m && typeof m.seq === "number") { if (!this.msgBySeq.has(m.seq)) { this.msgBySeq.set(m.seq, m); const ring = this.msgRing; this.msgVer++;
           if (!ring.length || m.seq > ring[ring.length - 1].seq) ring.push(m); else { ring.push(m); ring.sort((a, b) => a.seq - b.seq); }
           while (ring.length > LATEST_KEEP) { const old = ring.shift();
-            if (old) this.msgBySeq.delete(old.seq); } } } } else if (!k.startsWith("rate:")) { this.kv.set(k, v); } }
+            if (old) { this.msgBySeq.delete(old.seq); this.eventBySeq.delete(old.seq); } } } } } else if (!k.startsWith("rate:")) { this.kv.set(k, v); } }
   async delete(k: string | string[]): Promise<boolean | number> { const keys = Array.isArray(k) ? k : [k];
-    for (const key of keys) { if (key.startsWith("task:")) { this.unindexTask(key, this.tasks.get(key)); this.tasks.delete(key); this.taskVer++; }
-      else if (key.startsWith("agent:")) { this.agents.delete(key); this.agentVer++; } else if (key.startsWith("msg:")) {  } else this.kv.delete(key); }
+    for (const key of keys) {
+      this.dirtyPuts.delete(key); this.deferredPuts.delete(key);
+      if (key.startsWith("task:")) { this.unindexTask(key, this.tasks.get(key)); this.tasks.delete(key); this.taskVer++; }
+      else if (key.startsWith("agent:")) { this.agents.delete(key); this.agentVer++; }
+      else if (key.startsWith("msg:")) { const sq = Number(key.slice(4)); if (Number.isFinite(sq)) { this.msgBySeq.delete(sq); this.eventBySeq.delete(sq); } }
+      else this.kv.delete(key);
+    }
     return this.raw.delete(k as any); }
   deleteDeferred(k: string | string[]): void { const keys = Array.isArray(k) ? k : [k];
-    for (const key of keys) { if (key.startsWith("task:")) { this.unindexTask(key, this.tasks.get(key)); this.tasks.delete(key); this.taskVer++; }
-      else if (key.startsWith("agent:")) { this.agents.delete(key); this.agentVer++; } else if (!key.startsWith("msg:")) this.kv.delete(key); }
+    for (const key of keys) {
+      this.dirtyPuts.delete(key); this.deferredPuts.delete(key);
+      if (key.startsWith("task:")) { this.unindexTask(key, this.tasks.get(key)); this.tasks.delete(key); this.taskVer++; }
+      else if (key.startsWith("agent:")) { this.agents.delete(key); this.agentVer++; }
+      else if (key.startsWith("msg:")) { const sq = Number(key.slice(4)); if (Number.isFinite(sq)) { this.msgBySeq.delete(sq); this.eventBySeq.delete(sq); } }
+      else this.kv.delete(key);
+    }
     this.state.waitUntil(this.raw.delete(k as any).catch(() => {})); }
   async list<T = any>(opts: { prefix?: string; start?: string; end?: string; limit?: number; reverse?: boolean } = {}): Promise<Map<string, T>> {
     const { prefix, start, end, limit, reverse } = opts;
     if (prefix === "task:" && !start && !end && !limit && !reverse) return this.tasks as any;
-    if (prefix === "agent:" && !start && !end && !limit && !reverse) return this.agents as any; const src = prefix?.startsWith("task:") ? this.tasks
-      : prefix?.startsWith("agent:") ? this.agents : this.kv; const out = new Map<string, T>(); let entries = [...src.entries()];
+    if (prefix === "agent:" && !start && !end && !limit && !reverse) return this.agents as any;
+    const out = new Map<string, T>();
+    let entries: [string, any][];
+    if (prefix?.startsWith("msg:") || start?.startsWith("msg:")) {
+      entries = this.msgRing.map((m) => [msgKey(m.seq), m]);
+    } else {
+      const src = prefix?.startsWith("task:") ? this.tasks : prefix?.startsWith("agent:") ? this.agents : this.kv;
+      entries = [...src.entries()];
+    }
     if (prefix) entries = entries.filter(([k]) => k.startsWith(prefix));
     if (start) entries = entries.filter(([k]) => k >= start);
     if (end) entries = entries.filter(([k]) => k < end);
@@ -490,8 +544,23 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
                    deadline_at: t.deadline_at ?? null, attempts: Number(t.attempts ?? 0), retried }, dedupe_key: `task-dispatch:${taskId}:${count}`, });
       promoted.push({ task_id: taskId, seq, retried, attempts: Number(t.attempts ?? 0) }); inFlight++; }
     return promoted; }
-  async fetch(req: Request): Promise<Response> { try { await this.st.ensureHydrated(); return await this.handle(req); } catch (e: any) {
-      if (e instanceof DoError) return json({ error: e.code, ...publicErrorDetail(e.detail) }, e.status); throw e; }  finally { this.st.flush(); } }
+  async fetch(req: Request): Promise<Response> {
+    this.st.beginScope();
+    try {
+      await this.st.ensureHydrated();
+      const res = await this.handle(req);
+      await this.st.flushNow();
+      return res;
+    } catch (e: any) {
+      if (e instanceof DoError) {
+        await this.st.flushNow().catch(() => {});
+        return json({ error: e.code, ...publicErrorDetail(e.detail) }, e.status);
+      }
+      throw e;
+    } finally {
+      this.st.endScope();
+    }
+  }
   private async handle(req: Request): Promise<Response> { const url = new URL(req.url);
     const action = url.pathname.replace(/^\/do\//, "/").replace(/^\/+/, "");
     const body: any = req.method === "GET" ? null : await req.json().catch(() => null); const caller = String(body?.agent_id ?? "").trim();
@@ -740,7 +809,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const msg: Msg = { ...(publicMsg as Msg), seq, ts: new Date().toISOString() }; const batch: Record<string, any> = { seq, [msgKey(seq)]: msg };
     if (msg.topic === "ci" && msg.kind === "status")
       batch["ci:latest"] = { ...(msg.payload as any), seq, at: msg.ts };
-    if (m.dedupe_key) batch[`dedupe:${who}:${m.dedupe_key}`] = { seq, at: Date.now() }; this.st.putDeferred(batch);
+    if (m.dedupe_key) batch[`dedupe:${who}:${m.dedupe_key}`] = { seq, at: Date.now() }; await this.st.put(batch);
     if (seq % 128 === 0) this.state.waitUntil(this.cleanupDedupe(seq).catch(() => {}));
     if (seq > LATEST_KEEP) this.st.deleteDeferred(msgKey(seq - LATEST_KEEP)); this.state.waitUntil((async () => { try { const room = await this.room();
         await this.env.DB.prepare(
@@ -803,8 +872,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       role: (me === "*" || me === null) ? "admin" : (eventRole === "observer" ? "observer" : "agent") }; const eventRows: ClientEvent[] = []; for (let i = 0; i < rawMessages.length; i++) { const e = this.clientEventOf(rawMessages[i]); if (e && this.eventVisible(e, eventAtt)) eventRows.push(e); }
     const eventPage = desc ? eventRows.slice(-limit) : eventRows.slice(0, limit); const events = eventPage; const nextEvent = desc
       ? (eventPage.length ? eventPage[eventPage.length - 1].seq : lastRawSeq) : (eventPage.length < limit ? lastRawSeq : eventPage[eventPage.length - 1].seq);
-    const body = JSON.stringify({ messages: page, events, next_cursor: next, next_event_cursor: nextEvent, epoch, has_more: rawMessages.length > page.length });
-    if (this.inboxCache.size > 256) this.inboxCache.clear(); this.inboxCache.set(icSlot, { key: icVer, body });
+    const body = jsonBody({ messages: page, events, next_cursor: next, next_event_cursor: nextEvent, epoch, has_more: rawMessages.length > page.length });
+    if (body.length <= 131072) { if (this.inboxCache.size >= 64) this.inboxCache.clear(); this.inboxCache.set(icSlot, { key: icVer, body }); }
     return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
   private async eventsFeed(url: URL) { const since = Number(url.searchParams.get("since") ?? 0);
     const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") ?? 100))); const me = url.searchParams.get("agent");
@@ -906,7 +975,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
           ok: true, deduped: true, duplicate_of: String(duplicateTask.task_id ?? duplicateTask.id ?? ""),
           task_id: String(duplicateTask.task_id ?? duplicateTask.id ?? ""), state: duplicateTask.state ?? "open", owner: duplicateTask.owner ?? null,
           to: duplicateTask.to ?? null, dispatch_state: this.dispatchStateOf(duplicateTask), hint: "同 to/title/body/issue 的活跃任务已存在；确需重复建单请显式传 allow_duplicate=true。", }); } }
-    if (to) { const project = String(b.project ?? this.projectName()); const active = this.st.agents.has(`agent:${to}`) ? { ok: 1 } : await this.env.DB.prepare(
+    if (to) { const project = String(b.project ?? this.projectName()); const active = await this.env.DB.prepare(
         `SELECT 1 FROM agents WHERE project = ? AND agent_id = ? AND revoked_at IS NULL
            AND (expires_at IS NULL OR expires_at > ?) LIMIT 1`
       ).bind(project, to, now).first<any>().catch(() => null);
@@ -1409,7 +1478,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         to_alive: !t.owner && t.to ? (toAge <= 120_000 ? "alive" : toAge <= 300_000 ? "late" : "offline") : null, pending_review: Number(t.pending_review ?? 0), };
     }); const rank = (s: string) => s === "claimed" ? 0 : s === "open" ? 1 : s === "released" ? 2 : s === "blocked" ? 3 : s === "failed" ? 4 : 5;
     tasks.sort((a: any, b: any) => rank(a.state) - rank(b.state) || Number(b.updated_at ?? b.created_at ?? 0) - Number(a.updated_at ?? a.created_at ?? 0));
-    const body = JSON.stringify({ tasks }); this.listTasksCache = { key: ckey, body }; return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
+    const body = jsonBody({ tasks }); this.listTasksCache = { key: ckey, body }; return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
   private adminReason(b: any): string { return String(b?.reason ?? "").trim().slice(0, 240); }
   private activeLease(t: any, now = Date.now()): boolean { return t?.state === "claimed" && !!t.owner && Number(t.lease_until ?? 0) > now; }
   private leaseConflict(t: any, op: string): Response { const now = Date.now(); return json({ error: "task_active_lease", task_id: t.task_id ?? t.id, state: t.state,
@@ -1567,7 +1636,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         error_count_total: errors.length, last_error_at: recentErrors.length ? recentErrors[0]?.ts ?? null : null,
         last_error_at_total: errors.length ? errors[0]?.ts ?? null : null, error_window_ms: CLIENT_ERROR_RECENT_MS, remote_control: remote ? { rev: remote.rev,
           auto_forward: remote.auto_forward, debug: remote.debug, heartbeat_s: remote.heartbeat_s, updated_at: remote.updated_at, applied_rev: view.control_applied_rev ?? 0,
-        } : null, }; }); const body = JSON.stringify({ agents: list }); this.agentsCache = { key: ckey, body };
+        } : null, }; }); const body = jsonBody({ agents: list }); this.agentsCache = { key: ckey, body };
     return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
   private async getAgent(url: URL) { const id = String(url.searchParams.get("id") ?? "").trim();
     if (!id) return json({ error: "agent_id_required" }, 422); const rec: any = await this.st.get<any>(`agent:${id}`);
@@ -1715,10 +1784,18 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     let next = Infinity;
     for (const t of this.st.tasksWithState("open")) { if (t?.state === "open" && t.next_retry_at) next = Math.min(next, Number(t.next_retry_at)); }
     if (next < Infinity) await this.setAlarmAt(next); return { due, retried }; }
-  async alarm() { await this.st.ensureHydrated();
-    try { await this.flushWebhooks(); } catch (e) { console.warn("webhook alarm failed", e); }
-    try { await this.processRetries(); } catch (e) { console.warn("retry alarm failed", e); }
-    try { await this.cleanupDedupe((await this.st.get<number>("seq")) ?? 0); } catch (e) { console.warn("dedupe cleanup failed", e); } }
+  async alarm() {
+    this.st.beginScope();
+    try {
+      await this.st.ensureHydrated();
+      try { await this.flushWebhooks(); } catch (e) { console.warn("webhook alarm failed", e); }
+      try { await this.processRetries(); } catch (e) { console.warn("retry alarm failed", e); }
+      try { await this.cleanupDedupe((await this.st.get<number>("seq")) ?? 0); } catch (e) { console.warn("dedupe cleanup failed", e); }
+      await this.st.flushNow();
+    } finally {
+      this.st.endScope();
+    }
+  }
   private async ciStatus() { const latest: any = await this.st.get("ci:latest"); return json({ ci: latest ?? null, latest: latest ?? null }); }
   private async observability(b: any) {
     const now = Date.now(); const rawWindow = Number(b?.window_ms ?? 24 * 60 * 60_000);
@@ -1775,7 +1852,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       .sort((a: any, b: any) => Number(b.dead_lettered_at ?? b.last_failed_at ?? 0)
         - Number(a.dead_lettered_at ?? a.last_failed_at ?? 0)).slice(0, 20).map((t: any) => ({ task_id: t.task_id ?? t.id, title: t.title ?? "", to: t.to ?? null,
         attempts: Number(t.attempts ?? 0), max_attempts: Number(t.max_attempts ?? DEFAULT_MAX_ATTEMPTS),
-        last_error: t.last_error ?? null, at: t.dead_lettered_at ?? t.last_failed_at ?? t.updated_at ?? 0, })); const _obsBody = JSON.stringify({ generated_at: now, window_ms: windowMs,
+        last_error: t.last_error ?? null, at: t.dead_lettered_at ?? t.last_failed_at ?? t.updated_at ?? 0, })); const _obsBody = jsonBody({ generated_at: now, window_ms: windowMs,
       dead_letters_total: deadLetters.length, queue_alerts_total: queueAlertsAll.length, recent_dead_returned: recentDead.length, queue_alerts_returned: queueAlerts.length,
       summary: { tasks_total: tasks.length, active: tasks.filter((t: any) => !["done", "failed"].includes(String(t.state))).length,
         wip: tasks.filter((t: any) => t.state === "claimed" || (!!t.to && !this.isTerminalDispatch(t) && this.dispatchStateOf(t) === "notified")).length,
@@ -1847,7 +1924,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const agentRecs = await this.st.list<any>({ prefix: "agent:" }); const agents = [...agentRecs.values()].map((a) => { const seen = this.seenMs(a);
       const age = seen > 0 ? now - seen : Infinity; return { ...a, last_seen_ms: seen, alive: age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline",
                age_s: Number.isFinite(age) ? Math.round(age / 1000) : null }; }); const taskRecs = await this.st.list<Task>({ prefix: "task:" });
-    const _sb = JSON.stringify({ seq, agents, tasks: [...taskRecs.values()] }); this.snapCache = { key: sk, body: _sb }; return new Response(_sb, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
+    const _sb = jsonBody({ seq, agents, tasks: [...taskRecs.values()] }); this.snapCache = { key: sk, body: _sb }; return new Response(_sb, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
   private async releaseDeadOwnerClaims(now: number) { const tasks = this.st.tasksWithState("claimed"); let released = 0;
     for (const t of tasks) { if (!t || t.state !== "claimed" || !t.owner) continue;
       if (Number(t.pending_submissions ?? 0) > 0) continue; const claimedAt = Number(t.claimed_at ?? t.updated_at ?? now);

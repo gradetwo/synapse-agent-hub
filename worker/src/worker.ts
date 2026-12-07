@@ -8,7 +8,7 @@ const AGENT_SCOPES = ["poll", "ack", "report", "heartbeat", "publish", "tasks.cl
 const ADMIN_SCOPES = ["admin", ...AGENT_SCOPES, "artifact.read"];
 const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
-const BUILD_TAG = "claimable-task-id-20261207";
+const BUILD_TAG = "perf-hardened-20261207";
 const SDK_VERSION = "0.6.3";
 function randomHex(n: number): string { return [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join(""); }
 const _isoCache = new Map<string, { exp: number; val: any }>();
@@ -650,7 +650,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
   if (p === "/admin/visibility" && req.method === "POST") { const b: any = await req.json();
     if (b.mode !== "all" && b.mode !== "list") return err(422, "bad_mode"); const projects = (b.projects ?? []).filter((x: string) => /^[a-z0-9-]+$/.test(x));
     await env.DB.prepare(`INSERT OR REPLACE INTO admin_policy (scope, mode, projects_json, updated_at) VALUES ('*', ?, ?, ?)`
-    ).bind(b.mode, JSON.stringify(projects), Date.now()).run(); return Response.json({ ok: true, mode: b.mode, projects }); }
+    ).bind(b.mode, JSON.stringify(projects), Date.now()).run(); isoInvalidate("policy"); return Response.json({ ok: true, mode: b.mode, projects }); }
   if (p === "/admin/security/revoke-sessions" && req.method === "POST") { const cur = Number(await sessEpoch(env)) || 0; const next = String(cur + 1);
     await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('sess_epoch', ?)").bind(next).run(); return json({ ok: true, epoch: next, note: "所有浏览器会话立即失效，需重新登录" }); }
   if (p === "/admin/security/blocks" && req.method === "GET") { const rows = (await env.DB.prepare("SELECT ip, fails, blocked_until FROM login_guard WHERE ip != '__global__' ORDER BY blocked_until DESC LIMIT 200").all<any>()).results; return Response.json({ blocks: rows.map((r) => ({
@@ -718,7 +718,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
          updated_by = ?, updated_at = ?
        WHERE project = ?`
     ).bind(displayName, status, next.max_agents, next.max_storage_mb, next.max_msgs_per_min,
-           next.retention_days, githubRepo || null, githubBranch || null, actor, now, project).run(); await auditProjectChange(env, project, "update", actor, before, after);
+           next.retention_days, githubRepo || null, githubBranch || null, actor, now, project).run(); isoInvalidate(`quota:${project}`); isoInvalidate(`gh:${project}`); isoInvalidate(`auth:${project}:`); await auditProjectChange(env, project, "update", actor, before, after);
     return Response.json({ ok: true, changed: true, project, before, after, updated_by: actor, updated_at: now }); }
   const projectAudit = p.match(/^\/admin\/projects\/([a-z0-9-]{2,40})\/audit$/);
   if (projectAudit && req.method === "GET") { const project = projectAudit[1]; const rawLimit = Number(url.searchParams.get("limit") ?? 20);
@@ -767,7 +767,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
              followup_after_s = excluded.followup_after_s,
              message = excluded.message,
              updated_at = excluded.updated_at`
-        ).bind(project, enabled, idleAfter, followup, message, Date.now()).run(); } catch (e) { console.warn("idle config save failed", project, e); return err(503, "idle_migration_required"); }
+        ).bind(project, enabled, idleAfter, followup, message, Date.now()).run(); isoInvalidate(`idle:${project}`); } catch (e) { console.warn("idle config save failed", project, e); return err(503, "idle_migration_required"); }
       return json({ ok: true, config: await idleConfig(env, project) }); }
     if (action === "idle/check" && req.method === "POST") { const r = await stub.fetch(new Request("https://do/cron/tick", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ project }), })).catch(() => null);
@@ -935,7 +935,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       if (!ids.length) return err(422, "agents_required");
       if (!b.confirm) return err(422, "confirm_required"); const done = [];
       for (const id of ids) { await env.DB.prepare(`UPDATE agents SET revoked_at=? WHERE project=? AND agent_id=? AND revoked_at IS NULL`)
-          .bind(Date.now(), project, id).run(); await stub.fetch(new Request("https://do/agent/remove", { method: "POST", headers: { "content-type": "application/json" },
+          .bind(Date.now(), project, id).run(); isoInvalidate(`auth:${project}:`); await stub.fetch(new Request("https://do/agent/remove", { method: "POST", headers: { "content-type": "application/json" },
           body: JSON.stringify({ agent_id: id }), })).catch(() => {}); done.push(id); }
       return json({ ok: true, revoked: done }); }
     if (action.startsWith("agent/") && req.method === "GET") { const id = decodeURIComponent(action.slice(6));
@@ -1153,10 +1153,10 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
           AND (expires_at IS NULL OR expires_at > ?) LIMIT 1`
     ).bind(b.to_project, b.agent_id, Date.now()).first<any>(); const q = await projectQuota(env, b.to_project); const n = await activeAgentCount(env, b.to_project);
     if (!targetSame && n >= q.maxAgents) return err(409, `agent_quota_exceeded:${n}/${q.maxAgents}`); const plain = randomHex(32);
-    const expiresAt = ttlDays > 0 ? Date.now() + ttlDays * 86400_000 : null; await env.DB.prepare("UPDATE agents SET revoked_at = ? WHERE project = ? AND agent_id = ? AND revoked_at IS NULL").bind(Date.now(), b.to_project, b.agent_id).run();
+    const expiresAt = ttlDays > 0 ? Date.now() + ttlDays * 86400_000 : null; await env.DB.prepare("UPDATE agents SET revoked_at = ? WHERE project = ? AND agent_id = ? AND revoked_at IS NULL").bind(Date.now(), b.to_project, b.agent_id).run(); isoInvalidate(`auth:${b.to_project}:`);
     await env.DB.prepare(`INSERT INTO agents (project, agent_id, role, scopes, token_sha, created_at, expires_at) VALUES (?,?,?,?,?,?,?)`
     ).bind(b.to_project, b.agent_id, role, scopes.join(","), await sha256(plain), Date.now(), expiresAt).run();
-    if (!keepSource) { await env.DB.prepare("UPDATE agents SET revoked_at = ? WHERE project = ? AND agent_id = ? AND revoked_at IS NULL").bind(Date.now(), b.from_project, b.agent_id).run(); }
+    if (!keepSource) { await env.DB.prepare("UPDATE agents SET revoked_at = ? WHERE project = ? AND agent_id = ? AND revoked_at IS NULL").bind(Date.now(), b.from_project, b.agent_id).run(); isoInvalidate(`auth:${b.from_project}:`); }
     return Response.json({ token: plain, agent_id: b.agent_id, from_project: b.from_project, to_project: b.to_project, role, scopes: scopes.join(","),
       expires_at: expiresAt, ttl_days: ttlDays, kept_source: keepSource, }); }
   if (p === "/admin/agents" && req.method === "POST") { const b: any = await req.json().catch(() => null);
@@ -1180,7 +1180,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
     const prev = await env.DB.prepare("SELECT 1 FROM agents WHERE project = ? AND agent_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) LIMIT 1").bind(b.project, b.agent_id, Date.now()).first<any>(); { const q = await projectQuota(env, b.project);
       const n = await activeAgentCount(env, b.project);
       if (!prev && n >= q.maxAgents) return err(409, `agent_quota_exceeded:${n}/${q.maxAgents}`); }
-    if (b.rotate !== false) { await env.DB.prepare("UPDATE agents SET revoked_at = ? WHERE project = ? AND agent_id = ? AND revoked_at IS NULL").bind(Date.now(), b.project, b.agent_id).run(); }
+    if (b.rotate !== false) { await env.DB.prepare("UPDATE agents SET revoked_at = ? WHERE project = ? AND agent_id = ? AND revoked_at IS NULL").bind(Date.now(), b.project, b.agent_id).run(); isoInvalidate(`auth:${b.project}:`); }
     await env.DB.prepare(`INSERT INTO agents (project, agent_id, role, scopes, token_sha, created_at, expires_at) VALUES (?,?,?,?,?,?,?)`
     ).bind(b.project, b.agent_id, role, list.join(","), await sha256(plain), Date.now(), expiresAt).run();
     return Response.json({ token: plain, agent_id: b.agent_id, role, scopes: list.join(","), expires_at: expiresAt, ttl_days: ttlDays }); }
@@ -1202,10 +1202,10 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
     if (!list.length) return err(422, "empty_scopes");
     if (ag.role !== "admin" && list.includes("admin")) return err(422, "admin_scope_requires_admin");
     if (ag.role === "admin" && !list.includes("admin")) list.unshift("admin"); const r = await env.DB.prepare("UPDATE agents SET scopes = ? WHERE project = ? AND agent_id = ? AND role = ? AND revoked_at IS NULL"
-    ).bind(list.join(","), b.project, b.agent_id, ag.role).run(); return Response.json({ ok: true, agent_id: b.agent_id, role: ag.role,
+    ).bind(list.join(","), b.project, b.agent_id, ag.role).run(); isoInvalidate(`auth:${b.project}:`); return Response.json({ ok: true, agent_id: b.agent_id, role: ag.role,
       scopes: list.join(","), updated: r.meta.changes, }); }
   if (p === "/admin/agents" && req.method === "DELETE") { const b: any = await req.json().catch(() => ({}));
-    if (!b.project || !b.agent_id) return err(422, "project_and_agent_required"); const r = await env.DB.prepare("UPDATE agents SET revoked_at = ? WHERE project = ? AND agent_id = ? AND revoked_at IS NULL").bind(Date.now(), b.project, b.agent_id).run();
+    if (!b.project || !b.agent_id) return err(422, "project_and_agent_required"); const r = await env.DB.prepare("UPDATE agents SET revoked_at = ? WHERE project = ? AND agent_id = ? AND revoked_at IS NULL").bind(Date.now(), b.project, b.agent_id).run(); isoInvalidate(`auth:${b.project}:`);
     const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + b.project)); await stub.fetch(new Request("https://do/agent/remove", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent_id: b.agent_id }), })).catch(() => {});
     return Response.json({ ok: true, revoked_keys: r.meta.changes }); }
