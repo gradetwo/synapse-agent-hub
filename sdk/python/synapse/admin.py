@@ -83,11 +83,23 @@ class Admin:
         return self._get(f"/agent/{agent_id}")
 
     # ── 任务台账 ────────────────────────────────────────────
-    def task_new(self, task_id: str, title: str, body: str = "",
-                 to: str | None = None) -> dict:
-        """创建任务；to 为空则进公共任务池，指定则只有该 agent 能 claim。"""
-        return self._post("/tasks", {"task_id": task_id, "title": title,
-                                     "body": body, "to": to or None})
+    def task_new(self, task_id: str | None = None, title: str = "", body: str = "",
+                 to: str | None = None, id_prefix: str = "T-") -> dict:
+        """创建任务；task_id 为空时由服务端按 id_prefix 原子发号。
+
+        新代码请直接省略 task_id（或传 None），不要自己拼时间戳/最大号；服务端返回的
+        task_id 才是最终号。to 为空则进公共任务池，指定则只有该 agent 能 claim。
+        """
+        payload: dict[str, Any] = {"title": title, "body": body, "to": to or None}
+        if task_id:
+            payload["task_id"] = task_id
+        else:
+            payload["id_prefix"] = id_prefix or "T-"
+        return self._post("/tasks", payload)
+
+    def allocate_task_id(self, prefix: str = "T-") -> dict:
+        """只发号不建单；返回 {task_id, seq, prefix}。预取不回收，建议直接用 task_new。"""
+        return self._post("/tasks/allocate-id", {"id_prefix": prefix or "T-"})
 
     def tasks(self) -> list[dict]:
         return self._get("/tasks").get("tasks", [])

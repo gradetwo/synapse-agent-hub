@@ -17,7 +17,7 @@ const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
 
 // 公开版本探针：只看构建标记，不含任何项目数据/凭据
-const BUILD_TAG = "notified-unclaimed-guard-20261204";
+const BUILD_TAG = "claimable-task-id-20261207";
 // SDK 发版号：客户端据此判断是否需要自我升级（与二进制 sha 一起下发，防中间人换包）
 const SDK_VERSION = "0.6.3";
 /** 密码学随机 hex；token 不要用 randomUUID（122 bit 且带版本位）。 */
@@ -833,7 +833,7 @@ async function authenticate(req: Request, env: Env, project: string) {
 /** 数据面 action → scope。未知 action 一律拒绝（返回 null），
  *  不再回退 publish：否则任何 agent token 都能直通 DO 的管理动作。 */
 const ADMIN_ACTIONS = new Set([
-  "tasks/list", "tasks/get", "tasks/active-load", "tasks/create", "tasks/timeline",
+  "tasks/list", "tasks/get", "tasks/active-load", "tasks/create", "tasks/allocate-id", "tasks/timeline",
   "tasks/submission-settled", "tasks/revive-for-submit", "tasks/blocked-aging",
   "tasks/annotate-block", "observability", "ci/status", "broadcast",
   "agent/list", "agent/get", "agent/control", "agent/activity", "agents/config",
@@ -2082,6 +2082,14 @@ async function admin(req: Request, env: Env, url: URL) {
       const b: any = await req.json().catch(() => ({}));
       if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required");
       const r = await stub.fetch(new Request("https://do/tasks/admin-retry", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...b, project, sender: "admin" }),
+      }));
+      return Response.json(await r.json().catch(() => ({})), { status: r.status });
+    }
+    if (action === "tasks/allocate-id" && req.method === "POST") {
+      const b: any = await req.json().catch(() => ({}));
+      const r = await stub.fetch(new Request("https://do/tasks/allocate-id", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...b, project, sender: "admin" }),
       }));

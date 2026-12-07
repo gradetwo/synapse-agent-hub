@@ -1153,7 +1153,7 @@ if (location.search.includes("reset=1")) {
     <h2>任务 <span class="muted" id="taskStat"></span></h2>
     <div class="form taskForm">
       <div class="row">
-        <label>任务 ID<input id="taskId" placeholder="例如 T-FIX-71" autocomplete="off"></label>
+        <label>任务号前缀<input id="taskIdPrefix" placeholder="例如 T-FIX-；留空默认 T-" autocomplete="off"></label>
         <label>标题<input id="taskTitle" placeholder="一句话说清要做什么" autocomplete="off"></label>
       </div>
       <div class="row3">
@@ -1161,7 +1161,7 @@ if (location.search.includes("reset=1")) {
           <select id="taskTo"><option value="">不指派（公共池）</option></select>
         </label>
         <button class="primary" id="btnTaskCreate">派单</button>
-        <span class="muted" style="font-size:11px;line-height:1.5">留空自动生成 ID；仅可指派在线节点。</span>
+        <span class="muted" style="font-size:11px;line-height:1.5">留空默认 T-；任务号由服务端原子分配，前端不拼号。仅可指派在线节点。</span>
       </div>
       <div class="row3">
         <label>优先级
@@ -6694,11 +6694,8 @@ $("btnTaskCreate").onclick = async () => {
   const title = $("taskTitle").value.trim();
   const body = $("taskBody").value.trim();
   if (!title) return $("taskTitle").focus();
-  let id = $("taskId").value.trim();
-  if (!id) {
-    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    id = `T-${stamp}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-  }
+  let prefix = $("taskIdPrefix").value.trim();
+  if (!prefix) prefix = "T-";
   const to = $("taskTo").value || null;
   const priority = Number($("taskPriority")?.value ?? 2);
   const maxAttempts = Number($("taskMaxAttempts")?.value ?? 3);
@@ -6708,14 +6705,14 @@ $("btnTaskCreate").onclick = async () => {
   $("btnTaskCreate").disabled = true;
   try {
     const r = await api(`/admin/p/${current}/tasks`, "POST", {
-      task_id: id, title, body, to, priority, max_attempts: maxAttempts, deadline_at: deadlineAt,
+      id_prefix: prefix, title, body, to, priority, max_attempts: maxAttempts, deadline_at: deadlineAt,
     });
     const warn = r.warning?.message ? `；⚠️ ${r.warning.message}` : "";
     const queue = r.dispatch_state === "queued"
       ? `；已排队${Number(r.queue_position) ? ` #${Number(r.queue_position)}` : ""}（并发上限 ${r.max_parallel_tasks || 1}，前序释放后自动下发）`
       : "";
-    showToast(`已派单 ${r.task_id || id}${to ? " → " + to : ""}${queue}${warn}`, queue || warn ? 12000 : 6000);
-    $("taskId").value = ""; $("taskTitle").value = ""; $("taskBody").value = "";
+    showToast(`已派单 ${r.task_id || prefix}${to ? " → " + to : ""}${queue}${warn}`, queue || warn ? 12000 : 6000);
+    $("taskIdPrefix").value = ""; $("taskTitle").value = ""; $("taskBody").value = "";
     if ($("taskDeadline")) $("taskDeadline").value = "";
     if ($("taskPriority")) $("taskPriority").value = "2";
     if ($("taskMaxAttempts")) $("taskMaxAttempts").value = "3";

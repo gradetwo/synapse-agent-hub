@@ -512,6 +512,72 @@ paths:
       responses:
         '200': { description: '返回 tasks[]（task_id/title/body/state/owner/to/counts_toward_limit/blocked_reason 等），count、limit；mine=1 时附 quota{limit,active_tasks}；state=blocked 时附 total 与 by_blocked_by' }
         '403': { description: 缺少 tasks.read }
+  /x/admin/p/{project}/tasks:
+    post:
+      summary: 管理侧建单；task_id 可省略，服务端原子发号
+      description: 不传 task_id 时按 id_prefix（默认 T-）在项目 Durable Object 内发号；并发建单不撞号，号段只增不减。
+      parameters:
+        - $ref: '#/components/parameters/Project'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                task_id: { type: string, maxLength: 64, description: 可选；兼容旧客户端，新代码应省略 }
+                id_prefix: { type: string, maxLength: 48, description: '任务号前缀，默认 T-；无分隔符自动补 -' }
+                title: { type: string }
+                body: { type: string }
+                to: { type: [string, 'null'], description: 空/null 进公共池；否则为定向任务 }
+                priority: { type: integer, minimum: 0, maximum: 3 }
+                max_attempts: { type: integer, minimum: 1, maximum: 20 }
+                deadline_at: { type: integer, description: Unix 毫秒；null 表示无截止 }
+      responses:
+        '200':
+          description: '建单结果；task_id_allocated=true 表示由服务端分配，id_prefix 回显前缀，claimable=true'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task_id: { type: string }
+                  task_id_allocated: { type: boolean }
+                  id_prefix: { type: [string, 'null'] }
+                  state: { type: string, enum: [open] }
+                  dispatch_state: { type: string, enum: [queued, notified] }
+                  claimable: { type: boolean }
+                  to: { type: [string, 'null'] }
+                  queue_position: { type: integer }
+        '422': { description: title_required / bad_task_id / bad_id_prefix / target_not_found }
+  /x/admin/p/{project}/tasks/allocate-id:
+    post:
+      summary: 只预取任务号，不建单
+      description: 预取不回收，可接受跳号；需要与建单同事务请直接省略 task_id 调 POST /tasks。
+      parameters:
+        - $ref: '#/components/parameters/Project'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id_prefix: { type: string, maxLength: 48, description: '默认 T-' }
+      responses:
+        '200':
+          description: '返回 {ok, task_id, seq, prefix, claimable}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  task_id: { type: string }
+                  seq: { type: integer }
+                  prefix: { type: string }
+                  claimable: { type: boolean }
+        '422': { description: bad_id_prefix }
   /p/{project}/tasks/{task_id}:
     get:
       summary: 普通 agent 查询单条任务（项目内可读）

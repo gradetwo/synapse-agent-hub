@@ -26,7 +26,8 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 
 | 字段 | 说明 |
 |---|---|
-| `task_id` | 业务 ID，`^[a-zA-Z0-9._:-]{1,64}$` |
+| `task_id` | 业务 ID，`^[a-zA-Z0-9._:-]{1,64}$`；管理端建单可省略，由服务端原子分配 |
+| `dispatch_state` | `open` 的有效派发态只能是 `queued` / `notified`；`claimed` 为 `active`；终态为 `closed`。`open+closed` 是历史脏数据，读取按 `queued` 处理并由 tick 自愈 |
 | `title` / `body` | 派单正文 |
 | `state` | `open` / `claimed` / `released` / `done` / `blocked` |
 | `owner` | 当前 claim 的 agent；`claimed` 时有值，其余为 null |
@@ -128,11 +129,19 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 
 ```
 GET  /admin/p/{project}/tasks
-POST /admin/p/{project}/tasks                 # 创建/派单
+POST /admin/p/{project}/tasks                 # 创建/派单；task_id 可省略，服务端原子发号
+POST /admin/p/{project}/tasks/allocate-id     # 只预取任务号，body {id_prefix?}
 POST /admin/p/{project}/tasks/close           # 完成
 POST /admin/p/{project}/tasks/reclaim         # 取回；活跃租约需 force:true
 POST /admin/p/{project}/tasks/reassign        # 转派；活跃租约需 force:true
 ```
+
+**任务号分配（2026-12-07）**：客户端不得再按“读最大值 + 1”或时间戳自行拼号。
+
+- `POST /admin/p/{project}/tasks` 的 `task_id` 可省略；用 `id_prefix`（默认 `T-`）让服务端分配，响应回 `task_id`、`task_id_allocated=true`、`id_prefix`。
+- `POST /admin/p/{project}/tasks/allocate-id` 可预取号，body `{id_prefix?}`；返回 `{task_id, seq, prefix}`。预取不回收，能接受跳号再用。
+- 发号在项目 Durable Object 内串行：首次按现存同前缀最大数字尾号播种，之后只增不减；候选号已存在则跳过。100 个并发建单不会撞号，也不会回退。
+- 兼容旧脚本的显式 `task_id` 仍可用，但只作为迁移逃生口；新客户端/SDK/hubctl/管理台已改成不拼号。
 
 列表响应在 Task 基础上补：
 
@@ -157,7 +166,7 @@ POST /admin/p/{project}/tasks/reassign        # 转派；活跃租约需 force:t
 
 新增独立 tab，放在「总览」之后：
 
-- **新建/派单**：`task_id`、标题、正文、指派给（不指派 / 具体 agent）。
+- **新建/派单**：任务号前缀（默认 `T-`，留空也可）、标题、正文、指派给（不指派 / 具体 agent）；任务号由服务端返回，页面不再本地生成。
 - **筛选**：状态（全部/open/claimed/released/blocked/done）、节点、关键字。
 - **台账列**：任务、状态、执行节点、租约、待取交付、更新时间、操作。
 - **操作**：完成、取回、转派。
@@ -180,6 +189,8 @@ UI 不直接改任务状态；所有动作都走上面的 API，页面刷新以�
 8. 非 admin 调四个管理动作返回 403；不存在的 task 返回 404。
 9. 全部项目视图不显示可写任务表单，提示切换到具体项目。
 10. `cargo test` 与 `npm`/`tsc` 不因本次改动破坏；Worker 部署前 dry-run 通过。
+11. 100 个并发 `POST tasks`（不带 `task_id`，同前缀）返回 100 个互不相同的 `task_id`；不存在跳号超过并发批次数，也不复用历史号。
+12. `open` 任务不再出现 `dispatch_state=closed` 不可领：新公共任务为 `queued`；`requeue` 对 `open+to=null` 幂等成功；`reclaim` 后为 `queued`；旧 `open+closed` 由 tick 自愈。
 
 ## 8. 2026-11-22 实证补充实现（S1–S6）
 
@@ -580,3 +591,23 @@ active 指针和“忙”状态永久保留；`wb-win-189` 的 `T-WIN-VAL-202612
 
 取舍：10 分钟内仍留给客户端正常 claim；超过后先清 active、再按队列重发。
 不自动无限重发给同一节点，避免形成“忙 → 清理 → 再忙”的循环。
+
+### 11.18 任务可认领态与任务号原子分配（2026-12-07 追加）
+
+线上 2026-12-06 快照出现 190 个 `state=open` 但 `dispatch_state=closed` 的任务：公共池
+claim 后回收、`requeue` 退回公共池、`release(open)` 等路径把可领任务写成了不可领；
+管理端 `requeue` 对 `open+to=null` 还直接 409。任务号则仍由管理脚本“读最大值 + 1”或
+时间戳拼装，并发建单会撞号。
+
+这轮统一两条不变量：
+
+- **open 必可领**：`dispatchStateOf(open)` 只返回 `queued` 或 `notified`；显式
+  `closed/active/missing` 一律按有效可领态处理。公共池新任务默认 `queued`；
+  `requeue` 对 `open+to=null` 幂等返回成功；`reclaim` 清空 `to` 后写 `queued`；
+  `release(open)` 写 `queued + claim_only=true`，保留原 `to` 但不会被 tick 自动回派，
+  仍允许原节点直接 claim 或管理侧 reassign。tick 新增 `claimable_heal` 扫描，
+  把历史 `open+closed/active` 落库修正；单条 `getTask` 和 `claim` 也会即时自愈。
+- **任务号服务端原子分配**：`POST tasks` 的 `task_id` 可省略，用 `id_prefix` 发号；
+  DO 内 `taskIdGate` 串行“读下限→查占用→写回”，首次按同前缀现存最大数字尾号播种，
+  之后只增不减；显式 ID 建单也会把对应前缀下限抬高。`allocate-id` 只提供预取，
+  预取不回收、可接受跳号。客户端、管理台、Python/TS SDK、`hubctl` 均不再本地拼号。

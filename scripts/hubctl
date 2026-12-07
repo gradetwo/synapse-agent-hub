@@ -186,9 +186,10 @@ def cmd_result(a):
 
 
 def cmd_task_new(a):
-    tid = a.id or f"T-{int(time.time()*1000)}"
+    # 任务号由服务端原子分配；客户端只给前缀，不拼时间戳/最大号。
     print(req("POST", f"/x/admin/p/{a.project}/tasks",
-              {"task_id": tid, "title": a.title, "body": a.body, "to": a.to or None}))
+              {"id_prefix": a.prefix or "T-", "title": a.title,
+               "body": a.body, "to": a.to or None}))
 
 
 def cmd_task_list(a):
@@ -249,7 +250,8 @@ def main():
     r.add_argument("--text", required=True); r.set_defaults(fn=cmd_result)
 
     tn = sub.add_parser("task-new"); tn.add_argument("--project", required=True)
-    tn.add_argument("--id", default=None); tn.add_argument("--title", required=True)
+    tn.add_argument("--prefix", default="T-", help="任务号前缀，服务端原子递增；默认 T-")
+    tn.add_argument("--title", required=True)
     tn.add_argument("--body", default=""); tn.add_argument("--to", default=None)
     tn.set_defaults(fn=cmd_task_new)
 

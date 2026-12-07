@@ -1,4 +1,4 @@
 Synapse agent-hub source snapshot
-build=notified-unclaimed-guard-20261204
+build=claimable-task-id-20261207
 sdk_version=0.6.3
-snapshot_date=2026-12-03
+snapshot_date=2026-12-07

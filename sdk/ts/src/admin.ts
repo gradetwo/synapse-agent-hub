@@ -23,10 +23,16 @@ export class Admin {
   }
   agent(id: string): Promise<any> { return this.c.reqGet(this.p(`/agent/${encodeURIComponent(id)}`)); }
 
-  createTask(taskId: string, title: string, body = "", to?: string): Promise<any> {
-    return this.c.reqPost(this.p("/tasks"), {
-      task_id: taskId, title, body, to: to ?? null,
-    });
+  createTask(taskId: string | null, title: string, body = "", to?: string, idPrefix = "T-"): Promise<any> {
+    const payload: any = { title, body, to: to ?? null };
+    if (taskId) payload.task_id = taskId;
+    else payload.id_prefix = idPrefix || "T-";
+    return this.c.reqPost(this.p("/tasks"), payload);
+  }
+
+  /** 只发号不建单；返回 {task_id, seq, prefix}。预取不回收，建议直接用 createTask(null, ...). */
+  allocateTaskId(prefix = "T-"): Promise<any> {
+    return this.c.reqPost(this.p("/tasks/allocate-id"), { id_prefix: prefix || "T-" });
   }
 
   tasks(): Promise<any[]> {

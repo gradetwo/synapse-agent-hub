@@ -63,7 +63,7 @@ const CLIENT_ERROR_RECENT_MS = 30 * 60_000;
 // 管理动作的兜底校验：Worker 已按 need() 白名单拦截，但 DO 不能假设只有
 // Worker 会调进来。外部数据面请求会带真实 role；内部 Worker 调用不带 role。
 const DO_ADMIN_ONLY = new Set([
-  "tasks/list", "tasks/get", "tasks/active-load", "tasks/create", "tasks/timeline",
+  "tasks/list", "tasks/get", "tasks/active-load", "tasks/create", "tasks/allocate-id", "tasks/timeline",
   "tasks/update-body", "tasks/submission-settled", "tasks/revive-for-submit", "tasks/blocked-aging",
   "tasks/annotate-block", "tasks/admin-retry", "tasks/admin-merge", "tasks/admin-requeue",
   "observability", "ci/status", "broadcast", "agent/list", "agent/get", "agent/control",
@@ -454,6 +454,8 @@ export class ProjectRoom implements DurableObject {
   // DO 单线程不等于请求不会在 await 处交错：同一 agent 的“读在途计数→发下一条”
   // 必须串行，否则两个 createTask 同时看到 0 在途，会把两条任务一起灌进同一个窗口。
   private dispatchGate: Promise<unknown> = Promise.resolve();
+  // 任务号发号必须串行：并发建单不能各自“读最大值 + 1”，否则 100 个请求会撞号。
+  private taskIdGate: Promise<unknown> = Promise.resolve();
   constructor(private state: DurableObjectState, private env: Env) {
     this.st = state.storage;
   }
@@ -463,6 +465,76 @@ export class ProjectRoom implements DurableObject {
     let release!: () => void;
     this.dispatchGate = new Promise<void>((resolve) => { release = resolve; });
     return previous.then(fn).finally(release);
+  }
+
+  private serializeTaskId<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.taskIdGate;
+    let release!: () => void;
+    this.taskIdGate = new Promise<void>((resolve) => { release = resolve; });
+    return previous.then(fn).finally(release);
+  }
+
+  /** 任务号前缀：只允许安全字符；没写分隔符时补一个 '-'。 */
+  private normalizeTaskIdPrefix(raw: unknown): string | null {
+    let prefix = String(raw ?? "").trim();
+    if (!prefix) prefix = "T-";
+    if (!/^[A-Za-z0-9._:-]{1,48}$/.test(prefix)) return null;
+    if (!/[._:-]$/.test(prefix)) prefix += "-";
+    return prefix;
+  }
+
+  /** 原子发号：DO 单线程 + 串行 gate；首次按现存任务最大数字尾号播种，
+   *  之后只增不减；候选号若已被显式建单占用则跳过，永不回收。 */
+  private async allocateTaskId(project: string, prefix: string): Promise<{ task_id: string; seq: number; prefix: string }> {
+    return this.serializeTaskId(async () => {
+      const key = `taskseq:${project}:${prefix}`;
+      let seq = Number(await this.st.get<number>(key).catch(() => 0));
+      if (!Number.isInteger(seq) || seq < 1) {
+        seq = 1;
+        for (const t of await this.listRawTasks()) {
+          const id = String((t as any)?.task_id ?? (t as any)?.id ?? "");
+          if (!id.startsWith(prefix)) continue;
+          const tail = id.slice(prefix.length);
+          if (/^\d{1,15}$/.test(tail)) seq = Math.max(seq, Number(tail) + 1);
+        }
+      }
+      let id = `${prefix}${seq}`;
+      let guard = 0;
+      while (id.length <= 64 && await this.st.get(`task:${id}`)) {
+        seq++;
+        id = `${prefix}${seq}`;
+        if (++guard > 10000) throw new Error("task_id_sequence_exhausted");
+      }
+      if (id.length > 64) throw new Error("task_id_too_long");
+      await this.st.put(key, seq + 1);
+      return { task_id: id, seq, prefix };
+    });
+  }
+
+  /** 建单落库与显式 ID 的查重也串行，避免两个同 ID 请求同时看到 not_found。 */
+  private async putNewTask(t: any): Promise<boolean> {
+    const id = String(t?.task_id ?? "");
+    if (!id) return false;
+    return this.serializeTaskId(async () => {
+      const old = await this.st.get(`task:${id}`);
+      if (old) return false;
+      await this.st.put(`task:${id}`, t);
+      await this.bumpTaskIdFloor(String(t?.project ?? this.projectName()), id);
+      return true;
+    });
+  }
+
+  /** 兼容显式 ID：客户端若仍带数字尾号（旧脚本），把该前缀的下限抬到 max+1，
+   *  避免之后自动发号发出一个比现存任务更小的号。 */
+  private async bumpTaskIdFloor(project: string, id: string): Promise<void> {
+    const m = /^(.*?)(\d{1,15})$/.exec(id);
+    if (!m || !m[1]) return;
+    const prefix = m[1];
+    const next = Number(m[2]) + 1;
+    if (!Number.isSafeInteger(next)) return;
+    const key = `taskseq:${project}:${prefix}`;
+    const cur = Number(await this.st.get<number>(key).catch(() => 0));
+    if (!Number.isInteger(cur) || next > cur) await this.st.put(key, next);
   }
 
   /** claim 租约：优先读 LEASE_TTL_S（秒），缺省/非法时 12 小时。 */
@@ -486,12 +558,65 @@ export class ProjectRoom implements DurableObject {
   }
 
   private dispatchStateOf(t: any): string {
+    // open 是“可认领”态，dispatch_state 只能描述它当前是被投递还是排队；
+    // 历史 closed/active 不能把任务锁死。旧任务没有 dispatch_state 时按 to 推断。
+    if (t?.state === "open") {
+      const ds = String(t?.dispatch_state ?? "");
+      if (ds === "queued" || ds === "notified") return ds;
+      // 旧版本可能已经下发过 open 定向任务但没有写 dispatch_state；按“已通知”处理，
+      // 避免升级后 tick 立刻再灌一条重复任务。公开池没有 to，仍按 queued。
+      if (!ds && t?.to && !t?.released_by) return "notified";
+      return "queued";
+    }
     if (t?.dispatch_state) return String(t.dispatch_state);
-    // 旧任务没有 dispatch_state：已 claim 的定向任务视为在途；open 定向任务可能已经
-    // 由旧版本直接下发过，也按在途处理，避免升级后瞬间再灌一条。
+    // 旧任务没有 dispatch_state：已 claim 的定向任务视为在途。
     if (t?.to && t?.state === "claimed") return "active";
-    if (t?.to && t?.state === "open") return "notified";
     return "closed";
+  }
+
+  /** 旧台账/旧版本可能把 open 任务写成 closed；读路径先按有效语义纠正，
+   *  tick 再落库修复，保证 claim-health-check 不会把可领任务算成不可领。 */
+  private normalizeOpenDispatch(t: any, now = Date.now()): any {
+    if (!t || t.state !== "open") return t;
+    const raw = String(t.dispatch_state ?? "");
+    if (raw === "queued" || raw === "notified") return t;
+    // 旧版本已经下发但没写 dispatch_state 的定向单，按 notified 修复，不能再发一遍。
+    const legacyNotified = !raw && !!t.to && !t.released_by;
+    // 自愿 release(open) 的历史任务只应“可领”，不应被自动回派给原节点；
+    // 新写入会显式带 claim_only，旧记录只要带 released_by 就按自愿退回处理。
+    const claimOnly = !legacyNotified && (t.claim_only === true || !!t.released_by);
+    const ds = legacyNotified ? "notified" : "queued";
+    return { ...t, dispatch_state: ds, notified_at: legacyNotified ? (t.notified_at ?? now) : null,
+             updated_at: now, dispatch_healed_at: now, dispatch_heal_from: raw || "missing",
+             ...(claimOnly ? { claim_only: true } : {}) };
+  }
+
+  private async healOpenTask(t: any, now = Date.now()): Promise<any> {
+    const next = this.normalizeOpenDispatch(t, now);
+    if (next === t) return t;
+    const id = String(next?.task_id ?? next?.id ?? "");
+    if (!id) return next;
+    await this.st.put(`task:${id}`, next);
+    return next;
+  }
+
+  /** 扫描并修复历史上 open + closed/active/missing 的任务；tick 每分钟跑一次。 */
+  private async healOpenTaskStates(now = Date.now(), tasks?: any[]): Promise<{ healed: number; scanned: number }> {
+    let healed = 0;
+    let scanned = 0;
+    for (const t of tasks ?? await this.listRawTasks()) {
+      if (!t || t.state !== "open") continue;
+      scanned++;
+      const raw = String((t as any).dispatch_state ?? "");
+      if (raw === "queued" || raw === "notified") continue;
+      const next = this.normalizeOpenDispatch(t, now);
+      if (next === t) continue;
+      const id = String((next as any).task_id ?? (next as any).id ?? "");
+      if (!id) continue;
+      await this.st.put(`task:${id}`, next);
+      healed++;
+    }
+    return { healed, scanned };
   }
 
   private isTerminalDispatch(t: any): boolean {
@@ -767,10 +892,10 @@ export class ProjectRoom implements DurableObject {
       const releasePublic = count >= maxAttempts || now - since >= publicMs;
       const next = releasePublic
         ? { ...t, to: null, owner: null, claim_id: null, claimed_at: 0,
-            dispatch_state: "closed", notified_at: null,
+            dispatch_state: "queued", claim_only: false, notified_at: null,
             updated_at: now, requeued_at: now, requeue_reason: "notified_expired_public" }
         : { ...t, claim_id: null, claimed_at: 0,
-            dispatch_state: "queued", notified_at: null, updated_at: now,
+            dispatch_state: "queued", claim_only: false, notified_at: null, updated_at: now,
             requeued_at: now, requeue_reason: "notified_expired_retry" };
       await this.st.put(`task:${id}`, next);
       // active 指向这张未 claim 单且已超时：不是正常吞吐慢，而是“收到就停”。
@@ -830,7 +955,7 @@ export class ProjectRoom implements DurableObject {
     const by = new Map<string, { count: number; project: string }>();
     for (const t of await this.listRawTasks()) {
       if (!t || t.state !== "open" || !t.to || this.dispatchStateOf(t) !== "queued") continue;
-      if (!this.retryReady(t, now)) continue;
+      if (t.claim_only === true || !this.retryReady(t, now)) continue;
       const id = String(t.to);
       const cur = by.get(id) ?? { count: 0, project: String(t.project ?? this.projectName()) };
       cur.count++;
@@ -880,7 +1005,7 @@ export class ProjectRoom implements DurableObject {
       const now = Date.now();
       const queued = (await this.listRawTasks())
         .filter((t: any) => t.to === agentId && t.state === "open" && this.dispatchStateOf(t) === "queued"
-          && this.retryReady(t, now))
+          && t.claim_only !== true && this.retryReady(t, now))
         .sort((a: any, b: any) => this.compareQueue(a, b, now));
       const t = queued[0];
       if (!t) break;
@@ -962,6 +1087,7 @@ export class ProjectRoom implements DurableObject {
       case "tasks/active-load": return this.activeLoad(body);
       case "tasks/get":    return this.getTask(body);
       case "tasks/create": return this.createTask(body);
+      case "tasks/allocate-id": return this.allocateTaskIdAction(body);
       case "tasks/update-body": return this.updateTaskBody(body);
       case "tasks/admin-close": return this.adminClose(body);
       case "tasks/admin-reclaim": return this.adminReclaim(body);
@@ -1847,13 +1973,30 @@ export class ProjectRoom implements DurableObject {
     return json({ ok: true, task: next });
   }
 
+  /** 管理面预取任务号。只发号不建单；调用方随后带 task_id 建单即可。
+   *  预取不回收，宁可跳号也不允许复用；高频调用建议直接用 create 的 id_prefix 自动发号。 */
+  private async allocateTaskIdAction(b: any) {
+    const project = String(b?.project ?? this.projectName());
+    const prefix = this.normalizeTaskIdPrefix(b?.id_prefix ?? b?.task_prefix ?? "T-");
+    if (!prefix) return json({ error: "bad_id_prefix", hint: "id_prefix 只允许 [A-Za-z0-9._:-]，最长 48 字符" }, 422);
+    try {
+      const r = await this.allocateTaskId(project, prefix);
+      return json({ ok: true, ...r, claimable: true });
+    } catch (e: any) {
+      return json({ error: String(e?.message ?? "task_id_allocation_failed") }, 500);
+    }
+  }
+
   private async createTask(b: any) {
-    const id = String(b?.task_id ?? "").trim();
+    const providedId = String(b?.task_id ?? "").trim();
     const title = String(b?.title ?? "").trim();
-    if (!id || !title) return json({ error: "task_id_and_title_required" }, 422);
-    if (!/^[a-zA-Z0-9._:-]{1,64}$/.test(id)) return json({ error: "bad_task_id" }, 422);
-    const old = await this.st.get(`task:${id}`);
-    if (old) return json({ error: "task_exists", task_id: id }, 409);
+    if (!title) return json({ error: "title_required" }, 422);
+    if (providedId && !/^[a-zA-Z0-9._:-]{1,64}$/.test(providedId))
+      return json({ error: "bad_task_id" }, 422);
+    const prefixRaw = b?.id_prefix ?? b?.task_prefix ?? "T-";
+    const idPrefix = providedId ? null : this.normalizeTaskIdPrefix(prefixRaw);
+    if (!providedId && !idPrefix)
+      return json({ error: "bad_id_prefix", hint: "id_prefix 只允许 [A-Za-z0-9._:-]，最长 48 字符" }, 422);
     const now = Date.now();
     const to = b.to === undefined || b.to === null || String(b.to).trim() === "" ? null : String(b.to).trim();
     const issueId = b.issue_id === undefined || b.issue_id === null || String(b.issue_id).trim() === ""
@@ -1881,12 +2024,13 @@ export class ProjectRoom implements DurableObject {
         return taskFingerprint(t) === fingerprint;
       });
       if (duplicate) {
+        const duplicateTask = await this.healOpenTask(duplicate);
         return json({
-          ok: true, deduped: true, duplicate_of: String(duplicate.task_id ?? duplicate.id ?? ""),
-          task_id: String(duplicate.task_id ?? duplicate.id ?? ""),
-          state: duplicate.state ?? "open", owner: duplicate.owner ?? null,
-          to: duplicate.to ?? null,
-          dispatch_state: this.dispatchStateOf(duplicate),
+          ok: true, deduped: true, duplicate_of: String(duplicateTask.task_id ?? duplicateTask.id ?? ""),
+          task_id: String(duplicateTask.task_id ?? duplicateTask.id ?? ""),
+          state: duplicateTask.state ?? "open", owner: duplicateTask.owner ?? null,
+          to: duplicateTask.to ?? null,
+          dispatch_state: this.dispatchStateOf(duplicateTask),
           hint: "同 to/title/body/issue 的活跃任务已存在；确需重复建单请显式传 allow_duplicate=true。",
         });
       }
@@ -1915,6 +2059,9 @@ export class ProjectRoom implements DurableObject {
       }
     }
     const projectName = String(b.project ?? this.projectName());
+    const allocated = providedId ? null : await this.allocateTaskId(projectName, String(idPrefix));
+    const id = providedId || String(allocated?.task_id ?? "");
+    if (!id) return json({ error: "task_id_allocation_failed" }, 500);
     // 新建前先按优先级把已有队列补满空槽；否则新任务会插队到老任务前面。
     if (to) await this.promoteQueue(projectName, to);
     const t: any = { task_id: id, title, body, state: "open",
@@ -1924,8 +2071,20 @@ export class ProjectRoom implements DurableObject {
                      priority, deadline_at: deadlineAt, max_attempts: maxAttempts, attempts: 0,
                      last_error: null, next_retry_at: null, dead_letter: false,
                      dedupe_key: dedupeKey || null, dedupe_allowed: allowDuplicate || undefined,
-                     dispatch_state: to ? "queued" : undefined, dispatch_count: 0 };
-    await this.st.put(`task:${id}`, t);
+                     dispatch_state: "queued", dispatch_count: 0,
+                     ...(allocated ? { task_id_allocated: true, id_prefix: allocated.prefix } : {}) };
+    if (!(await this.putNewTask(t))) {
+      if (allocated) {
+        // 极端的显式 ID 并发抢号：已跳过占用号，重取一次即可；不覆盖已有任务。
+        const retry = await this.allocateTaskId(projectName, String(idPrefix));
+        t.task_id = retry.task_id;
+        t.task_id_allocated = true;
+        t.id_prefix = retry.prefix;
+        if (!(await this.putNewTask(t))) return json({ error: "task_id_allocation_failed" }, 500);
+      } else {
+        return json({ error: "task_exists", task_id: id }, 409);
+      }
+    }
     // want_next 自动派单：claim-next 空手时登记过等待意愿的在线节点，优先接新公共任务。
     // 没有等待者就保持公共池；有等待者才转成定向并走单飞队列，避免所有新单都盲广播。
     let dispatchTo = to;
@@ -1980,8 +2139,11 @@ export class ProjectRoom implements DurableObject {
     const targetAge = targetSeen > 0 ? now - targetSeen : Infinity;
     return json({ task_id: id, state: "open", seq, to: dispatchTo,
                   issue_id: issueId, issue_linked: issueLinked,
+                  task_id_allocated: !!allocated,
+                  id_prefix: allocated?.prefix ?? null,
                   priority, deadline_at: deadlineAt, max_attempts: maxAttempts, attempts: 0,
-                  dispatch_state: dispatch.dispatch_state ?? (dispatchTo ? "queued" : "closed"),
+                  dispatch_state: dispatch.dispatch_state ?? (dispatchTo ? "queued" : "queued"),
+                  claimable: true,
                   queue_position: dispatch.queue_position ?? 0,
                   max_parallel_tasks: dispatch.max_parallel ?? 0,
                   wake: dispatchTo ? { channel: "inbox", target: dispatchTo,
@@ -2080,12 +2242,13 @@ export class ProjectRoom implements DurableObject {
 
   // ── 任务租约：CPU 单线程，CAS 免费 ─────────────────────────
   private async claim(b: any) {
-    const t: any = await this.st.get(`task:${b.task_id}`);
+    let t: any = await this.st.get(`task:${b.task_id}`);
     const project = String(b.project ?? this.projectName());
     if (!t) return json({ error: "not_found", task_id: b.task_id,
       hint: "任务不存在或已被清理；先列自己的任务，不要用缓存里的旧 task_id。",
       use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 404);
     const now = Date.now();
+    if (t.state === "open") t = await this.healOpenTask(t, now);
     if (t.state === "failed" || t.dead_letter === true)
       return json({ error: "task_dead_letter", state: t.state, attempts: Number(t.attempts ?? 0),
                     max_attempts: Number(t.max_attempts ?? DEFAULT_MAX_ATTEMPTS),
@@ -2201,7 +2364,7 @@ export class ProjectRoom implements DurableObject {
     const claimedAt = claimActive ? Number(t.claimed_at ?? now) : now;
     const claimedTask = { ...t, state: "claimed", owner: b.agent_id, released_by: null,
                    claim_id: claimId, claimed_at: claimedAt,
-                   dispatch_state: "active",
+                   dispatch_state: "active", claim_only: false,
                    lease_until: lease, updated_at: now };
     await this.markAgentAlive(b.agent_id, true);
     await this.clearAgentUnclaimed(b.agent_id);
@@ -2626,8 +2789,9 @@ export class ProjectRoom implements DurableObject {
   }
 
   private async release(b: any) {
-    const t: any = await this.st.get(`task:${b.task_id}`);
+    let t: any = await this.st.get(`task:${b.task_id}`);
     if (!t) return json({ error: "not_found" }, 404);
+    if (t.state === "open") t = await this.healOpenTask(t);
     const want = b.state ?? "done";
     if (!["done", "open", "blocked"].includes(want))
       return json({ error: "bad_release_state", allowed: ["done", "open", "blocked"] }, 422);
@@ -2704,7 +2868,11 @@ export class ProjectRoom implements DurableObject {
                          updated_at: now, released_by: b.agent_id,
                          empty_queue_done: state === "done" && pending > 0 && b.no_next === true,
                          next_retry_at: null,
-                         ...(t.to ? { dispatch_state: "closed" } : {}),
+                         // open 必须可领；自愿 release(open) 用 claim_only 阻止 tick
+                         // 自动回派给原节点，但仍允许直接 claim/管理侧改派。
+                         ...(state === "open"
+                           ? { dispatch_state: "queued", claim_only: true, notified_at: null }
+                           : { dispatch_state: "closed", claim_only: false, notified_at: null }),
                          // 离开 blocked 时必须清掉旧原因，避免管理台/agent 看到过期状态。
                          blocked_at: state === "blocked" ? now : 0,
                          blocked_reason: state === "blocked"
@@ -2773,7 +2941,7 @@ export class ProjectRoom implements DurableObject {
       const reopened = { ...t, state: "open", owner: null, lease_until: 0,
         pending_submissions: pending, pending_review: pendingReview, updated_at: now,
         closed_at: null, closed_by: null, reopened_at: now, reopened_by: "submission_withdraw",
-        ...(t.to ? { dispatch_state: "queued" } : {}) };
+        dispatch_state: "queued", claim_only: false, notified_at: null };
       await this.st.put(`task:${b.task_id}`, reopened);
       await this.reopenIssueForTask(reopened);
       await this.append({ project, sender: b.sender ?? "system", topic: "task", kind: "open",
@@ -2791,7 +2959,7 @@ export class ProjectRoom implements DurableObject {
       const reopened = { ...t, state, owner: null, lease_until: 0,
         pending_submissions: pending, pending_review: pendingReview, updated_at: Date.now(),
         closed_at: null, closed_by: null, reopened_at: Date.now(), reopened_by: "review",
-        ...(t.to ? { dispatch_state: "queued" } : {}) };
+        dispatch_state: "queued", claim_only: false, notified_at: null };
       await this.st.put(`task:${b.task_id}`, reopened);
       await this.reopenIssueForTask(reopened);
       await this.append({ project, sender: b.sender ?? "admin", topic: "task", kind: "open",
@@ -2810,7 +2978,7 @@ export class ProjectRoom implements DurableObject {
       const closed = { ...t, state, owner: null, lease_until: 0,
                        pending_submissions: 0, pending_review: pendingReview,
                        updated_at: now, closed_at: now,
-                       ...(t.to ? { dispatch_state: "closed" } : {}),
+                       dispatch_state: "closed", claim_only: false, notified_at: null,
                        closed_by: b.closed_by === "approval" ? "approval" : "collection" };
       await this.st.put(`task:${b.task_id}`, closed);
       await this.closeIssueForTask(closed);
@@ -2860,7 +3028,9 @@ export class ProjectRoom implements DurableObject {
       next_retry_at: nextRetryAt,
       dead_letter: dead,
       ...(dead ? { dead_lettered_at: now } : {}),
-      ...(t.to ? { dispatch_state: dead ? "closed" : "queued" } : { dispatch_state: "closed" }),
+      dispatch_state: dead ? "closed" : "queued",
+      claim_only: false,
+      ...(dead ? { notified_at: null } : {}),
     };
     const next = { ...t, ...patch };
     await this.st.put(`task:${id}`, next);
@@ -2924,7 +3094,7 @@ export class ProjectRoom implements DurableObject {
       attempts: 0, next_retry_at: null, dead_letter: false,
       manual_retries: Number(t.manual_retries ?? 0) + 1,
       last_error: t.last_error ?? null, retried_at: now, updated_at: now,
-      ...(t.to ? { dispatch_state: "queued" } : { dispatch_state: "closed" }),
+      dispatch_state: "queued", claim_only: false, notified_at: null,
       blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null,
     };
     await this.st.put(`task:${t.task_id ?? t.id}`, task);
@@ -2977,41 +3147,53 @@ export class ProjectRoom implements DurableObject {
                   merged_sha: sha, merged_at: now, merged_branch: task.merged_branch });
   }
 
-  /** S5：把长期排队/目标离线的定向任务退回公共池，管理台可人工改派。 */
+  /** S5：把长期排队/目标离线的定向任务退回公共池，管理台可人工改派。
+   *  open+to=null 已经是公共池：不再 409，做幂等修复并返回 queued。 */
   private async adminRequeue(b: any) {
     const got = await this.loadTaskForAdmin(b);
     if (got instanceof Response) return got;
     const { t, project } = got;
-    if (t.state !== "open" || !t.to)
+    if (t.state !== "open")
       return json({ error: "task_not_requeueable", state: t.state,
-                    hint: "只有定向且仍处于 open 的排队任务可以退回公共池" }, 409);
+                    hint: "只有 open 任务可以退回公共池" }, 409);
     const now = Date.now();
-    const from = String(t.to);
+    const from = t.to ? String(t.to) : null;
+    if (!from && this.dispatchStateOf(t) === "queued" && t.claim_only !== true) {
+      const healed = await this.healOpenTask(t, now);
+      return json({ ok: true, already: true, task_id: healed.task_id ?? healed.id, state: "open",
+                    dispatch_state: "queued", requeued_to: "public",
+                    message: "任务已经是公共池 queued 态，无需重复退回" });
+    }
     const task = {
-      ...t, to: null, owner: null, lease_until: 0,
-      dispatch_state: "closed", requeued_at: now, requeued_from: from,
+      ...t, to: null, owner: null, lease_until: 0, claim_id: null,
+      dispatch_state: "queued", claim_only: false, notified_at: null,
+      requeued_at: now, requeued_from: from,
       reassigned_from: from, reassigned_at: now, updated_at: now,
     };
     await this.st.put(`task:${t.task_id ?? t.id}`, task);
-    await this.append({
-      project, sender: "admin", topic: "task", kind: "requeued",
-      to: from,
-      payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", body: t.body ?? "",
-                 work_item: false, from, requeued_to: "public",
-                 reason: this.adminReason(b) || "排队超时/目标离线，退回公共池",
-                 message: "任务已退回公共池，原定向节点不再收到该任务；请重新认领或由管理端改派。" },
-      dedupe_key: `task-requeued:${t.task_id ?? t.id}:${now}`,
-    });
+    if (from) {
+      await this.append({
+        project, sender: "admin", topic: "task", kind: "requeued",
+        to: from,
+        payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", body: t.body ?? "",
+                   work_item: false, from, requeued_to: "public",
+                   reason: this.adminReason(b) || "排队超时/目标离线，退回公共池",
+                   message: "任务已退回公共池，原定向节点不再收到该任务；请重新认领或由管理端改派。" },
+        dedupe_key: `task-requeued:${t.task_id ?? t.id}:${now}`,
+      });
+    }
     return json({ ok: true, task_id: t.task_id ?? t.id, state: "open",
-                  dispatch_state: "closed", requeued_from: from, requeued_to: "public" });
+                  dispatch_state: "queued", requeued_from: from, requeued_to: "public",
+                  claimable: true });
   }
 
 
   private async getTask(b: any) {
     const id = this.taskIdOf(b);
     if (!id) return json({ error: "task_id_required" }, 422);
-    const t: any = await this.st.get(`task:${id}`);
-    if (!t) return json({ error: "not_found", task_id: id }, 404);
+    const raw: any = await this.st.get(`task:${id}`);
+    if (!raw) return json({ error: "not_found", task_id: id }, 404);
+    const t: any = raw.state === "open" ? await this.healOpenTask(raw) : raw;
     return json({
       task_id: t.task_id ?? t.id,
       state: t.state,
@@ -3239,8 +3421,11 @@ export class ProjectRoom implements DurableObject {
     if (b?.sender !== "admin") return json({ error: "admin_only" }, 403);
     const id = this.taskIdOf(b);
     if (!id) return json({ error: "task_id_required" }, 422);
-    const t: any = await this.st.get(`task:${id}`);
-    if (!t) return json({ error: "not_found", task_id: id }, 404);
+    const raw: any = await this.st.get(`task:${id}`);
+    if (!raw) return json({ error: "not_found", task_id: id }, 404);
+    // 管理动作也必须看到可认领态：历史上的 open+closed 在进入 close/reclaim/
+    // reassign/requeue 前先归一，避免“先 reassign 同人返回 already，脏态继续留着”。
+    const t: any = raw.state === "open" ? await this.healOpenTask(raw) : raw;
     return { t, project: String(b.project ?? t.project ?? this.projectName()) };
   }
 
@@ -3254,7 +3439,7 @@ export class ProjectRoom implements DurableObject {
     const pending = await this.pendingDeliveries(project, t.task_id ?? t.id);
     const task = { ...t, state: "done", owner: null, lease_until: 0,
                    pending_submissions: pending, updated_at: now,
-                   ...(t.to ? { dispatch_state: "closed" } : {}),
+                   dispatch_state: "closed", claim_only: false, notified_at: null,
                    closed_at: now, closed_by: "admin",
                    blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null };
     await this.st.put(`task:${t.task_id ?? t.id}`, task);
@@ -3291,7 +3476,7 @@ export class ProjectRoom implements DurableObject {
                    reclaimed_from: prevOwner, forced_reclaim: forced,
                    reclaim_trigger: "admin",
                    release_reason: auditReason,
-                   ...(prevTo ? { dispatch_state: "closed" } : {}),
+                   dispatch_state: "queued", claim_only: false, notified_at: null,
                    blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null };
     await this.st.put(`task:${t.task_id ?? t.id}`, task);
     if (prevOwner) await this.notifyLeaseEvicted(project, t, null, auditReason, forced, "reclaimed_away");
@@ -3327,7 +3512,7 @@ export class ProjectRoom implements DurableObject {
     // release(open) 后 dispatch_state=closed 的任务仍保留 to，必须允许重新派给同一人，
     // 否则“阻塞/放弃 → 转派给原节点”会被误判成 already，任务永久卡住。
     const ds = this.dispatchStateOf(t);
-    const sameLane = t.to === to
+    const sameLane = t.to === to && t.claim_only !== true
       && (t.state === "claimed" ? t.owner === to : ["queued", "notified", "active"].includes(ds));
     if (sameLane)
       return json({ ok: true, task: t, already: true, brief_embedded: true });
@@ -3348,6 +3533,7 @@ export class ProjectRoom implements DurableObject {
                    pending_submissions: pending, updated_at: now,
                    reassigned_at: now, reassigned_from: prevOwner ?? prevTo,
                    forced_reassign: forced, dispatch_state: "queued",
+                   claim_only: false, notified_at: null,
                    blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null };
     await this.st.put(`task:${t.task_id ?? t.id}`, task);
     if (prevOwner) await this.notifyLeaseEvicted(project, t, to, reason, forced, "reassigned_away");
@@ -4282,7 +4468,7 @@ export class ProjectRoom implements DurableObject {
       const leaseUntil = Number(t.lease_until ?? 0);
       const reason = `owner_offline：${prev} 超过 ${Math.round(RECLAIM_OWNER_OFFLINE_MS / 60000)} 分钟无心跳，任务收回公共池`;
       const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
-                           to: null, dispatch_state: "closed",
+                           to: null, dispatch_state: "queued", claim_only: false, notified_at: null,
                            released_from_dead: prev, released_from_dead_at: now,
                            reclaimed_at: now, reclaimed_from: prev,
                            reclaim_trigger: "owner_offline",
@@ -4729,9 +4915,9 @@ export class ProjectRoom implements DurableObject {
         reclaimed_at: now, reclaimed_from: t.owner,
         reclaim_trigger: "owner_idle_no_active" };
       const draft: any = interactive
-        ? { ...base, dispatch_state: "notified", notified_at: now,
+        ? { ...base, dispatch_state: "notified", claim_only: false, notified_at: now,
             release_reason: orphanReason }
-        : { ...base, to: null, dispatch_state: "closed", notified_at: null,
+        : { ...base, to: null, dispatch_state: "queued", claim_only: false, notified_at: null,
             reclaim_trigger: "owner_idle_headless", release_reason: orphanReason };
       await this.st.put(`task:${id}`, draft);
       try {
@@ -4904,7 +5090,7 @@ export class ProjectRoom implements DurableObject {
       const id = String(t.task_id ?? t.id ?? "");
       const task: any = { ...t, state: "done", owner: null, lease_until: 0,
         pending_submissions: 0, updated_at: now, closed_at: now, closed_by: "collection",
-        ...(t.to ? { dispatch_state: "closed" } : {}) };
+        dispatch_state: "closed", claim_only: false, notified_at: null };
       await this.st.put(`task:${id}`, task);
       await this.closeIssueForTask(task);
       await this.append({ project: String((t as any).project ?? project),
@@ -4945,7 +5131,8 @@ export class ProjectRoom implements DurableObject {
           const leaseUntil = Number(t.lease_until ?? 0);
           const reason = `stalled_secondary：${t.owner} 正在跑 ${activeId}，这单 ${Math.round(age / 3600_000)} 小时无进展，已退回公共池`;
           const draft: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
-            to: null, dispatch_state: "closed", stall_released_at: now,
+            to: null, dispatch_state: "queued", claim_only: false, notified_at: null,
+            stall_released_at: now,
             reclaimed_at: now, reclaimed_from: t.owner, reclaim_trigger: "stalled_secondary",
             release_reason: reason };
           await this.st.put(`task:${id}`, draft);
@@ -5109,6 +5296,11 @@ export class ProjectRoom implements DurableObject {
     const hbBy = new Map<string, number>();
     for (const a of (await this.st.list<any>({ prefix: "agent:" })).values())
       hbBy.set(String(a.agent_id ?? ""), Number(a.last_hb_ms ?? 0));
+    // 历史 open+closed/active 自愈：先修台账，再跑队列补位和告警，避免把可领单算成不可领。
+    const claimableHeal = await this.healOpenTaskStates(now, [...r.values()]).catch((e: any) => {
+      console.warn("claimable task heal failed", e?.message ?? e);
+      return { healed: 0, scanned: 0 };
+    });
     // blocked 旧数据补录：历史上有些 release(blocked) 没带 reason，管理侧只能逐单猜。
     // 这里给空原因补一条可读兜底；blockedAgingRows 的 reason_missing 继续为 true，
     // 页面可以筛出来要求 owner/管理台补录真实原因。
@@ -5151,6 +5343,7 @@ export class ProjectRoom implements DurableObject {
     }
     for (const t of r.values()) {
       if (!t.to || t.state !== "open" || this.dispatchStateOf(t) !== "queued") continue;
+      if (t.claim_only === true) continue;
       const age = Math.max(0, now - Number(t.created_at ?? now));
       const hb = hbBy.get(String(t.to)) ?? 0;
       const offlineAge = hb ? now - hb : Infinity;
@@ -5183,8 +5376,9 @@ export class ProjectRoom implements DurableObject {
                              release_reason: `lease_expired：${prevOwner ?? "unknown"} 的租约已于 `
                                + `${new Date(leaseUntil).toISOString()} 到期，任务退回公共池`,
                              // 定向任务过期后仍占着原目标的槽位，避免自动把下一条灌给
-                             // 可能已经失联的同一个窗口；管理员 reclaim 后再放行。
-                             ...(t.to ? { dispatch_state: "notified" } : {}) };
+                             // 可能已经失联的同一个窗口；公共池则必须回到 queued 可领态。
+                             ...(t.to ? { dispatch_state: "notified" } : { dispatch_state: "queued" }),
+                             claim_only: false, notified_at: t.to ? t.notified_at ?? now : null };
         await this.st.put(k, draft);
         await this.append({ project: (t as any).project ?? this.projectName(),
                             sender: "system", topic: "task", kind: "reclaimed",
@@ -5262,7 +5456,8 @@ export class ProjectRoom implements DurableObject {
     // 兜底：alarm 没触发时，每分钟 cron 也把 webhook 重试队列推一遍。
     const webhook = await this.flushWebhooks();
     const retry = await this.processRetries();
-    return json({ ok: true, reclaimed, dead_owner: deadOwner, orphan,
+    return json({ ok: true, reclaimed, claimable_heal: claimableHeal,
+                  dead_owner: deadOwner, orphan,
                   notified_retry: notifiedRetry,
                   queue_promotion: queuePromotion,
                   ghost: { agents: ghostFlag.agents, released: ghost.released },
