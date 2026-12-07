@@ -1,51 +1,22 @@
 #!/usr/bin/env bash
-# Synapse 部署脚本
-#
-# 两种模式，互不混用：
-#   bootstrap  空 Cloudflare 账号初始化：建 D1/R2、建表、设 secret、首次 deploy
-#   release    线上增量更新：只重建/上传变化的 binary，按需 deploy Worker
-#
-# 默认发布五套二进制：
-#   linux-x64 / linux-arm64 / linux-x64-gnu / linux-arm64-gnu / win-x64
-#   macOS 主机上默认再加 macos-arm64 / macos-x64（本机原生编译 + ad-hoc 签名）
-#
-# 用法：
-#   ./scripts/deploy.sh bootstrap --fresh --yes
-#   ./scripts/deploy.sh release --yes
-#   ./scripts/deploy.sh release --since HEAD~1 --dry-run
-#   ./scripts/deploy.sh release --targets linux-x64,linux-arm64,linux-x64-gnu,linux-arm64-gnu,win-x64 --yes
-#
-# 说明：
-# - release 不会创建 D1/R2，不会重跑 schema.sql，不会轮换 SESSION_SECRET。
-# - admin/index.html 是内联进 Worker 的，改 HTML 必须 deploy Worker，不能只传 R2。
-# - binary 和 install 脚本走 R2 的 bin/；Worker 的 /dl/* 负责对外提供。
-# - schema.sql 变更必须显式给 --migration <sql>，不会自动全量执行 schema.sql。
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-
-# shellcheck source=lib/hub-endpoint.sh
 . "$ROOT/scripts/lib/hub-endpoint.sh"
-
 CONFIG="${WRANGLER_CONFIG:-$ROOT/wrangler.toml}"
 STATE_FILE="$ROOT/.deploy-state"
 DIST="$ROOT/dist"
 RUST_DIR="$ROOT/sdk/rust"
 WORKER_SRC="$ROOT/worker/src/worker.ts"
 WRANGLER=(npx -y wrangler@4)
-
 MODE="${1:-}"
 if [ "$#" -gt 0 ]; then shift; fi
-
 DRY_RUN=0
 YES=0
 FRESH=0
 SINCE=""
 ALL=0
 ALL_TARGETS=0
-# 默认目标随主机走：macOS 主机额外带上两个 darwin 目标（Apple 链接器只在 macOS 上可用），
-# 其它主机保持原来的五套，不会因为多了 macos 目标而整批失败。
 DEFAULT_TARGETS="linux-x64 linux-arm64 linux-x64-gnu linux-arm64-gnu win-x64"
 if [ "$(uname -s)" = "Darwin" ]; then
   DEFAULT_TARGETS="$DEFAULT_TARGETS macos-arm64 macos-x64"
@@ -70,12 +41,10 @@ BUCKET=""
 D1=""
 NO_ADMIN=0
 R2_RETRIES="${R2_RETRIES:-4}"
-
 info() { printf '→ %s\n' "$*"; }
 ok()   { printf '✓ %s\n' "$*"; }
 warn() { printf '！%s\n' "$*" >&2; }
 die()  { printf '✗ %s\n' "$*" >&2; exit 1; }
-
 usage() {
   cat <<'USAGE'
 Synapse 部署脚本
@@ -142,11 +111,9 @@ bootstrap 选项：
   ./scripts/deploy.sh bootstrap --fresh --yes
 USAGE
 }
-
 need_arg() {
   [ "$#" -ge 2 ] || die "$1 需要一个值"
 }
-
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
@@ -187,24 +154,19 @@ while [ "$#" -gt 0 ]; do
     *) die "未知选项：$1（用 --help 查看）" ;;
   esac
 done
-
 case "$MODE" in
   -h|--help) usage; exit 0 ;;
   bootstrap|release) ;;
   ""|*) usage >&2; die "需要模式：bootstrap 或 release" ;;
 esac
-
 case "$WIN_TOOLCHAIN" in
   msvc|gnu) ;;
   *) die "--win-toolchain 只能是 msvc 或 gnu" ;;
 esac
-
 case "$R2_RETRIES" in
   ''|*[!0-9]*) die "--r2-retries 必须是正整数" ;;
 esac
 [ "$R2_RETRIES" -ge 1 ] || die "--r2-retries 必须至少为 1"
-
-# ── 目标名归一化 ─────────────────────────────────────────────
 normalize_targets() {
   local raw out="" t
   raw="${1//,/ }"
@@ -232,11 +194,8 @@ normalize_targets() {
   done
   printf '%s' "$out"
 }
-
 TARGETS="$(normalize_targets "$TARGETS")"
 [ -n "$TARGETS" ] || die "没有编译目标"
-
-# ── 基础工具 ─────────────────────────────────────────────────
 toml_value() {
   python3 - "$CONFIG" "$1" <<'PY'
 import re, sys
@@ -246,7 +205,6 @@ m = re.search(rf'(?m)^\s*{re.escape(key)}\s*=\s*"([^"]*)"', text)
 print(m.group(1) if m else "")
 PY
 }
-
 set_database_id() {
   python3 - "$CONFIG" "$1" <<'PY'
 import re, sys
@@ -259,7 +217,6 @@ if n == 0:
 open(path, "w", encoding="utf-8").write(new)
 PY
 }
-
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print $1}'
@@ -269,7 +226,6 @@ sha256_file() {
     die "找不到 sha256sum/shasum"
   fi
 }
-
 sha256_text() {
   if command -v sha256sum >/dev/null 2>&1; then
     printf '%s' "$1" | sha256sum | awk '{print $1}'
@@ -279,7 +235,6 @@ sha256_text() {
     die "找不到 sha256sum/shasum"
   fi
 }
-
 run_cmd() {
   if [ "$DRY_RUN" = 1 ]; then
     printf '  +'
@@ -289,11 +244,9 @@ run_cmd() {
   fi
   "$@"
 }
-
 run_wrangler() {
   run_cmd "${WRANGLER[@]}" "$@"
 }
-
 run_in_rust() {
   if [ "$DRY_RUN" = 1 ]; then
     printf '  + (cd %q &&' "$RUST_DIR"
@@ -303,7 +256,6 @@ run_in_rust() {
   fi
   ( cd "$RUST_DIR" && "$@" )
 }
-
 check_tools() {
   local c
   for c in git node npx curl python3; do
@@ -315,7 +267,6 @@ check_tools() {
     command -v openssl >/dev/null 2>&1 || die "bootstrap 需要 openssl"
   fi
 }
-
 confirm() {
   local expected="$1" answer=""
   if [ "$DRY_RUN" = 1 ] || [ "$YES" = 1 ]; then return 0; fi
@@ -324,7 +275,6 @@ confirm() {
   read -r answer
   [ "$answer" = "$expected" ] || die "已取消"
 }
-
 init_config() {
   [ -f "$CONFIG" ] || die "找不到 $CONFIG"
   if [ -z "$BUCKET" ]; then BUCKET="$(toml_value bucket_name)"; fi
@@ -332,13 +282,11 @@ init_config() {
   [ -n "$BUCKET" ] || die "无法从 wrangler 配置读取 bucket_name，用 --bucket 指定"
   [ -n "$D1" ] || die "无法从 wrangler 配置读取 database_name，用 --d1 指定"
 }
-
 resolve_endpoint() {
   ENDPOINT="$(SYNAPSE_ENDPOINT="$ENDPOINT" synapse_resolve_endpoint "$ROOT" "$CONFIG")" \
     || die "无法确定 Hub 地址；请用 --endpoint 或 SYNAPSE_ENDPOINT 指定"
   ENDPOINT="${ENDPOINT%/}"
 }
-
 read_versions() {
   BUILD_TAG="$(sed -n 's/^const BUILD_TAG = "\(.*\)";/\1/p' "$WORKER_SRC" | head -1)"
   SDK_VERSION="$(sed -n 's/^const SDK_VERSION = "\(.*\)";/\1/p' "$WORKER_SRC" | head -1)"
@@ -346,7 +294,6 @@ read_versions() {
   [ -n "$BUILD_TAG" ] || BUILD_TAG="unknown"
   [ -n "$SDK_VERSION" ] || SDK_VERSION="unknown"
 }
-
 check_versions() {
   read_versions
   if [ "$CARGO_VERSION" != "$SDK_VERSION" ]; then
@@ -354,8 +301,6 @@ check_versions() {
   fi
   info "build=$BUILD_TAG sdk=$SDK_VERSION cargo=$CARGO_VERSION"
 }
-
-# ── 变更检测 ─────────────────────────────────────────────────
 determine_base() {
   if [ -n "$SINCE" ]; then
     BASE="$SINCE"
@@ -371,14 +316,12 @@ determine_base() {
   git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1 \
     || die "无效的对比基线：$BASE"
 }
-
 collect_changes() {
   WORKER_CHANGED=0
   RUST_CHANGED=0
   INSTALL_CHANGED=0
   SCHEMA_CHANGED=0
   SDK_CHANGED=0
-
   if [ "$ALL" = 1 ]; then
     WORKER_CHANGED=1
     RUST_CHANGED=1
@@ -387,22 +330,18 @@ collect_changes() {
     info "模式：--all，Worker / Rust / install 全部视为变更"
     return 0
   fi
-
   CHANGED="$(
     git diff --name-only "$BASE" -- . 2>/dev/null || true
     git diff --name-only HEAD -- . 2>/dev/null || true
     git ls-files --others --exclude-standard
   )"
   CHANGED="$(printf '%s\n' "$CHANGED" | sed '/^$/d' | sort -u)"
-
   if [ -z "$CHANGED" ]; then
     info "自 $BASE 以来没有代码变更"
     return 0
   fi
-
   info "变更文件（相对 ${BASE}）："
   printf '%s\n' "$CHANGED" | sed 's/^/  ~ /'
-
   local f
   for f in $CHANGED; do
     case "$f" in
@@ -414,8 +353,6 @@ collect_changes() {
     esac
   done
 }
-
-# ── 编译 ─────────────────────────────────────────────────────
 artifact_for() {
   case "$1" in
     linux-x64)   printf '%s' "synapse-agent-x86_64-linux-musl" ;;
@@ -427,7 +364,6 @@ artifact_for() {
     macos-x64)   printf '%s' "synapse-agent-x86_64-apple-darwin" ;;
   esac
 }
-
 triple_for() {
   case "$1" in
     linux-x64)   printf '%s' "x86_64-unknown-linux-musl" ;;
@@ -443,7 +379,6 @@ triple_for() {
     macos-x64)   printf '%s' "x86_64-apple-darwin" ;;
   esac
 }
-
 write_sha() {
   local file="$1" hash="$2" name
   name="$(basename "$file")"
@@ -451,13 +386,11 @@ write_sha() {
   printf '%s  %s\n' "$hash" "$name" > "$file.sha256"
   ok "sha256 $name=$hash"
 }
-
 build_native_linux() {
   local target="$1" triple name src ext=""
   triple="$(triple_for "$target")"
   name="$(artifact_for "$target")"
   [ "$target" = "win-x64" ] && ext=".exe"
-
   if [ "$target" = "linux-x64" ]; then
     run_in_rust rustup target add "$triple"
     run_in_rust env RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static" \
@@ -467,7 +400,6 @@ build_native_linux() {
     run_in_rust rustup target add "$triple"
     run_in_rust cross build --release --target "$triple"
   elif [ "$target" = "linux-x64-gnu" ]; then
-    # gnu 版是动态 glibc，不能带 musl 分支的 crt-static RUSTFLAGS
     run_in_rust rustup target add "$triple"
     run_in_rust cargo build --release --target "$triple"
   elif [ "$target" = "win-x64" ] && [ "$WIN_TOOLCHAIN" = "msvc" ]; then
@@ -477,7 +409,6 @@ build_native_linux() {
   else
     die "当前主机不支持目标：$target"
   fi
-
   src="$RUST_DIR/target/$triple/release/synapse-agent$ext"
   if [ "$DRY_RUN" = 1 ]; then
     info "计划复制：$src -> $DIST/$name"
@@ -489,8 +420,6 @@ build_native_linux() {
   chmod 755 "$DIST/$name"
   write_sha "$DIST/$name"
 }
-
-# 本机能不能编这个目标（Apple SDK 不能跨平台，所以 mac 目标只认 macOS 主机）。
 host_can_build() {
   case "$(uname -s)" in
     Darwin) return 0 ;;
@@ -498,8 +427,6 @@ host_can_build() {
     *) return 1 ;;
   esac
 }
-
-# 配置了但 dist/ 里还没有产物的目标：新平台（例如首次发 macOS）靠它被发现。
 pending_artifacts() {
   local t n out=""
   for t in $TARGETS; do
@@ -509,7 +436,6 @@ pending_artifacts() {
   done
   printf '%s' "$out"
 }
-
 build_binaries() {
   if [ "$SKIP_BUILD" = 1 ]; then
     info "跳过编译（--skip-build）"
@@ -522,12 +448,10 @@ build_binaries() {
       info "Rust 未变化且 ${DIST} 产物齐全，跳过编译"
       return 0
     fi
-    # 只补缺的那几个：新平台首次发布不必把已有的 Linux/Windows 全重建一遍。
     info "Rust 未变化，但缺这些平台的产物：${pending}；本次只补编译它们"
     TARGETS="$pending"
     SUPPLEMENT=1
   fi
-
   info "编译目标：${TARGETS}（win=${WIN_TOOLCHAIN}）"
   local host target targs=()
   host="$(uname -s)"
@@ -545,14 +469,11 @@ build_binaries() {
     die "当前主机 $host 不支持自动交叉编译；请用 macOS，或 --skip-build 提供 dist 产物"
   fi
 }
-
-# ── R2 上传 ──────────────────────────────────────────────────
 r2_put() {
   local key="$1" file="$2" type="${3:-}"
   local attempt=1 size
   [ -f "$file" ] || die "要上传的文件不存在：$file"
   size="$(du -h "$file" | awk '{print $1}')"
-
   if [ "$DRY_RUN" = 1 ]; then
     if [ -n "$type" ]; then
       run_wrangler r2 object put "$BUCKET/bin/$key" --remote --file="$file" --content-type="$type"
@@ -561,7 +482,6 @@ r2_put() {
     fi
     return 0
   fi
-
   while [ "$attempt" -le "$R2_RETRIES" ]; do
     if [ "$attempt" -gt 1 ]; then
       warn "重试 R2 上传（${attempt}/${R2_RETRIES}）：$key（${size}）"
@@ -579,14 +499,12 @@ r2_put() {
     warn "R2 上传失败（${attempt}/${R2_RETRIES}）：$key（${size}）"
     attempt=$((attempt + 1))
   done
-
   die "R2 上传最终失败：$key（${size}）。
   先检查网络/代理；可执行：
     env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
       npx -y wrangler@4 r2 object put \"$BUCKET/bin/$key\" --remote --file=\"$file\"
   或加 --skip-upload 跳过上传，稍后手动补传。"
 }
-
 upload_binaries() {
   if [ "$SKIP_UPLOAD" = 1 ]; then
     info "跳过 R2 上传（--skip-upload）"
@@ -596,7 +514,6 @@ upload_binaries() {
     info "Rust 未变化，跳过 binary 上传"
     return 0
   fi
-
   local target name file want got
   for target in $TARGETS; do
     name="$(artifact_for "$target")"
@@ -614,12 +531,10 @@ upload_binaries() {
     r2_put "$name.sha256" "$file.sha256" "text/plain"
     ok "已上传 binary：$name"
   done
-
   if [ -f "$DIST/SHA256SUMS" ]; then
     r2_put "SHA256SUMS" "$DIST/SHA256SUMS" "text/plain"
   fi
 }
-
 upload_installers() {
   if [ "$SKIP_UPLOAD" = 1 ]; then return 0; fi
   if [ "$INSTALL_CHANGED" = 0 ] && [ "$FORCE_INSTALL" = 0 ] && [ "$ALL" = 0 ]; then
@@ -634,7 +549,6 @@ upload_installers() {
     ok "已上传 install.sh / install.ps1"
   fi
 }
-
 upload_build_info() {
   if [ "$SKIP_UPLOAD" = 1 ]; then return 0; fi
   local commit dirty now content
@@ -658,8 +572,6 @@ EOF
   r2_put "BUILD.txt" "$DIST/BUILD.txt" "text/plain"
   ok "已上传 BUILD.txt"
 }
-
-# ── 迁移 / Worker ────────────────────────────────────────────
 apply_migration() {
   if [ -z "$MIGRATION" ]; then
     if [ "$SCHEMA_CHANGED" = 1 ]; then
@@ -671,7 +583,6 @@ apply_migration() {
   info "执行 D1 迁移：$MIGRATION"
   run_wrangler d1 execute "$D1" --file="$MIGRATION" --remote
 }
-
 deploy_worker() {
   if [ "$SKIP_WORKER" = 1 ]; then
     info "跳过 Worker deploy（--skip-worker）"
@@ -688,8 +599,6 @@ deploy_worker() {
   info "Worker deploy"
   run_wrangler deploy --config "$CONFIG"
 }
-
-# ── 线上校验 ─────────────────────────────────────────────────
 verify_release() {
   if [ "$SKIP_VERIFY" = 1 ] || [ "$DRY_RUN" = 1 ]; then
     info "跳过线上校验"
@@ -702,7 +611,6 @@ verify_release() {
   remote_build="$(printf '%s' "$ver" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("build",""))' 2>/dev/null || true)"
   [ -n "$remote_build" ] || die "无法解析 /ver：$ver"
   [ "$remote_build" = "$BUILD_TAG" ] || warn "/ver build=${remote_build}，本地 BUILD_TAG=$BUILD_TAG"
-
   curl -fsSL --max-time 15 "$ENDPOINT/dl/BUILD.txt" >/tmp/synapse-remote-build.$$ || die "无法读取 /dl/BUILD.txt"
   remote_commit="$(sed -n 's/^commit=//p' /tmp/synapse-remote-build.$$ | head -1)"
   rm -f /tmp/synapse-remote-build.$$
@@ -711,10 +619,8 @@ verify_release() {
   else
     warn "远端 BUILD.txt 没有 commit 字段（旧版本）"
   fi
-
   manifest="$(curl -fsS --max-time 15 "$ENDPOINT/sdk/manifest")"
   printf '%s\n' "$manifest" | python3 -m json.tool >/dev/null || die "无法解析 /sdk/manifest"
-
   for target in $TARGETS; do
     name="$(artifact_for "$target")"
     file="$DIST/$name"
@@ -729,30 +635,22 @@ verify_release() {
       ok "远端校验通过：$name"
     fi
   done
-
   curl -fsSL --max-time 15 "$ENDPOINT/dl/install.sh" | head -1 >/dev/null || warn "install.sh 不可读"
   ok "线上校验完成"
 }
-
 write_state() {
   if [ "$DRY_RUN" = 1 ]; then return 0; fi
   git rev-parse HEAD > "$STATE_FILE"
 }
-
-# ── release ─────────────────────────────────────────────────
 release_flow() {
   check_tools
   init_config
   check_versions
   determine_base
   collect_changes
-
   if [ "$SKIP_UPLOAD" = 0 ] && [ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]; then
     warn "检测到代理环境变量；R2 上传出现 fetch failed 时，可先尝试去掉代理重跑"
   fi
-
-  # 新增平台（如首次发 macOS）不会改动任何源文件，只看 git diff 会误判“没变更”；
-  # 这里把“配置了但 dist 里缺产物”也算成待发布。
   local pending_art
   pending_art="$(pending_artifacts)"
   if [ -n "$pending_art" ] && [ "$SKIP_BUILD" = 0 ] && [ "$SKIP_UPLOAD" = 0 ]; then
@@ -766,7 +664,6 @@ release_flow() {
     ok "没有需要发布的变更"
     return 0
   fi
-
   if [ "$DRY_RUN" != 1 ]; then
     run_wrangler whoami >/dev/null
     if [ "$SKIP_VERIFY" = 0 ]; then
@@ -774,7 +671,6 @@ release_flow() {
     fi
   fi
   confirm release
-
   apply_migration
   build_binaries
   upload_binaries
@@ -785,8 +681,6 @@ release_flow() {
   write_state
   ok "release 完成"
 }
-
-# ── bootstrap ───────────────────────────────────────────────
 bootstrap_flow() {
   [ "$FRESH" = 1 ] || die "bootstrap 只用于空账号；确认空账号后加 --fresh"
   check_tools
@@ -794,10 +688,8 @@ bootstrap_flow() {
   resolve_endpoint
   check_versions
   confirm bootstrap
-
   local out d1_id secret token sha now sql
   info "bootstrap endpoint=$ENDPOINT d1=$D1 bucket=$BUCKET"
-
   if [ -n "$DATABASE_ID" ]; then
     info "使用指定 database_id=$DATABASE_ID"
     if [ "$DRY_RUN" != 1 ]; then set_database_id "$DATABASE_ID"; fi
@@ -817,13 +709,11 @@ bootstrap_flow() {
       ok "wrangler.toml database_id=$d1_id"
     fi
   fi
-
   if [ "$REUSE_R2" = 1 ]; then
     info "复用 R2 bucket=$BUCKET"
   else
     run_wrangler r2 bucket create "$BUCKET"
   fi
-
   secret="${SESSION_SECRET:-}"
   if [ -z "$secret" ]; then
     secret="$(openssl rand -hex 32)"
@@ -835,17 +725,14 @@ bootstrap_flow() {
     printf '%s' "$secret" | "${WRANGLER[@]}" secret put SESSION_SECRET
     ok "SESSION_SECRET 已设置"
   fi
-
   info "初始化 D1 schema"
   run_wrangler d1 execute "$D1" --file="$ROOT/worker/schema.sql" --remote
-
   if [ "$SKIP_WORKER" = 1 ]; then
     info "跳过首次 Worker deploy（--skip-worker）"
   else
     info "首次 Worker deploy"
     run_wrangler deploy
   fi
-
   if [ "$NO_ADMIN" = 0 ]; then
     token="$(openssl rand -hex 16)"
     sha="$(sha256_text "$token")"
@@ -860,7 +747,6 @@ bootstrap_flow() {
       printf '登录 %s/console 使用该 token。\n\n' "$ENDPOINT"
     fi
   fi
-
   if [ "$SKIP_ARTIFACTS" = 1 ]; then
     info "跳过 binary 编译/上传（--skip-artifacts）"
   else
@@ -870,10 +756,8 @@ bootstrap_flow() {
     [ "$SKIP_VERIFY" = 1 ] && args+=(--skip-verify)
     bash "$0" release "${args[@]}"
   fi
-
   ok "bootstrap 完成"
 }
-
 case "$MODE" in
   release) release_flow ;;
   bootstrap) bootstrap_flow ;;

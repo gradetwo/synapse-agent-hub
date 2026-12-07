@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# 从 wrangler.example.toml 生成本地自部署配置；不覆盖作者的 wrangler.toml。
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATE="$ROOT/wrangler.example.toml"
 OUTPUT="$ROOT/wrangler.selfhost.toml"
@@ -14,7 +12,6 @@ ACCESS_AUD=""
 R2_BUCKET="agent-artifacts"
 WORKER_NAME="synapse-agent-hub"
 FORCE=0
-
 usage() {
   cat <<'EOF'
 用法：scripts/selfhost-init.sh --d1-id <uuid> --admin-email <email> [选项]
@@ -38,13 +35,11 @@ usage() {
   WRANGLER_CONFIG=wrangler.selfhost.toml ./scripts/deploy.sh bootstrap --fresh --yes
 EOF
 }
-
 die() { printf '✗ %s\n' "$*" >&2; exit 1; }
 need_arg() {
   [ "$#" -ge 2 ] && [ -n "$2" ] || die "选项 $1 需要参数"
   case "$2" in --*) die "选项 $1 需要参数" ;; esac
 }
-
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --domain) need_arg "$1" "${2:-}"; DOMAIN="$2"; shift 2 ;;
@@ -61,14 +56,11 @@ while [ "$#" -gt 0 ]; do
     *) die "未知参数：$1（--help 查看用法）" ;;
   esac
 done
-
 [ -f "$TEMPLATE" ] || die "缺少模板：$TEMPLATE"
 [ -n "$D1_ID" ] || die "必须提供 --d1-id"
 [ -n "$ADMIN_EMAILS" ] || die "必须提供 --admin-email（未配置时 Access 身份会全部拒绝）"
 [ -n "$R2_BUCKET" ] || die "--bucket 不能为空"
 [ -n "$WORKER_NAME" ] || die "--name 不能为空"
-
-# 统一去掉域名协议和尾部斜杠，避免生成 https://https://...
 DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%/}"
 ACCESS_TEAM="${ACCESS_TEAM#http://}"; ACCESS_TEAM="${ACCESS_TEAM#https://}"; ACCESS_TEAM="${ACCESS_TEAM%/}"
 if [ -n "$DOMAIN" ] && ! [[ "$DOMAIN" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
@@ -107,11 +99,9 @@ fi
 if [ -n "$ACCESS_AUD" ] && ! [[ "$ACCESS_AUD" =~ ^[A-Fa-f0-9]{64}$ ]]; then
   die "--access-aud 应为 64 位十六进制 AUD"
 fi
-
 if [ -e "$OUTPUT" ] && [ "$FORCE" != 1 ]; then
   die "输出文件已存在：$OUTPUT（确认覆盖请加 --force）"
 fi
-
 mkdir -p "$(dirname "$OUTPUT")"
 D1_ID="$D1_ID" ADMIN_EMAILS="$ADMIN_EMAILS" GITHUB_REPO="$GITHUB_REPO" \
 ACCESS_TEAM="$ACCESS_TEAM" ACCESS_AUD="$ACCESS_AUD" R2_BUCKET="$R2_BUCKET" \
@@ -152,7 +142,6 @@ if leftovers:
     raise SystemExit("仍有未替换占位符：" + ", ".join(leftovers))
 output.write_text(text, encoding="utf-8")
 PY
-
 chmod 600 "$OUTPUT" 2>/dev/null || true
 printf '✓ 已生成 %s\n' "$OUTPUT"
 if [ -n "$DOMAIN" ]; then

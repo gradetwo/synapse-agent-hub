@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# 校验 VERSION / worker SDK_VERSION / Cargo.toml 三处版本一致；发版时再校验 tag。
-# 用法：scripts/ci/check-version.sh [--tag v0.6.2]
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION_FILE="$ROOT/VERSION"
 WORKER_FILE="$ROOT/worker/src/worker.ts"
 CARGO_FILE="$ROOT/sdk/rust/Cargo.toml"
-
 TAG=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -16,20 +12,16 @@ while [ "$#" -gt 0 ]; do
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
 done
-
 for f in "$VERSION_FILE" "$WORKER_FILE" "$CARGO_FILE"; do
   [ -f "$f" ] || { echo "缺少文件：$f" >&2; exit 1; }
 done
-
 VERSION_SDK="$(sed -n 's/^sdk_version=//p' "$VERSION_FILE" | head -1 | tr -d '[:space:]')"
 BUILD_TAG="$(sed -n 's/^build=//p' "$VERSION_FILE" | head -1 | tr -d '[:space:]')"
 WORKER_SDK="$(sed -n 's/^const SDK_VERSION = "\(.*\)";/\1/p' "$WORKER_FILE" | head -1)"
 CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$CARGO_FILE" | head -1)"
-
 echo "VERSION sdk=$VERSION_SDK build=$BUILD_TAG"
 echo "worker  sdk=$WORKER_SDK"
 echo "cargo   version=$CARGO_VERSION"
-
 fail=0
 [ -n "$VERSION_SDK" ] || { echo "VERSION 缺少 sdk_version" >&2; fail=1; }
 [ -n "$BUILD_TAG" ] || { echo "VERSION 缺少 build" >&2; fail=1; }

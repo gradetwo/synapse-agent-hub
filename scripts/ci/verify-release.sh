@@ -1,24 +1,18 @@
 #!/usr/bin/env bash
-# 发布后回读线上：/ver、/sdk/manifest、每个 /dl 文件及 .sha256 必须与本地 dist 一致。
-# 用法：SYNAPSE_ENDPOINT=https://... scripts/ci/verify-release.sh [dist]
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DIST="${1:-$ROOT/dist}"
 CONFIG="${WRANGLER_CONFIG:-$ROOT/wrangler.toml}"
-# shellcheck source=../lib/hub-endpoint.sh
 . "$ROOT/scripts/lib/hub-endpoint.sh"
 ENDPOINT="${SYNAPSE_ENDPOINT:-}"
 ENDPOINT="$(SYNAPSE_ENDPOINT="$ENDPOINT" synapse_resolve_endpoint "$ROOT" "$CONFIG")" \
   || { echo "无法确定校验地址；设置 SYNAPSE_ENDPOINT 或在配置里加 routes[].pattern" >&2; exit 1; }
 ENDPOINT="${ENDPOINT%/}"
 [ -d "$DIST" ] || { echo "dist 不存在：$DIST" >&2; exit 1; }
-
 sdk="$(sed -n 's/^sdk_version=//p' "$ROOT/VERSION" | head -1 | tr -d '[:space:]')"
 build="$(sed -n 's/^build=//p' "$ROOT/VERSION" | head -1 | tr -d '[:space:]')"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/synapse-verify.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-
 fetch() {
   local url="$1" out="$2" i
   for i in 1 2 3 4 5 6; do
@@ -28,12 +22,10 @@ fetch() {
   done
   return 1
 }
-
 fetch "$ENDPOINT/ver" "$tmp/ver.json" || { echo "/ver 不可读" >&2; exit 1; }
 fetch "$ENDPOINT/sdk/manifest" "$tmp/manifest.json" || { echo "/sdk/manifest 不可读" >&2; exit 1; }
 fetch "$ENDPOINT/dl/BUILD.txt" "$tmp/BUILD.txt" || { echo "/dl/BUILD.txt 不可读" >&2; exit 1; }
 fetch "$ENDPOINT/dl/install.sh" "$tmp/install.sh" || { echo "/dl/install.sh 不可读" >&2; exit 1; }
-
 python3 - "$DIST" "$tmp" "$sdk" "$build" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
@@ -73,8 +65,6 @@ if errors:
     raise SystemExit(1)
 print(f"线上校验通过：sdk={want_sdk} build={ver.get('build')}")
 PY
-
-# 逐个回读 .sha256，防止 manifest 是缓存而对象还没替换。
 for f in "$DIST"/synapse-agent-*; do
   case "$f" in *.sha256) continue ;; esac
   name="$(basename "$f")"
@@ -85,5 +75,4 @@ for f in "$DIST"/synapse-agent-*; do
   code="$(curl -sS -o /dev/null -w '%{http_code}' -I "$ENDPOINT/dl/$name" || true)"
   [ "$code" = "200" ] || { echo "/dl/$name 返回 $code" >&2; exit 1; }
 done
-
 echo "全部二进制可下载且 sha256 一致"

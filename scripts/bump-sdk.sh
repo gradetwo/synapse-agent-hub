@@ -1,25 +1,13 @@
 #!/usr/bin/env bash
-# 统一升级 SDK 发版号（不是 BUILD_TAG）。
-#
-# 用法：
-#   ./scripts/bump-sdk.sh 0.5.2
-#   ./scripts/bump-sdk.sh 0.5.2 --dry-run
-#
-# 会同步：VERSION / Worker SDK_VERSION / Rust Cargo / Python / TS / OpenAPI /
-# README（若含版本表）/ DESIGN / PACKAGE-MANIFEST / SDK 差异文档。
-# BUILD_TAG 是部署批次标记，不随 SDK 版本变化；需要时另改 worker/src/worker.ts。
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NEW="${1:?用法: scripts/bump-sdk.sh <版本号> [--dry-run]}"
 DRY_RUN=0
 [ "${2:-}" = "--dry-run" ] && DRY_RUN=1
-
 if ! printf '%s' "$NEW" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
   echo "✗ 版本号不合法：$NEW（示例：0.5.2 / 1.0.0-rc.1）" >&2
   exit 2
 fi
-
 python3 - "$ROOT" "$NEW" "$DRY_RUN" <<'PY'
 import datetime
 import re

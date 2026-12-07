@@ -1,41 +1,6 @@
 #!/usr/bin/env bash
-# 在一个 tmux server 里批量拉起多个隔离的 Synapse agent。
-#
-# 每个 agent 独占一个状态目录、一个 pane、一个 agent_id、一个后台 run：
-#   init -> tmux-config -> 启动 TUI 命令 -> 投递 bootstrap 说明 -> run
-#
-# 关键点：不同 agent 必须使用不同 --config-dir；本脚本默认把状态目录放到
-# ~/.synapse-agent/fleet/<session>/，不会碰默认 ~/.synapse-agent 的配置。
-#
-# 用法：
-#   ./scripts/tmux-agent-fleet.sh up \
-#     --count 3 \
-#     --session dev-fleet \
-#     --command 'codex' \
-#     --project yeban \
-#     --endpoint https://your-hub.example.com \
-#     --tokens-file ~/.synapse-tokens.txt
-#
-# tokens 文件格式（每行一个，二选一）：
-#   agent-a=<token>
-#   agent-b=<token>
-# 或按 agent 顺序只写 token（agent_id 用 --agent-prefix/--count 生成）：
-#   <token-1>
-#   <token-2>
-#
-# 也可以不提供 token 文件，让脚本用管理员 token 现场签发：
-#   SYNAPSE_ADMIN_TOKEN=... ./scripts/tmux-agent-fleet.sh up --issue-tokens ...
-# 或 --admin-token-file <只含 admin token 的文件> --issue-tokens ...
-#
-# 关闭：
-#   ./scripts/tmux-agent-fleet.sh down --session dev-fleet
-#   # down 只停 run/tmux，保留各 agent 的 config.json 与 token。
-#   # 重新拉起原来的配置（不重新 init，不需要 token 文件）：
-#   ./scripts/tmux-agent-fleet.sh up --session dev-fleet --reuse --command 'codex'
-#
 set -euo pipefail
 umask 077
-
 CMD=up
 COUNT=0
 SESSION=""
@@ -65,7 +30,6 @@ KEEP_SESSION=0
 REUSE=0
 BIN="${SYNAPSE_AGENT_BIN:-synapse-agent}"
 TMUX_BIN="${SYNAPSE_TMUX_BIN:-tmux}"
-
 usage() {
   cat <<'EOF'
 用法:
@@ -108,16 +72,12 @@ up 必填:
   这段说明会被 shell 当命令执行；请让 --command 启动真正的 TUI，或用 --no-bootstrap。
 EOF
 }
-
 die() { printf '✗ %s\n' "$*" >&2; exit 1; }
 info() { printf '→ %s\n' "$*"; }
 ok() { printf '✓ %s\n' "$*"; }
 warn() { printf '！%s\n' "$*" >&2; }
-
 trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
 shellq() { printf '%q' "$1"; }
-
-# 只读 config.json 的指定字段；失败返回非零，不输出 token。
 cfg_value() {
   python3 - "$1" "$2" <<'PY'
 import json, sys
@@ -130,7 +90,6 @@ v = cfg.get(sys.argv[2], "")
 print(v if isinstance(v, str) else "")
 PY
 }
-
 cfg_has_token() {
   python3 - "$1" <<'PY'
 import json, sys
@@ -142,11 +101,9 @@ except Exception:
 print(1 if str(cfg.get("token", "")).strip() else 0)
 PY
 }
-
 need_arg() {
   [ "$#" -ge 2 ] || die "选项 $1 需要参数"
 }
-
 while [ "$#" -gt 0 ]; do
   case "$1" in
     up|down) CMD="$1"; shift ;;
@@ -182,7 +139,6 @@ while [ "$#" -gt 0 ]; do
     *) die "未知参数：$1（--help 查看用法）" ;;
   esac
 done
-
 if [ "$CMD" = "down" ]; then
   [ -n "$SESSION" ] || die "down 需要 --session NAME"
   if [ -z "$STATE_ROOT" ]; then
@@ -211,7 +167,6 @@ if [ "$CMD" = "down" ]; then
   fi
   exit 0
 fi
-
 [ -n "$COMMAND" ] || die "up 需要 --command '<TUI 命令>'"
 [ -n "$ENDPOINT" ] || die "up 需要 --endpoint 或 SYNAPSE_ENDPOINT（不再回退到作者生产域名）"
 [ -n "$PROJECT" ] || die "up 需要 --project 或 SYNAPSE_PROJECT（不再回退到 yeban）"
@@ -228,7 +183,6 @@ ENDPOINT="${ENDPOINT%/}"
 [[ "$READY_TIMEOUT" =~ ^[0-9]+$ ]] || die "--ready-timeout 必须是非负整数"
 [[ "$TOKEN_TTL_DAYS" =~ ^[0-9]+$ ]] || die "--token-ttl-days 必须是非负整数"
 [ "$LAYOUT" = "windows" ] || [ "$LAYOUT" = "panes" ] || die "--layout 只能是 windows 或 panes"
-
 if [ -z "$SESSION" ]; then
   SESSION="synapse-fleet-$(date +%Y%m%d-%H%M%S)"
 fi
@@ -248,18 +202,15 @@ fi
 if [ "$REUSE" -eq 1 ] && [ "$ISSUE_TOKENS" -eq 1 ]; then
   die "--reuse 与 --issue-tokens 不能同时使用"
 fi
-
 if "$TMUX_BIN" has-session -t "=$SESSION" 2>/dev/null; then
   die "tmux session 已存在：$SESSION；换一个 --session 或先执行 down"
 fi
-
 declare -a AGENT_IDS=()
 declare -a FILE_IDS=()
 declare -a FILE_TOKENS=()
 declare -A TOKENS_BY_ID=()
 FILE_HAS_IDS=0
 FILE_HAS_PLAIN=0
-
 if [ -n "$TOKENS_FILE" ]; then
   [ -r "$TOKENS_FILE" ] || die "tokens 文件不可读：$TOKENS_FILE"
   while IFS= read -r raw || [ -n "$raw" ]; do
@@ -292,13 +243,10 @@ if [ -n "$TOKENS_FILE" ]; then
   [ "$FILE_HAS_IDS" -eq 0 ] || [ "$FILE_HAS_PLAIN" -eq 0 ] || die "tokens 文件不能混用 id=token 和纯 token"
   [ "${#FILE_TOKENS[@]}" -gt 0 ] || die "tokens 文件为空"
 fi
-
 if [ -n "$AGENT_IDS_CSV" ]; then
   IFS=',' read -r -a AGENT_IDS <<< "$AGENT_IDS_CSV"
   for i in "${!AGENT_IDS[@]}"; do AGENT_IDS[$i]="$(trim "${AGENT_IDS[$i]}")"; done
 fi
-
-# --reuse 未显式给 ID 时，直接从原 state-root 的 config.json 目录发现 agent。
 if [ "$REUSE" -eq 1 ] && [ "${#AGENT_IDS[@]}" -eq 0 ] && [ "$FILE_HAS_IDS" -eq 0 ]; then
   shopt -s nullglob
   for cfg in "$STATE_ROOT"/*/config.json; do
@@ -309,7 +257,6 @@ if [ "$REUSE" -eq 1 ] && [ "${#AGENT_IDS[@]}" -eq 0 ] && [ "$FILE_HAS_IDS" -eq 0
   shopt -u nullglob
   [ "${#AGENT_IDS[@]}" -gt 0 ] || die "--reuse 在 $STATE_ROOT 下没有找到 */config.json"
 fi
-
 if [ "${#AGENT_IDS[@]}" -eq 0 ] && [ "$FILE_HAS_IDS" -eq 1 ]; then
   AGENT_IDS=("${FILE_IDS[@]}")
 fi
@@ -325,14 +272,11 @@ if [ "$COUNT" -eq 0 ]; then COUNT="${#AGENT_IDS[@]}"; fi
 for id in "${AGENT_IDS[@]}"; do
   [[ "$id" =~ ^[A-Za-z0-9._-]{2,40}$ ]] || die "非法 agent-id：$id"
 done
-# 重复 ID 拒绝
 for id in "${AGENT_IDS[@]}"; do
   n=0
   for x in "${AGENT_IDS[@]}"; do [ "$x" = "$id" ] && n=$((n+1)); done
   [ "$n" -eq 1 ] || die "agent-id 重复：$id"
 done
-
-# 校验 tokens 文件与 agent 列表
 if [ -n "$TOKENS_FILE" ]; then
   if [ "$FILE_HAS_IDS" -eq 1 ]; then
     [ "${#FILE_IDS[@]}" -eq "$COUNT" ] || die "tokens 文件条数与 agent 数量不一致"
@@ -350,8 +294,6 @@ if [ -z "$TOKENS_FILE" ] && [ -z "$ONE_TOKEN" ] && [ "$ISSUE_TOKENS" -eq 0 ]; th
     die "缺少 token：用 --tokens-file、--token（count=1），或 --issue-tokens；已有配置可用 --reuse"
   fi
 fi
-
-# 组装 token
 if [ -n "$TOKENS_FILE" ]; then
   if [ "$FILE_HAS_IDS" -eq 1 ]; then
     for idx in "${!AGENT_IDS[@]}"; do TOKENS_BY_ID["${AGENT_IDS[$idx]}"]="${FILE_TOKENS[$idx]}"; done
@@ -361,7 +303,6 @@ if [ -n "$TOKENS_FILE" ]; then
 elif [ -n "$ONE_TOKEN" ]; then
   TOKENS_BY_ID["${AGENT_IDS[0]}"]="$ONE_TOKEN"
 fi
-
 issue_token() {
   local id="$1" body hdr resp token
   body="$(printf '{"project":"%s","agent_id":"%s","role":"agent","ttl_days":%s}' "$PROJECT" "$id" "$TOKEN_TTL_DAYS")"
@@ -377,7 +318,6 @@ issue_token() {
   [ -n "$token" ] || die "签发 token 返回中没有 token：agent=$id"
   printf '%s' "$token"
 }
-
 if [ "$ISSUE_TOKENS" -eq 1 ] && [ -z "$TOKENS_FILE" ] && [ -z "$ONE_TOKEN" ]; then
   command -v python3 >/dev/null 2>&1 || die "--issue-tokens 需要 python3 解析返回 JSON"
   if [ -n "$ADMIN_TOKEN_FILE" ]; then
@@ -392,13 +332,10 @@ if [ "$ISSUE_TOKENS" -eq 1 ] && [ -z "$TOKENS_FILE" ] && [ -z "$ONE_TOKEN" ]; th
     TOKENS_BY_ID["$id"]="$(issue_token "$id")"
   done
 fi
-
 declare -a DIRS=()
 declare -a PANES=()
 declare -a RUN_PIDS=()
 mkdir -p "$STATE_ROOT/logs"
-
-# 1) 每个 agent 独立 init（先于 run/TUI，保证状态目录和 SKILL.md 就绪）
 for id in "${AGENT_IDS[@]}"; do
   dir="$STATE_ROOT/$id"
   if [ "$REUSE" -eq 1 ]; then
@@ -434,7 +371,6 @@ for id in "${AGENT_IDS[@]}"; do
     die "init 失败：$id"
   fi
   [ -s "$dir/config.json" ] || die "init 未生成 config.json：$dir"
-  # 旧客户端不会自己写 skill 缓存；服务端 /skill、/capabilities 是公开只读，给一个兜底。
   if [ ! -s "$dir/SKILL.md" ] && command -v curl >/dev/null 2>&1; then
     curl -fsS "$ENDPOINT/skill" -o "$dir/SKILL.md" 2>/dev/null || warn "拉取 /skill 失败：$id"
   fi
@@ -444,8 +380,6 @@ for id in "${AGENT_IDS[@]}"; do
   DIRS+=("$dir")
   ok "init $id -> $dir"
 done
-
-# 2) 创建 tmux session / pane
 create_tmux() {
   local i pane first_window win last
   if [ "$LAYOUT" = "windows" ]; then
@@ -479,8 +413,6 @@ create_tmux() {
 }
 create_tmux
 ok "tmux session=$SESSION layout=$LAYOUT panes=$COUNT"
-
-# 3) 每个 agent 绑定自己的 pane
 for idx in "${!AGENT_IDS[@]}"; do
   id="${AGENT_IDS[$idx]}"
   dir="${DIRS[$idx]}"
@@ -491,15 +423,12 @@ for idx in "${!AGENT_IDS[@]}"; do
     cat "$STATE_ROOT/logs/$id.tmux-config.log" >&2 || true
     die "tmux-config 失败：$id"
   fi
-  # tmux-config --verify 是独立分支，必须在 --target 之后单独调用。
   if ! "$BIN" tmux-config --config-dir "$dir" --verify "$TMUX_VERIFY" >>"$STATE_ROOT/logs/$id.tmux-config.log" 2>&1; then
     cat "$STATE_ROOT/logs/$id.tmux-config.log" >&2 || true
     die "tmux-config --verify 失败：$id"
   fi
   ok "tmux-config $id -> $pane (verify=$TMUX_VERIFY)"
 done
-
-# 4) 在 pane 里启动指定 TUI 命令，并把 agent 身份通过环境变量交给它
 start_tui() {
   local idx id dir pane env_prefix
   for idx in "${!AGENT_IDS[@]}"; do
@@ -512,8 +441,6 @@ start_tui() {
   done
 }
 start_tui
-
-# 5) 等 TUI ready；没有 regex 就固定等待
 wait_one_tui() {
   local pane="$1" deadline out
   if [ -z "$READY_REGEX" ]; then
@@ -535,14 +462,10 @@ for idx in "${!PANES[@]}"; do
   fi
 done
 ok "TUI ready（startup-wait=${STARTUP_WAIT}s）"
-
-# 等 TUI 真正可输入后再投第一条消息；--ready-regex 命中也可能只是界面画出来了。
 if { [ "$BOOTSTRAP" -eq 1 ] || [ "$START_RUN" -eq 1 ]; } && [ "$BOOTSTRAP_DELAY" -gt 0 ]; then
   info "等待 ${BOOTSTRAP_DELAY}s 再发送第一条消息"
   sleep "$BOOTSTRAP_DELAY"
 fi
-
-# 6) 投递 bootstrap：先让 agent 知道自己的 ID 和 skill 位置，再启动 run。
 bootstrap_for() {
   local id="$1" dir="$2"
   if [ -n "$BOOTSTRAP_TEXT" ]; then printf '%s' "$BOOTSTRAP_TEXT"; return; fi
@@ -573,8 +496,6 @@ if [ "$BOOTSTRAP" -eq 1 ]; then
     ok "bootstrap -> $id ($pane)"
   done
 fi
-
-# 7) 启动每个 agent 的常驻 run（bootstrap 之后，避免任务先于身份说明到达）
 if [ "$START_RUN" -eq 1 ]; then
   for idx in "${!AGENT_IDS[@]}"; do
     id="${AGENT_IDS[$idx]}"; dir="${DIRS[$idx]}"
@@ -591,8 +512,6 @@ if [ "$START_RUN" -eq 1 ]; then
     ok "run $id pid=$pid log=$runlog"
   done
 fi
-
-# 8) 汇总
 printf '\n%-14s %-10s %-42s %s\n' "AGENT" "PANE" "CONFIG" "RUN PID"
 for idx in "${!AGENT_IDS[@]}"; do
   pid="-"
@@ -601,7 +520,6 @@ for idx in "${!AGENT_IDS[@]}"; do
 done
 printf '\n查看: %s attach -t %s\n' "$TMUX_BIN" "$SESSION"
 printf '停止: %s down --session %s --state-root %s\n' "$0" "$SESSION" "$STATE_ROOT"
-
 if [ "$ATTACH" -eq 1 ]; then
   if [ -n "${TMUX:-}" ]; then
     exec "$TMUX_BIN" switch-client -t "=$SESSION"
