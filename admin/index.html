@@ -1372,6 +1372,11 @@ function taskRow(t, isAll) { const id = String(t.task_id || t.id || "");
   if (t.merged_sha) { const mg = document.createElement("span"); mg.className = "badge done"; mg.style.marginLeft = "4px";
     mg.title = `已合入 ${String(t.merged_sha)}${t.merged_branch ? ` @ ${t.merged_branch}` : ""}`; mg.textContent = `合入 ${String(t.merged_sha).slice(0, 8)}`; cells[1].append(mg);
   }
+  if (Number(t.unmerged_collected ?? 0) > 0) { const um = document.createElement("span"); um.className = "badge blocked"; um.style.marginLeft = "4px";
+    const oldest = Number(t.oldest_collected_at ?? 0); um.title = `已有 ${Number(t.unmerged_collected)} 条 collected 交付，但任务没有 merged_sha`
+      + (oldest ? `；最早 ${new Date(oldest).toLocaleString()}` : "") + "。请核对是否已合入主分支；已合入则回写 merged_sha，未合入则排返工。";
+    um.textContent = `未合入 ${Number(t.unmerged_collected)}`; cells[1].append(um);
+  }
   if (t.dispatch_state === "queued" && Number(t.retry_in_ms ?? 0) > 0) { const rq = document.createElement("span"); rq.className = "badge released";
     rq.style.marginLeft = "4px"; rq.textContent = `退避 ${Math.ceil(Number(t.retry_in_ms) / 1000)}s`; cells[1].append(rq); } else if (t.dispatch_state === "queued") {
     const q = document.createElement("span"); q.className = "badge released"; q.style.marginLeft = "4px";
@@ -1664,10 +1669,11 @@ async function loadTasks() { const project = current;
     : st === "blocked" ? 3 : st === "failed" ? 4 : 5; rows.sort((a, b) => rank(a.state) - rank(b.state)
     || Number(b.updated_at ?? b.created_at ?? 0) - Number(a.updated_at ?? a.created_at ?? 0)); TASK_ROWS = rows;
   const active = rows.filter((t) => !["done", "failed"].includes(String(t.state))).length; const staleCount = rows.filter(taskIsStale).length;
+  const unmergedCount = rows.filter((t) => Number(t.unmerged_collected ?? 0) > 0).length;
   const partialNote = isAll && TASK_PARTIAL ? ` · ${TASK_PARTIAL} 个项目未加载` : ""; $("taskStat").textContent = isAll && TASK_PARTIAL
-    ? `≥${active} 活跃 · ≥${rows.length} 条已加载${staleCount ? ` · 滞留 ${staleCount}` : ""} · 全部项目（只读）${partialNote}` : isAll
-      ? `${active} 活跃 / 共 ${rows.length}${staleCount ? ` · 滞留 ${staleCount}` : ""} · 全部项目（只读）${partialNote}`
-      : `${active} 活跃 / 共 ${rows.length}${staleCount ? ` · 滞留 ${staleCount}` : ""}`; BADGES.task = active; updateBadges(); const keepTo = $("taskTo").value;
+    ? `≥${active} 活跃 · ≥${rows.length} 条已加载${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""} · 全部项目（只读）${partialNote}` : isAll
+      ? `${active} 活跃 / 共 ${rows.length}${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""} · 全部项目（只读）${partialNote}`
+      : `${active} 活跃 / 共 ${rows.length}${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""}`; BADGES.task = active; updateBadges(); const keepTo = $("taskTo").value;
   _setHtml($("taskTo"), taskAgentOptions(keepTo));
   if (keepTo) $("taskTo").value = keepTo; window._tasks = rows; const emptyTaskText = isAll ? "全部项目还没有任务" : "当前项目还没有任务，先在上面派一件";
   $("tasks").replaceChildren(...(rows.length ? rows.map((t) => taskRow(t, isAll)) : [emptyTableRow(8, emptyTaskText)])); reapplyFilters(); renderDashboard();

@@ -1272,6 +1272,10 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       ...(last ? { last_error: last.body, last_status: last.status } : {}), }, 404); }
   private async pendingDeliveries(project: string, taskId: string): Promise<number> { if (!project) return 0; const row = await this.env.DB.prepare("SELECT COUNT(*) AS n FROM submissions WHERE project = ? AND task_id = ? AND state = 'delivered'"
     ).bind(project, taskId).first<any>(); return Number(row?.n ?? 0); }
+  private async collectedDeliveries(project: string, taskId: string): Promise<number> { if (!project) return 0; const row = await this.env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM submissions WHERE project = ? AND task_id = ? AND state = 'collected'"
+    ).bind(project, taskId).first<any>().catch(() => ({ n: 0 })); return Number(row?.n ?? 0); }
+  private directMergeReason(v: any): string { const s = String(v ?? "").trim(); return /^merged-direct:[a-f0-9]{7,64}$/i.test(s) ? s : ""; }
   private async pendingReview(project: string, taskId: string): Promise<number> { if (!project) return 0; const row = await this.env.DB.prepare(
       `SELECT COUNT(*) AS n FROM submissions
         WHERE project = ? AND task_id = ? AND state != 'archived'
@@ -1384,10 +1388,18 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
                     next_task: null, next_error: b.want_next === true ? (t.state === "blocked" ? "task_blocked" : "already_settled") : "not_requested" }); }
     let state = want; const project = b.project ?? t.project ?? ""; const pending = await this.pendingDeliveries(project, b.task_id);
     const pendingReview = await this.pendingReview(project, b.task_id);
+    const collected = await this.collectedDeliveries(project, b.task_id); const directReason = this.directMergeReason(b.close_reason);
+    const mergedSha = String(t.merged_sha ?? "").trim().toLowerCase(); const hasMergedSha = /^[a-f0-9]{7,64}$/.test(mergedSha);
+    if (want === "done" && pending === 0 && collected === 0 && !directReason && !hasMergedSha)
+      return json({ error: "done_requires_delivery", task_id: b.task_id, state: t.state,
+        hint: "任务置 done 前必须至少有一条 collected 交付；若改动已直接合入主分支，release 时带 close_reason=merged-direct:<sha>。没有交付的空单请让管理员关闭并说明原因。",
+        use: { submit: { method: "POST", path: `/p/${project}/submissions` }, mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409);
     if (want === "done" && pending > 0 && b.no_next !== true && b.want_next === true) { b.no_next = !(await this.hasClaimableNext(String(b.agent_id), String(b.task_id)));
     }
     if (want === "done" && pending > 0) state = b.no_next === true ? "done" : "released"; const now = Date.now();
     const patch: any = { state, owner: null, lease_until: 0, pending_submissions: pending, pending_review: pendingReview, updated_at: now, released_by: b.agent_id,
+                         delivery_evidence: collected > 0 ? "collected" : pending > 0 ? "delivered" : directReason ? "merged_direct" : hasMergedSha ? "merged_sha" : "none",
+                         ...(state === "done" ? { close_reason: directReason || (collected > 0 ? "collected" : hasMergedSha ? `merged-sha:${mergedSha}` : "") } : {}),
                          empty_queue_done: state === "done" && pending > 0 && b.no_next === true, next_retry_at: null,...(state === "open"
                            ? (t.hold === true ? { dispatch_state: "held", claim_only: false, notified_at: null }
                               : { dispatch_state: "queued", claim_only: true, notified_at: null })
@@ -1432,8 +1444,9 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       const promoted = await this.promoteQueue(project, t.to); return json({ ok: true, task_id: b.task_id, state, pending_submissions: pending,
                     pending_review: pendingReview, unapproved_reports: unapproved, promoted }); }
     const canClose = pending === 0 && unapproved === 0 && (t.state === "claimed" || t.state === "released");
-    if (canClose) { state = "done"; const now = Date.now(); const closed = { ...t, state, owner: null, lease_until: 0,
+    if (canClose) { state = "done"; const now = Date.now(); const collected = await this.collectedDeliveries(project, b.task_id); const closed = { ...t, state, owner: null, lease_until: 0,
                        pending_submissions: 0, pending_review: pendingReview, updated_at: now, closed_at: now,
+                       delivery_evidence: collected > 0 ? "collected" : pending > 0 ? "delivered" : "none", close_reason: collected > 0 ? "collected" : "no_pending_after_review",
                        dispatch_state: "closed", claim_only: false, notified_at: null, closed_by: b.closed_by === "approval" ? "approval" : "collection",
                        hold: false, hold_reason: "", hold_at: 0, hold_by: null, hold_active_claim: false, hold_prev_dispatch_state: null };
       await this.st.put(`task:${b.task_id}`, closed); await this.closeIssueForTask(closed);
@@ -1604,8 +1617,9 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
   private async adminClose(b: any) { const got = await this.loadTaskForAdmin(b);
     if (got instanceof Response) return got; const { t, project } = got;
     if (t.state === "done") return json({ ok: true, task: t, already: true }); const now = Date.now(); const reason = this.adminReason(b);
-    const pending = await this.pendingDeliveries(project, t.task_id ?? t.id); const task = { ...t, state: "done", owner: null, lease_until: 0,
-                   pending_submissions: pending, updated_at: now, dispatch_state: "closed", claim_only: false, notified_at: null, closed_at: now, closed_by: "admin",
+    const pending = await this.pendingDeliveries(project, t.task_id ?? t.id); const collected = await this.collectedDeliveries(project, t.task_id ?? t.id); const task = { ...t, state: "done", owner: null, lease_until: 0,
+                   pending_submissions: pending, delivery_evidence: collected > 0 ? "collected" : pending > 0 ? "delivered" : "none",
+                   close_reason: reason || "admin_closed", updated_at: now, dispatch_state: "closed", claim_only: false, notified_at: null, closed_at: now, closed_by: "admin",
                    hold: false, hold_reason: "", hold_at: 0, hold_by: null, hold_active_claim: false, hold_prev_dispatch_state: null,
                    blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null }; await this.st.put(`task:${t.task_id ?? t.id}`, task);
     await this.closeIssueForTask(task); await this.append({ project, sender: "admin", topic: "task", kind: "done", to: t.owner ?? t.to ?? undefined,
@@ -2318,7 +2332,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const closable = tasks.filter((t: any) => !(blocking.get(String(t.task_id ?? t.id)) ?? 0)); let closed = 0;
     for (const t of closable.slice(0, maxClose)) { const id = String(t.task_id ?? t.id ?? "");
       const task: any = { ...t, state: "done", owner: null, lease_until: 0, pending_submissions: 0, updated_at: now, closed_at: now, closed_by: "collection",
-        dispatch_state: "closed", claim_only: false, notified_at: null, hold: false, hold_reason: "", hold_at: 0, hold_by: null,
+        delivery_evidence: "collected", close_reason: "backlog_collected", dispatch_state: "closed", claim_only: false, notified_at: null, hold: false, hold_reason: "", hold_at: 0, hold_by: null,
         hold_active_claim: false, hold_prev_dispatch_state: null }; await this.st.put(`task:${id}`, task); await this.closeIssueForTask(task);
       await this.append({ project: String((t as any).project ?? project), sender: "system", topic: "task", kind: "done", to: t.owner ?? t.to ?? undefined,
         payload: { task_id: id, title: t.title ?? "", closed_by: "collection", backlog: true, message: "交付均已取走，自动结单。" }, dedupe_key: `close:${id}` }).catch(() => {});
@@ -2396,6 +2410,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       for (const t of open) { if (closed >= maxClose) break;
         if (String(t.task_id ?? t.id ?? "") === String(keep?.task_id ?? keep?.id ?? "")) continue; const id = String(t.task_id ?? t.id ?? "");
         const draft: any = { ...t, state: "done", owner: null, lease_until: 0, updated_at: now, closed_at: now, closed_by: "dedupe", pending_submissions: 0,
+          delivery_evidence: "none", close_reason: "dedupe_auto",
           duplicate_of: String(keep?.task_id ?? keep?.id ?? ""), dispatch_state: "closed", release_reason: "duplicate_guard：同 title/body/issue 已有代表任务，重复项自动结单" }; await this.st.put(`task:${id}`, draft);
         await this.append({ project: String((t as any).project ?? this.projectName()),
           sender: "system", topic: "task", kind: "done", to: t.owner ?? t.to ?? "admin",

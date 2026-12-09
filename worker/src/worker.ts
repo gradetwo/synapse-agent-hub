@@ -860,9 +860,15 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
             AND review_state IN ('pending', 'accepted')
           GROUP BY task_id`
       ).bind(project).all<any>().catch(() => ({ results: [] })); const byTask = new Map((counts.results ?? []).map((x: any) => [x.task_id, Number(x.n ?? 0)]));
+      const collected = await env.DB.prepare(
+        `SELECT task_id, COUNT(*) AS n, MIN(updated_at) AS oldest FROM submissions
+          WHERE project = ? AND task_id IS NOT NULL AND state = 'collected'
+          GROUP BY task_id`
+      ).bind(project).all<any>().catch(() => ({ results: [] })); const collectedBy = new Map((collected.results ?? []).map((x: any) => [x.task_id, { n: Number(x.n ?? 0), oldest: Number(x.oldest ?? 0) }]));
       const ar = await stub.fetch(new Request("https://do/agent/list")); const ad: any = await ar.json().catch(() => ({ agents: [] }));
       const hbBy = new Map((ad.agents ?? []).map((a: any) => [a.agent_id, Number(a.last_seen_ms ?? a.last_hb_ms ?? 0)])); data.tasks = (data.tasks ?? []).map((t: any) => {
-        const target = t.owner ?? t.to; const age = target ? Date.now() - Number(hbBy.get(target) ?? 0) : Infinity; return {...t,
+        const target = t.owner ?? t.to; const age = target ? Date.now() - Number(hbBy.get(target) ?? 0) : Infinity; const col = collectedBy.get(t.task_id ?? t.id) ?? { n: 0, oldest: 0 };
+        return {...t, collected: col.n, oldest_collected_at: col.oldest || null, unmerged_collected: col.n > 0 && !t.merged_sha,
           pending_review: byTask.get(t.task_id ?? t.id) ?? 0, to_online: !t.owner && t.to ? (t.to_online ?? age <= 300_000) : null, to_alive: !t.owner && t.to
             ? (t.to_alive ?? (age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline")) : null, }; }); return Response.json(data); }
     if (["tasks/close", "tasks/reclaim", "tasks/reassign"].includes(action) && req.method === "POST") { const b: any = await req.json().catch(() => ({}));
@@ -1691,7 +1697,8 @@ async function resolveSubmissionTask(env: Env, project: string, agentId: string,
     if (rr && rr.ok && rd?.task) { return { taskId, task: rd.task, autoBound, overtake: false, assigneeAtSubmit: agentId, revived_from_blocked: true }; } }
   if (allowOvertake) { return { taskId, task: t, autoBound, overtake: true, assigneeAtSubmit: t.owner ?? t.to ?? null }; }
   if (!isActive) { return { taskId, task: t, autoBound, overtake: false, assigneeAtSubmit: t.owner ?? t.to ?? null, error: json({ error: "task_context_mismatch", task_id: taskId,
-                    task_state: t.state, task_owner: t.owner ?? null, task_to: t.to ?? null, active_task_ids: activeIds, hint: "只能交付当前 active/已 claim 的任务；如果确实要越单，管理侧代建需带 allow_overtake + overtake_reason", use: {
+                    task_state: t.state, task_owner: t.owner ?? null, task_to: t.to ?? null, task_hold: t.hold === true, task_hold_reason: t.hold_reason ?? null, active_task_ids: activeIds,
+                    hint: t.hold === true ? "任务处于 Hold，领取/重派已暂停；先让管理侧解除 Hold，再重新 claim 后交付。已完成的工作请保留补丁和回执，不要重复提交。" : "只能交付当前 active/已 claim 的任务；如果确实要越单，管理侧代建需带 allow_overtake + overtake_reason", use: {
                       claim: { method: "POST", path: `/p/${project}/tasks/claim`, body: { task_id: taskId } },
                       claim_next: { method: "POST", path: `/p/${project}/tasks/claim-next`, required_scope: "tasks.claim" },
                       mine: { method: "GET", path: `/p/${project}/tasks?mine=1` }, } }, 409) }; }
@@ -2413,7 +2420,7 @@ const json = (o: unknown, status = 200) => new Response(jsonBody(o), { status, h
     "x-hub": "1", "x-synapse-version": `${SDK_VERSION}+${BUILD_TAG}` } }); const ERROR_HINTS: Record<string, string> = { admin_required: "这是管理侧接口（/admin 或 /x/admin），需要 admin token。普通节点不要调用；节点给管理员发消息请用 POST /p/{project}/publish（scope publish）。",
   observer_read_only: "observer token 只读：可读事件/任务/Issue/交付，但不能 claim/report/写 artifact。需要写操作时换成普通 agent token，或让管理员执行。", unauthorized: "token 无效、过期、被吊销或与 project 不匹配。先 GET /p/{project}/whoami 自检；仍 401 时重新 enroll 或找管理员换发 token。", bad_credentials: "token 无效、过期、被吊销或与 project 不匹配。先 GET /p/{project}/whoami 自检；仍 401 时重新 enroll 或找管理员换发 token。", not_authenticated: "缺少 Bearer token 或有效会话。节点请带 Authorization: Bearer <token>；不要用 query/cookie 传递节点 token。", insufficient_scope: "当前 token 的 scope 不足。先 GET /p/{project}/whoami 查看 scopes，再找管理员换发/扩权；不要改用 /x/admin 绕过权限。",
   project_paused: "项目 status=paused，写操作被 423 拒绝；读接口仍可用。联系管理员恢复项目状态后重试。", project_archived: "项目 status=archived，写操作被 423 拒绝；读接口仍可用。联系管理员在项目配置里恢复为 active。", unknown_action: "当前服务端没有这个 action。先读 GET /capabilities 和 GET /skill；节点给管理员发消息用 POST /p/{project}/publish，不要用 /send。", wrong_endpoint: "接口层级或方向用错了。先读本响应里的 hint/use，再按 /skill 的对应章节调用；不要靠猜 endpoint。", no_task_available: "当前没有可领取任务。先 GET /p/{project}/tasks?mine=1 看名下任务；公共池 GET /p/{project}/tasks；还在 queued 的任务等系统下发。",
-  task_context_mismatch: "你拿的 task_id 不在当前 active 上下文。按 use.claim 先 claim，或 use.claim_next 领下一个；active_task_ids 是服务端认为你可交付的任务。", task_not_claimed: "任务已下发但未 claim；先 POST /p/{project}/tasks/claim 带 task_id，再交付。", task_not_assignee: "只能交付自己 owner 或被指派的任务；先 GET tasks?mine=1 核对，管理侧越单要 allow_overtake。", task_done: "任务已完成；不要继续交付，用 claim-next 领下一个，或让管理员 reopen。", task_not_found: "任务不存在；先 GET tasks?mine=1 找真实 task_id，不要用旧缓存。",
+  task_context_mismatch: "你拿的 task_id 不在当前 active 上下文。按 use.claim 先 claim，或 use.claim_next 领下一个；active_task_ids 是服务端认为你可交付的任务。", task_not_claimed: "任务已下发但未 claim；先 POST /p/{project}/tasks/claim 带 task_id，再交付。", task_not_assignee: "只能交付自己 owner 或被指派的任务；先 GET tasks?mine=1 核对，管理侧越单要 allow_overtake。", task_done: "任务已完成；不要继续交付，用 claim-next 领下一个，或让管理员 reopen。", task_not_found: "任务不存在；先 GET tasks?mine=1 找真实 task_id，不要用旧缓存。", done_requires_delivery: "任务置 done 前至少要有 1 条 collected 交付；先提交并让管理侧取件。改动已直接合入主分支时，release 带 close_reason=merged-direct:<sha>。空单让管理员关并写原因。",
   task_dead_letter: "任务已进死信，节点不能 claim；让管理员重试/重派，或领别的任务。", task_retry_scheduled: "任务在失败退避中；到 retry_in_ms 后再 claim，不要立即刷接口。", task_not_dispatched: "旧版客户端提示：定向任务已在你名下排队；新版 claim 会按真实槽位直接领取，满了返回 agent_busy。", agent_busy: "任务已在你名下排队，但 active 槽位已满；先完成/释放一件，再 claim 队首。active_task_ids 是可释放清单。", already_done: "任务已完成，不能再次 claim；直接 claim-next。", blocked: "任务被依赖/管理侧阻塞；等解除后系统重发，或让管理员 reopen。",
   locked: "任务在别人名下且租约未过期；等 lease_until 到期再 claim，或换下一个任务。", released_pending_collection: "任务已释放但还有待取交付；先等管理侧取件，或让管理员归档旧交付。", agent_task_limit_exceeded: "名下 active 任务已满；先完成或释放部分任务，再领新任务。用 tasks?mine=1 看 task_ids。", delivery_format_incomplete: "交付格式门拒收；按 required 补补丁/回执/自测计数，再重新提交；这是确定性失败，原样重试不会通过。",
   submission_archived: "submission_id 已撤回归档，重试不能复活；换新 ID 重新交付，或先 GET submissions 看状态。", submission_id_conflict: "submission_id 被别的 agent 占用；换新 ID，或使用内容哈希生成稳定 ID。", already_reviewed: "交付已进入管理侧裁决，交付人不能再撤回；要重做请提交新交付，或让管理员归档。", not_withdrawable: "只有 delivered 且未被取走/裁决的交付可撤回；先 GET submissions?mine=1 看 state/review_state。", db_unavailable: "D1/DO 暂时不可用，30 秒后重试；保留本地任务/游标，不要重复 claim、重复建任务或反复换 token。",

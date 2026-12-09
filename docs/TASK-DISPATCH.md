@@ -56,12 +56,14 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 ### 3.1 完成
 
 **Agent 完成**：`POST /p/{project}/tasks/release`，body `{task_id, state:"done"}`。
-- 没有待取交付：→ `done`，`closed_by="agent"`。
+- 没有待取交付但有已 `collected` 交付：→ `done`，`closed_by="agent"`，`delivery_evidence="collected"`。
+- 没有待取交付且没有 `collected` 交付：返回 `409 done_requires_delivery`，防止无交付证据直接关单。改动已直接合入主分支时，release 带 `close_reason:"merged-direct:<sha>"`（7–64 位十六进制）放行；纯空单由管理员关单并说明原因。
 - 有待取交付：→ `released`，`pending_submissions=N`；管理侧取走最后一件后由 `submissionSettled` 自动 `done`。
 
 **Admin 关单**：`POST /admin/p/{project}/tasks/close`，body `{task_id}`。
 - 任意非 `done` 任务可直接 → `done`，`closed_by="admin"`，`closed_at`。
 - 仍保留 `pending_submissions` 快照；不删除交付记录。UI 在有待取交付时二次确认。
+- 管理关单会写 `delivery_evidence`（`collected`/`delivered`/`none`）和 `close_reason`；无交付的强制关单仍允许，但任务列表会显示“无交付证据”诊断，便于事后核对。
 
 ### 3.2 Agent 自己放弃
 

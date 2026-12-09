@@ -19,4 +19,7 @@ export interface Task { task_id: string;
   updated_at?: number; created_by?: string; issue_id?: string | null; closed_at?: number; closed_by?: "agent" | "admin" | "collection"; reclaimed_at?: number;
   reclaimed_from?: string | null; reassigned_at?: number; reassigned_from?: string | null; blocked_at?: number; blocked_reason?: string; blocked_by?: string | null;
   unblock_when?: string | null; merged_sha?: string | null; merged_at?: number; merged_by?: string | null; merged_branch?: string | null; merge_note?: string | null;
+  delivery_evidence?: "collected" | "delivered" | "merged_direct" | "merged_sha" | "none"; close_reason?: string | null;
+  collected?: number; oldest_collected_at?: number | null; unmerged_collected?: boolean;
+  hold?: boolean; hold_reason?: string | null; hold_at?: number; hold_by?: string | null; hold_prev_dispatch_state?: string | null; hold_active_claim?: boolean;
   requeued_at?: number; requeued_from?: string | null; base_sha?: string; paths?: string[]; }
