@@ -297,7 +297,7 @@ components:
         self_assign:
           type: boolean
           default: false
-          description: 上报后立即转成 reporter 自己的任务（返回 task_id）
+          description: 上报后立即转成 reporter 自己的任务（返回 task_id）；正文须≥80字并含仓库地址与交付形态，否则 self_task 返回 422 self_task_brief_incomplete
     Broadcast:
       type: object
       required: [broadcast_id, severity, title]
@@ -525,12 +525,12 @@ paths:
           application/json:
             schema:
               type: object
-              required: [title]
+              required: [title, body]
               properties:
                 task_id: { type: string, maxLength: 64, description: 可选；兼容旧客户端，新代码应省略 }
                 id_prefix: { type: string, maxLength: 48, description: '任务号前缀，默认 T-；无分隔符自动补 -' }
                 title: { type: string }
-                body: { type: string }
+                body: { type: string, minLength: 1, maxLength: 64000, description: 必填非空正文；空正文返回 422 body_required }
                 to: { type: [string, 'null'], description: 空/null 进公共池；否则为定向任务 }
                 priority: { type: integer, minimum: 0, maximum: 3 }
                 max_attempts: { type: integer, minimum: 1, maximum: 20 }
@@ -551,7 +551,7 @@ paths:
                   claimable: { type: boolean }
                   to: { type: [string, 'null'] }
                   queue_position: { type: integer }
-        '422': { description: title_required / bad_task_id / bad_id_prefix / target_not_found }
+        '422': { description: title_required / body_required / bad_task_id / bad_id_prefix / target_not_found }
   /x/admin/p/{project}/tasks/allocate-id:
     post:
       summary: 只预取任务号，不建单
@@ -806,13 +806,13 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/IssueCreate' }
       responses:
-        '201': { description: 已创建，返回 issue_id / status / priority / seq / task_id；勾选 self_assign 时 self_task 为建任务结果，失败时 ok=false 且 Issue 仍为 open，可调用 /take 重试 }
+        '201': { description: 已创建，返回 issue_id / status / priority / seq / task_id；勾选 self_assign 时 self_task 为建任务结果，失败时 ok=false 且 Issue 仍为 open，可补正文后调用 /take 重试；自派正文必须含仓库地址和交付形态 }
         '422': { description: title_required / title_too_long / body_too_long / bad_priority / secret_detected }
         '429': { description: issue_rate_limited（默认 20 条/分钟/项目） }
   /p/{project}/issues/{issueId}/take:
     post:
       summary: 上报者把 open Issue 转成自己的任务
-      description: 只有 issues.reporter 本人可以调用；等价于管理员 dispatch，但 to 固定为 reporter，不接受客户端指定他人。
+      description: 只有 issues.reporter 本人可以调用；等价于管理员 dispatch，但 to 固定为 reporter，不接受客户端指定他人；任务号由服务端原子分配。
       parameters:
         - $ref: '#/components/parameters/Project'
         - { name: issueId, in: path, required: true, schema: { type: string } }
@@ -822,7 +822,7 @@ paths:
             schema:
               type: object
               properties:
-                task_id: { type: string, maxLength: 64, description: 可选；不填由服务端生成 }
+                task_id: { type: string, maxLength: 64, description: 已废弃；服务端忽略此字段，统一原子发号 }
       responses:
         '200': { description: 已创建任务，返回 task_id / assigned_to / task_link }
         '403': { description: not_issue_reporter }
@@ -1238,7 +1238,54 @@ paths:
       responses:
         '200': { description: '返回更新后的 task' }
         '404': { description: task_not_found }
-        '422': { description: task_id_required / title_required / body_too_long }
+        '409': { description: 'task_not_editable（仅 open/blocked 可改）' }
+        '422': { description: task_id_required / title_required / body_required / body_too_long }
+  /admin/p/{project}/tasks/update:
+    post:
+      summary: tasks/update-body 的别名（推荐新客户端使用）
+      description: 与 tasks/update-body 等价，POST/PATCH 均可；只允许 open/blocked 任务，正文必须非空。
+      parameters:
+        - $ref: '#/components/parameters/Project'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [task_id]
+              properties:
+                task_id: { type: string }
+                title: { type: string }
+                body: { type: string, minLength: 1, maxLength: 64000 }
+      responses:
+        '200': { description: '返回更新后的 task' }
+        '404': { description: task_not_found }
+        '409': { description: task_not_editable }
+        '422': { description: task_id_required / title_required / body_required / body_too_long }
+  /admin/p/{project}/tasks/unhold:
+    post:
+      summary: 解除 Hold（tasks/hold + hold=false 的显式别名）
+      description: 单条或批量解除 Hold；不会释放或关闭任务，只让 open 任务重新排队、claimed 任务恢复 active。
+      parameters:
+        - $ref: '#/components/parameters/Project'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                task_ids:
+                  oneOf:
+                    - type: array
+                      maxItems: 100
+                      items: { type: string }
+                    - type: string
+                task_id: { type: string, description: 兼容单条调用；与 task_ids 二选一 }
+                reason: { type: string, maxLength: 240 }
+      responses:
+        '200': { description: '{ ok, hold:false, released, skipped, results[] }' }
+        '422': { description: task_ids_required / too_many_tasks / bad_task_id }
   /admin/p/{project}/tasks/reclaim:
     post:
       summary: 取回任务到公共池
@@ -1316,7 +1363,7 @@ paths:
         - { name: limit, in: query, schema: { type: integer, default: 100, minimum: 1, maximum: 200 } }
       responses:
         '200':
-          description: '{ issues: Issue[], counts: { open, closed, merged } }'
+          description: '{ issues: Issue[], counts: { open, closed, merged } }；counts 固定包含三个键，空项目返回 0 而不是 {}'
   /admin/p/{project}/issues/{issueId}/close:
     post:
       summary: 关闭 Issue
@@ -1364,7 +1411,7 @@ paths:
   /admin/p/{project}/issues/{issueId}/dispatch:
     post:
       summary: Issue 转任务并派发
-      description: 任务完成后由 ProjectRoom 自动关闭来源 Issue。
+      description: 任务完成后由 ProjectRoom 自动关闭来源 Issue；任务号由服务端原子分配，不再接受客户端拼号。
       parameters:
         - $ref: '#/components/parameters/Project'
         - { name: issueId, in: path, required: true, schema: { type: string } }
@@ -1374,7 +1421,7 @@ paths:
             schema:
               type: object
               properties:
-                task_id: { type: string, maxLength: 64 }
+                task_id: { type: string, maxLength: 64, description: 已废弃；服务端忽略此字段 }
                 to: { type: [string, 'null'], description: 为空进入公共池 }
                 title: { type: string }
                 body: { type: string }

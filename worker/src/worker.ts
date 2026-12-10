@@ -8,7 +8,7 @@ const AGENT_SCOPES = ["poll", "ack", "report", "heartbeat", "publish", "tasks.cl
 const ADMIN_SCOPES = ["admin", ...AGENT_SCOPES, "artifact.read"];
 const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
-const BUILD_TAG = "perf-hardened-20261207";
+const BUILD_TAG = "perf-hardened-20261210";
 const SDK_VERSION = "0.7.0";
 function randomHex(n: number): string { return [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join(""); }
 const _isoCache = new Map<string, { exp: number; val: any }>();
@@ -321,7 +321,7 @@ async function authenticate(req: Request, env: Env, project: string) { const bea
   const ttl = row.expires_at ? Math.min(15_000, Math.max(0, row.expires_at - now)) : 15_000;
   if (ttl > 0) { if (_isoCache.size > 512) _isoCache.clear(); _isoCache.set(ckey, { exp: now + ttl, val: res }); }
   return res; }
-const ADMIN_ACTIONS = new Set(["tasks/list", "tasks/get", "tasks/active-load", "tasks/create", "tasks/allocate-id", "tasks/timeline", "tasks/submission-settled", "tasks/revive-for-submit", "tasks/blocked-aging",
+const ADMIN_ACTIONS = new Set(["tasks/list", "tasks/get", "tasks/active-load", "tasks/create", "tasks/allocate-id", "tasks/timeline", "tasks/update-body", "tasks/update", "tasks/unhold", "tasks/submission-settled", "tasks/revive-for-submit", "tasks/blocked-aging",
   "tasks/hold", "tasks/annotate-block", "observability", "ci/status", "broadcast", "agent/list", "agent/get", "agent/control", "agent/activity", "agents/config", "agents/idle-list", "agents/idle-remind", "agent/remove",
   "webhook/get", "webhook/set", "webhook/test", "snapshot", "cron/tick",]);
 function need(action: string): string | null { if (action.startsWith("heartbeat")) return "heartbeat";
@@ -798,10 +798,17 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
     if (action === "tasks/timeline" && req.method === "GET") { const taskId = String(url.searchParams.get("task_id") ?? "").trim();
       if (!taskId) return err(422, "task_id_required"); const r = await stub.fetch(new Request("https://do/tasks/timeline", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ project, task_id: taskId, sender: "admin" }), })); return Response.json(await r.json().catch(() => ({})), { status: r.status }); }
-    if (action === "tasks/update-body" && req.method === "POST") { const b: any = await req.json().catch(() => ({}));
+    if ((action === "tasks/update-body" || action === "tasks/update") && (req.method === "POST" || req.method === "PATCH")) { const b: any = await req.json().catch(() => ({}));
       if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required"); const r = await stub.fetch(new Request("https://do/tasks/update-body", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, project, sender: "admin" }), }));
       const d: any = await r.json().catch(() => ({})); return Response.json(d, { status: r.status }); }
+    if (action === "tasks/unhold" && req.method === "POST") { const b: any = await req.json().catch(() => ({}));
+      const raw = Array.isArray(b.task_ids) ? b.task_ids : typeof b.task_ids === "string" ? [b.task_ids] : b.task_id ? [b.task_id] : [];
+      const ids = [...new Set<string>(raw.map((x: any) => String(x ?? "").trim()).filter((x: string) => !!x))];
+      if (!ids.length) return err(422, "task_ids_required");
+      const r = await stub.fetch(new Request("https://do/tasks/admin-hold", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ project, sender: "admin", task_ids: ids, hold: false, reason: String(b.reason ?? "").slice(0, 240) }), }));
+      return Response.json(await r.json().catch(() => ({})), { status: r.status }); }
     if (action === "tasks/hold" && req.method === "POST") { const b: any = await req.json().catch(() => ({}));
       const raw = Array.isArray(b.task_ids) ? b.task_ids : typeof b.task_ids === "string" ? [b.task_ids] : b.task_id ? [b.task_id] : [];
       const ids = [...new Set<string>(raw.map((x: any) => String(x ?? "").trim()).filter((x: string) => !!x))];
@@ -889,8 +896,10 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
         `SELECT issue_id, title, body, status, priority, labels, reporter, task_id,
                 merged_into, close_reason, closed_by, created_at, updated_at, closed_at
            FROM issues WHERE ${where} ORDER BY updated_at DESC LIMIT ?`
-      ).bind(...vals, limit).all<any>(); const counts = await env.DB.prepare("SELECT status, COUNT(*) AS n FROM issues WHERE project = ? GROUP BY status").bind(project).all<any>(); return json({ issues: rows.results ?? [],
-                    counts: Object.fromEntries((counts.results ?? []).map((r: any) => [r.status, Number(r.n)])) }); }
+      ).bind(...vals, limit).all<any>(); const countRows = await env.DB.prepare("SELECT status, COUNT(*) AS n FROM issues WHERE project = ? GROUP BY status").bind(project).all<any>();
+      const counts: Record<string, number> = { open: 0, closed: 0, merged: 0 };
+      for (const r of countRows.results ?? []) { const k = String(r.status ?? ""); if (k in counts) counts[k] = Number(r.n ?? 0); }
+      return json({ issues: rows.results ?? [], counts }); }
     const issueAction = action.match(/^issues\/([A-Za-z0-9._:-]{1,128})(?:\/(close|reopen|merge|dispatch))?$/);
     if (issueAction && req.method === "POST") { const [, issueId, op] = issueAction;
       if (!op) return err(405, "method_not_allowed"); const row = await env.DB.prepare("SELECT * FROM issues WHERE project = ? AND issue_id = ?").bind(project, issueId).first<any>();
@@ -915,7 +924,11 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
         if (!/^[A-Za-z0-9._:-]{1,128}$/.test(into)) return err(422, "into_required");
         if (into === issueId) return err(422, "merge_self");
         if (row.status !== "open") return err(409, "issue_not_open");
-        if (row.task_id) return err(409, "issue_has_task"); const target = await env.DB.prepare("SELECT issue_id, status, task_id FROM issues WHERE project = ? AND issue_id = ?").bind(project, into).first<any>();
+        if (row.task_id) return err(409, "issue_has_task", { task_id: row.task_id,
+          hint: "该 Issue 已挂任务，不能直接合并；先让节点 release 该任务（或管理员关闭/取回），再重试 merge。",
+          use: { release: { method: "POST", path: `/p/${project}/tasks/release`, body_template: { task_id: row.task_id, state: "open", note: "重复 Issue 合并前释放" } },
+                 close: { method: "POST", path: `/console/admin/p/${project}/tasks/close`, body_template: { task_id: row.task_id, reason: "重复 Issue 合并" } } } });
+        const target = await env.DB.prepare("SELECT issue_id, status, task_id FROM issues WHERE project = ? AND issue_id = ?").bind(project, into).first<any>();
         if (!target) return err(404, "target_issue_not_found");
         if (target.status !== "open") return err(409, "target_not_open"); const upd = await env.DB.prepare(
           `UPDATE issues SET status = 'merged', merged_into = ?, closed_at = ?, closed_by = 'admin',
@@ -925,7 +938,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
         if (upd.meta.changes === 0) return err(409, "issue_changed"); await publishIssueEvent(env, project, { ...row, status: "merged" }, "merged", { merged_into: into });
         return json({ ok: true, issue_id: issueId, status: "merged", merged_into: into }); }
       const out = await dispatchIssueToTask(env, project, issueId, { to: b.to === undefined || b.to === null || String(b.to).trim() === ""
-          ? null : String(b.to).trim(), sender: "admin", taskId: String(b.task_id ?? "").trim() || undefined, title: b.title, body: b.body, });
+          ? null : String(b.to).trim(), sender: "admin", title: b.title, body: b.body, });
       if (!out.ok) return out.detail ? json(out.detail, out.status) : err(out.status, out.error);
       const target = b.to === undefined || b.to === null || String(b.to).trim() === "" ? "" : String(b.to).trim();
       const warning = target ? await taskLoadWarning(stub, target) : null;
@@ -982,7 +995,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       for (const t of tasks) taskState[t.state] = (taskState[t.state] ?? 0) + 1; const subStats: any = await env.DB.prepare(
         `SELECT COUNT(*) total,
                 SUM(CASE WHEN review_state='approved' THEN 1 ELSE 0 END) approved,
-                SUM(CASE WHEN review_state='rejected' THEN 1 ELSE 0 END) rejected,
+                SUM(CASE WHEN review_state IN ('rejected','needs_rework') THEN 1 ELSE 0 END) rejected,
                 SUM(CASE WHEN review_state IN ('pending','accepted') THEN 1 ELSE 0 END) pending
            FROM submissions WHERE project=? AND agent_id=?`
       ).bind(project, id).first().catch(() => null); const issueStats: any = await env.DB.prepare(
@@ -1120,7 +1133,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
     if (col && req.method === "POST") { const [, id, op] = col; const row = await env.DB.prepare("SELECT submission_id, task_id, kind, state, review_state, agent_id FROM submissions WHERE project = ? AND submission_id = ?").bind(project, id).first<any>();
       if (!row) return err(404, "submission_not_found");
       if (op === "result") { const b: any = await req.json().catch(() => ({})); const raw = String(b.result ?? "").trim(); const verdict = raw.toLowerCase();
-        const allowed = ["pending", "accepted", "approved", "rejected"];
+        const allowed = ["pending", "accepted", "approved", "rejected", "needs_rework"];
         if (!allowed.includes(verdict)) { await env.DB.prepare(`UPDATE submissions SET result = ?, updated_at = ? WHERE project = ? AND submission_id = ?`)
             .bind(raw, Date.now(), project, id).run(); return json({ ok: true, review_state: row.review_state ?? "pending", legacy: true }); }
         const note = String(b.note ?? "").trim().slice(0, 4000); const now = Date.now(); await env.DB.prepare(
@@ -1483,7 +1496,7 @@ async function listSubmissions(env: Env, project: string, url: URL, full = false
   const applies = url.searchParams.get("applies") ?? ""; const withCounts = url.searchParams.get("counts") === "1";
   const withMeta = withCounts || url.searchParams.get("meta") === "1"; const mine = !full && url.searchParams.get("mine") === "1";
   const valid = ["delivered", "collected", "archived"].includes(state);
-  const validReview = ["pending", "accepted", "approved", "rejected", "withdrawn"].includes(review);
+  const validReview = ["pending", "accepted", "approved", "rejected", "needs_rework", "withdrawn"].includes(review);
   const validApply = ["unknown", "ok", "conflict", "error"].includes(applies); const cond = ["project = ?"]; const vals: any[] = [project];
   if (mine) { cond.push("agent_id = ?"); vals.push(agentId); }
   if (valid) { cond.push("state = ?"); vals.push(state); }
@@ -1588,7 +1601,7 @@ async function findContentDuplicate(env: Env, project: string, c: { agentId: str
   ).bind(project, c.agentId, String(c.taskId ?? ""), c.kind).all<any>(); const want = submissionContentKey(c);
   const wantBase = String(c.baseSha ?? "").toLowerCase();
   for (const row of rows.results ?? []) { if (!row || String(row.submission_id) === excludeSid) continue;
-    if (row.state === "archived" || ["withdrawn", "rejected"].includes(String(row.review_state))) continue;
+    if (row.state === "archived" || ["withdrawn", "rejected", "needs_rework"].includes(String(row.review_state))) continue;
     const rowBase = String(row.base_sha ?? "").toLowerCase();
     if (rowBase !== wantBase && !rowBase.startsWith(wantBase) && !wantBase.startsWith(rowBase)) continue; let refs: any[] = []; let checks: any = {};
     try { refs = JSON.parse(row.refs_json ?? "[]"); } catch { refs = []; }
@@ -2132,7 +2145,7 @@ async function settleTaskAfterSubmission(env: Env, project: string, taskId: stri
   ).bind(project, taskId).first<any>().catch(() => ({ n: 0 })); const reportRow = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM submissions
       WHERE project = ? AND task_id = ? AND kind = 'report' AND state != 'archived'
-        AND (review_state IS NULL OR review_state IN ('pending','rejected'))`
+        AND (review_state IS NULL OR review_state IN ('pending','rejected','needs_rework'))`
   ).bind(project, taskId).first<any>().catch(() => ({ n: 0 })); const pending = Number(pendingRow?.n ?? 0); const pendingReview = Number(reviewRow?.n ?? 0);
   const unapproved = Number(reportRow?.n ?? 0);
   if (t.state === "done") return { ok: true, task_id: taskId, state: "done", pending_submissions: 0, pending_review: pendingReview, already: true };
@@ -2225,13 +2238,21 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
                 next_directive: auto.next_directive ?? continueDirective(auto.next_task ?? null, project, auto.next_error ?? null), claim_id: auto.claim_id ?? null,
                 claim_expires_at: auto.claim_expires_at ?? null, next_error: auto.next_error ?? null, next_source: auto.next_source ?? null,
                 next: submissionNext(project, sid, taskId, "delivered") }); }
-async function dispatchIssueToTask(env: Env, project: string, issueId: string, opts: { to: string | null; sender: string; taskId?: string; title?: string; body?: string;
+async function dispatchIssueToTask(env: Env, project: string, issueId: string, opts: { to: string | null; sender: string; title?: string; body?: string;
           enforceAgentLimit?: boolean },): Promise<{ ok: true; task_id: string; task: any }
         | { ok: false; status: number; error: string; detail?: any }> { const row = await env.DB.prepare("SELECT * FROM issues WHERE project = ? AND issue_id = ?").bind(project, issueId).first<any>();
   if (!row) return { ok: false, status: 404, error: "issue_not_found" };
   if (row.status !== "open") return { ok: false, status: 409, error: "issue_not_open" };
-  if (row.task_id) return { ok: false, status: 409, error: "issue_already_dispatched" }; const now = Date.now(); const taskId = String(opts.taskId ?? "").trim() ||
-    `T-${issueId.replace(/[^A-Za-z0-9._:-]/g, "").slice(0, 24)}-${now.toString(36).toUpperCase()}-${crypto.randomUUID().slice(0, 4)}`;
+  if (row.task_id) return { ok: false, status: 409, error: "issue_already_dispatched" };
+  // Issue 派单也必须走 DO 原子发号，不能再用时间戳/读台账自行拼任务号。
+  const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
+  let taskId = "";
+  try { const ar = await stub.fetch(new Request("https://do/tasks/allocate-id", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project, sender: opts.sender, id_prefix: "T-" }), })); const ad: any = await ar.json().catch(() => ({}));
+    if (!ar.ok || !ad?.task_id) return { ok: false, status: 503, error: "task_id_allocation_failed", detail: ad };
+    taskId = String(ad.task_id);
+  } catch (e: any) { console.warn("issue task id allocation failed", issueId, e?.message ?? e); return { ok: false, status: 503, error: "task_id_allocation_failed" }; }
+  const now = Date.now();
   if (!/^[a-zA-Z0-9._:-]{1,64}$/.test(taskId))
     return { ok: false, status: 422, error: "bad_task_id" }; const claim = await env.DB.prepare(
     `UPDATE issues SET task_id = ?, updated_at = ?
@@ -2240,10 +2261,10 @@ async function dispatchIssueToTask(env: Env, project: string, issueId: string, o
   if (claim.meta.changes === 0)
     return { ok: false, status: 409, error: "issue_already_dispatched" }; const title = String(opts.title ?? row.title).trim() || row.title;
   const body = String(opts.body ?? row.body ?? ""); const quota = await projectQuota(env, project);
-  const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)); let dr: Response;
+  let dr: Response;
   try { dr = await stub.fetch(new Request("https://do/tasks/create", { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ task_id: taskId, title, body, to: opts.to, issue_id: issueId, project, sender: opts.sender, max_per_min: quota.maxMsgsPerMin,
-                             enforce_agent_limit: opts.enforceAgentLimit === true }), })); } catch (e) { await env.DB.prepare("UPDATE issues SET task_id = NULL, updated_at = ? WHERE project = ? AND issue_id = ? AND task_id = ?"
+      body: JSON.stringify({ task_id: taskId, task_id_allocated: true, title, body, to: opts.to, issue_id: issueId, project, sender: opts.sender, max_per_min: quota.maxMsgsPerMin,
+                             allow_duplicate: true, enforce_agent_limit: opts.enforceAgentLimit === true }), })); } catch (e) { await env.DB.prepare("UPDATE issues SET task_id = NULL, updated_at = ? WHERE project = ? AND issue_id = ? AND task_id = ?"
     ).bind(Date.now(), project, issueId, taskId).run().catch(() => {}); console.warn("issue dispatch failed", issueId, e); return { ok: false, status: 503, error: "task_dispatch_failed" }; }
   const d: any = await dr.json().catch(() => ({}));
   if (!dr.ok) { await env.DB.prepare("UPDATE issues SET task_id = NULL, updated_at = ? WHERE project = ? AND issue_id = ? AND task_id = ?").bind(Date.now(), project, issueId, taskId).run().catch(() => {});
@@ -2252,11 +2273,15 @@ async function dispatchIssueToTask(env: Env, project: string, issueId: string, o
 async function takeIssue(req: Request, env: Env, project: string, agentId: string, issueId: string, requireReporter = true) { const row = await env.DB.prepare("SELECT issue_id, reporter, status, task_id FROM issues WHERE project = ? AND issue_id = ?"
   ).bind(project, issueId).first<any>();
   if (!row) return err(404, "issue_not_found");
-  if (requireReporter && row.reporter !== agentId) return err(403, "not_issue_reporter"); const b: any = await req.json().catch(() => ({}));
-  const out = await dispatchIssueToTask(env, project, issueId, { to: agentId, sender: agentId, taskId: String(b.task_id ?? "").trim() || undefined,
-    enforceAgentLimit: true, });
+  if (requireReporter && row.reporter !== agentId) return err(403, "not_issue_reporter");
+  const out = await dispatchIssueToTask(env, project, issueId, { to: agentId, sender: agentId, enforceAgentLimit: true, });
   if (!out.ok) return out.detail ? json(out.detail, out.status) : err(out.status, out.error);
   return json({ ok: true, issue_id: issueId, status: "open", task_id: out.task_id, assigned_to: agentId, task_link: out.task }); }
+function selfTaskBriefMissing(body: string): string[] { const text = String(body ?? "").trim(); const missing: string[] = [];
+  if (text.length < 80) missing.push("body_too_short");
+  if (!/(https?:\/\/|git@|ssh:\/\/)/i.test(text)) missing.push("repo_url");
+  if (!/(交付|产物|report|receipt|patch|diff|zip|文档|代码)/i.test(text)) missing.push("delivery_shape");
+  return missing; }
 async function createIssue(req: Request, env: Env, project: string, agentId: string) { const b: any = await req.json().catch(() => ({}));
   const title = String(b.title ?? "").trim(); const body = String(b.body ?? "").trim();
   if (!title) return err(422, "title_required");
@@ -2276,8 +2301,10 @@ async function createIssue(req: Request, env: Env, project: string, agentId: str
                          reporter, created_at, updated_at)
      VALUES (?,?,?,?, 'open', ?, ?, ?, ?, ?)`
   ).bind(project, issueId, title, body, priority, labels, agentId, now, now).run(); let selfTask: any = null;
-  if (selfAssign) { const out = await dispatchIssueToTask(env, project, issueId, { to: agentId, sender: agentId }); selfTask = out.ok
-      ? { ok: true, task_id: out.task_id, task_link: out.task } : { ok: false, status: out.status, error: out.error }; }
+  if (selfAssign) { const missing = selfTaskBriefMissing(body); if (missing.length) selfTask = { ok: false, status: 422, error: "self_task_brief_incomplete", missing,
+        hint: "自派单正文至少 80 字，并包含仓库地址（http/git/ssh）和交付形态（REPORT/RECEIPT/patch/zip/文档等）；Issue 已保留为 open，可补正文后用 /take 重试。" };
+    else { const out = await dispatchIssueToTask(env, project, issueId, { to: agentId, sender: agentId }); selfTask = out.ok
+      ? { ok: true, task_id: out.task_id, task_link: out.task } : { ok: false, status: out.status, error: out.error }; } }
   let seq: number | null = null;
   try { const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)); const r = await stub.fetch(new Request("https://do/publish", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project, sender: agentId, topic: "issue", kind: "issue",

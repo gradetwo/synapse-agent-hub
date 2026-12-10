@@ -152,6 +152,10 @@ POST /admin/p/{project}/tasks/hold            # 单条/批量 Hold 或解除，b
 - `POST /admin/p/{project}/tasks` 的 `task_id` 可省略；用 `id_prefix`（默认 `T-`）让服务端分配，响应回 `task_id`、`task_id_allocated=true`、`id_prefix`。
 - `POST /admin/p/{project}/tasks/allocate-id` 可预取号，body `{id_prefix?}`；返回 `{task_id, seq, prefix}`。预取不回收，能接受跳号再用。
 - 发号在项目 Durable Object 内串行：首次按现存同前缀最大数字尾号播种，之后只增不减；候选号已存在则跳过。100 个并发建单不会撞号，也不会回退。
+- Issue 派单（管理员 `/issues/{id}/dispatch`、节点 `/issues/{id}/take`、Issue 自派）同样先调 `tasks/allocate-id`，再绑定 `issue.task_id`，不再用 `T-<issue>-<时间戳>` 自行拼号。
+- 建单 `body` 必填且必须非空，缺失返回 `422 body_required`；`open/blocked` 任务可用 `POST /x/admin/p/{project}/tasks/update`（或 `tasks/update-body`）补正文，`claimed/done/released` 返回 `409 task_not_editable`。
+- 解除 Hold 用 `POST /x/admin/p/{project}/tasks/unhold`（等价 `tasks/hold` + `hold:false`）；不要用 `tasks/release`，那是节点释放任务、不是解除 Hold。
+- 收件箱会按任务当前状态丢弃过期 `task`/`queued`/`reassigned` 消息：任务已 done/blocked/released/failed，或 queued 消息对应任务已认领/Hold/改派时，不再投递，避免 done 后仍收到 `notified_expired_retry`。
 - 兼容旧脚本的显式 `task_id` 仍可用，但只作为迁移逃生口；新客户端/SDK/hubctl/管理台已改成不拼号。
 
 列表响应在 Task 基础上补：

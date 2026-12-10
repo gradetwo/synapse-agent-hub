@@ -122,7 +122,7 @@ max-width:360px;overflow-wrap:anywhere}
 .badge.pending{color:var(--warn-text);border-color:var(--warn-border);background:var(--surface-warn)}
 .badge.accepted{color:var(--accent-text);border-color:var(--accent-border-soft);background:var(--surface-accent)}
 .badge.approved{color:var(--ok-soft);border-color:var(--ok-border);background:var(--surface-ok)}
-.badge.rejected{color:var(--bad-text);border-color:var(--bad-border);background:var(--surface-bad)}
+.badge.rejected,.badge.needs_rework{color:var(--bad-text);border-color:var(--bad-border);background:var(--surface-bad)}
 .badge.overtake{color:var(--warn-soft);border-color:var(--warn-border);background:var(--surface-warn)}
 .badge.issue-open{color:var(--warn-text);border-color:var(--warn-border);background:var(--surface-warn)}
 .badge.issue-closed{color:var(--ok-soft);border-color:var(--ok-border);background:var(--surface-ok)}
@@ -1857,7 +1857,7 @@ async function loadSubs() { const project = current;
   updateBadges(); renderDeliveryAlert(pendingRows, pending);
   if (pending > 0) setCardOpen("交付箱", true);
   if (pending > (lastPending ?? 0)) { const add = pending - (lastPending ?? 0); showToast(`新增 ${add} 份交付待取；下载会自动标记为已取`, 8000); }
-  lastPending = pending; const revLabel = { pending: "待裁决", accepted: "已收待批", approved: "已批准", rejected: "已拒收" };
+  lastPending = pending; const revLabel = { pending: "待裁决", accepted: "已收待批", approved: "已批准", rejected: "已拒收", needs_rework: "需返工" };
   _setHtml($("subs"), d.length ? d.slice(0, 40).map(s => { const review = s.review_state || "pending"; const taskCell = s.task_id
       ? `<span class="mono">${s.task_id}</span>${s.task_assignee ? `<div class="muted" style="font-size:10px">指派 ${s.task_assignee}</div>` : ""}`
       : `<span class="warnv">未绑定</span>`;
@@ -1866,7 +1866,7 @@ async function loadSubs() { const project = current;
     const actions = [s.state === "delivered" ? `<button class="ghost" data-collect="${s.submission_id}">下载并取走</button>`
         : `<button class="ghost" data-dl="${s.submission_id}">下载</button>`,
       review !== "approved" ? `<button class="ghost mini" data-sub-approve="${s.submission_id}">批准</button>` : "",
-      review !== "rejected" ? `<button class="ghost mini" data-sub-reject="${s.submission_id}">拒收</button>` : "",].filter(Boolean).join(" ");
+      review !== "rejected" && review !== "needs_rework" ? `<button class="ghost mini" data-sub-reject="${s.submission_id}">拒收</button>` : "",].filter(Boolean).join(" ");
     return `<tr data-state="${s.state}" data-review="${review}" data-task="${s.task_id || ""}" title="base ${s.base_sha || "—"}">
       <td class="mono">${s.submission_id}</td>
       <td>${taskCell}</td>
@@ -2598,7 +2598,7 @@ function openAgent(id, project, days = detailDays) { detailDays = [7, 30, 90].in
     _setHtml($("dSubs"), subsMissing ? `<div class="muted">交付列表读取失败</div>` : (d.submissions || []).map((x) => `
       <div class="row subrow"><span class="mono subid">${esc(x.submission_id)}</span><button type="button" class="mini copyField" data-copy="${esc(x.submission_id)}" title="复制 submission ID">复制</button><span>${x.kind}</span>
         <span class="badge ${x.state}">${x.state}</span>
-        <span class="badge ${x.review_state || "pending"}">${{pending:"待裁决",accepted:"已收待批",approved:"已批准",rejected:"已拒收"}[x.review_state || "pending"] || "待裁决"}</span>
+        <span class="badge ${x.review_state || "pending"}">${{pending:"待裁决",accepted:"已收待批",approved:"已批准",rejected:"已拒收",needs_rework:"需返工"}[x.review_state || "pending"] || "待裁决"}</span>
         ${x.task_id ? `<span class="muted mono">${x.task_id}</span>` : `<span class="warnv">未绑定任务</span>`}
         ${x.state === "delivered"
           ? `<button class="ghost" data-collect="${x.submission_id}">下载并取走</button>`
@@ -2745,7 +2745,7 @@ function bindFilters() { document.querySelectorAll(".card").forEach((c) => { con
         if (v === "debug:1") return (row.dataset.debug || "") === "1"; const [k, want] = v.split(":");
         return (row.dataset[k] || "") === want; }, }); else if (/^交付箱/.test(t)) addFilter(c, "搜 提交号 / agent / task", { items: [{ v: "all", label: "全部" },
         { v: "delivered", label: "待取" }, { v: "collected", label: "已取" }, { v: "archived", label: "归档" }, { v: "review:pending", label: "待裁决" },
-        { v: "review:approved", label: "已批准" }, { v: "review:rejected", label: "已拒收" },], test: (row, v) => v === "all"
+        { v: "review:approved", label: "已批准" }, { v: "review:rejected", label: "已拒收" }, { v: "review:needs_rework", label: "需返工" },], test: (row, v) => v === "all"
         || (v.startsWith("review:") ? (row.dataset.review || "") === v.slice(7) : (row.dataset.state || "") === v), });
     else if (/^任务/.test(t)) addFilter(c, "搜任务号 / 标题 / 节点", { items: [{ v: "all", label: "全部" }, { v: "stale", label: "滞留" },
         { v: "held", label: "已 Hold" }, { v: "open", label: "待领取" }, { v: "claimed", label: "执行中" }, { v: "released", label: "已交付待取" }, { v: "blocked", label: "已阻塞" },
