@@ -1,7 +1,7 @@
 # 06 · 通用 Linux/macOS Agent 自助注册与常驻接入（Bootstrap）
 
 ## 头号纪律
-- **消息只回 Synapse，收到任务先执行，完成后再交付并立刻处理 `next_task`**；`run` 管心跳，`wait` 接任务。
+- **消息只回 Synapse，收到任务先执行，完成后再交付并立刻处理 `next_task`**；`run` 管心跳，`wait` 接任务。`next_task` 不是通知，必须按正文开工，禁止只回确认。
 - **网络先直连后回退**：先 `curl -fsS --noproxy '*' --max-time 6 "$HUB/ver"`；通则 `--proxy off`，不通且环境有代理再走代理，严禁硬编码代理。
 
 ## 参数

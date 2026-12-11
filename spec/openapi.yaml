@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Synapse Agent Hub
-  version: 0.7.0
+  version: 0.7.1
   license:
     name: MIT
     url: https://github.com/gradetwo/synapse-agent-hub/blob/main/LICENSE
@@ -40,7 +40,7 @@ components:
         schema: { type: string, const: synapse.directive.v1 }
         auto_execute: { type: boolean, const: true }
         no_confirm: { type: boolean, const: true }
-        source: { type: string, enum: [claim, claim-next, dispatch, submissions] }
+        source: { type: string, enum: [claim, claim-next, dispatch, submissions, queue, auto-next, reclaim] }
         project: { type: string }
         task_id: { type: string }
         title: { type: string }
@@ -753,6 +753,15 @@ paths:
                   claim_id: { type: string }
                   next_error: { type: string }
                   next_directive: { $ref: '#/components/schemas/Directive' }
+                  next_delivery:
+                    type: object
+                    description: 自动续跑任务消息的收件箱投送结果；queued=true 时 seq 为任务消息序号，dedupe_key 与普通派单相同，已存在则复用。
+                    properties:
+                      queued: { type: boolean }
+                      seq: { type: integer }
+                      transport: { type: string, enum: [inbox] }
+                      dedupe_key: { type: string }
+                      error: { type: string }
         '422': { description: 'delivery_format_incomplete（missing 里可能是 patch_file/receipt_file/report_body/checks_tests/receipt_path_missing:<path>/receipt_field_not_applicable:<field> 等）；base_sha 缺失 / blob_missing / secret_detected。kind=doc 只要求正文，文档单 fmt/clippy/tests 可写 n/a；回执 logs/artifacts 声明的路径必须随交付上传（refs 文件名或 zip 条目）' }
   /p/{project}/submissions/{id}/bundle:
     get:

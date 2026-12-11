@@ -626,3 +626,30 @@ claim 后回收、`requeue` 退回公共池、`release(open)` 等路径把可领
   DO 内 `taskIdGate` 串行“读下限→查占用→写回”，首次按同前缀现存最大数字尾号播种，
   之后只增不减；显式 ID 建单也会把对应前缀下限抬高。`allocate-id` 只提供预取，
   预取不回收、可接受跳号。客户端、管理台、Python/TS SDK、`hubctl` 均不再本地拼号。
+
+### 11.19 auto-next 已认领但未投递造成的假忙（2026-12-11 追加）
+
+`dou-win-134` 在 2026-12-11T02:05:23.995Z 交付上一件后，服务端在同一毫秒完成
+`task.dispatched` + `task.claimed`，把 `T-AUDIT-20261211-065` 写进节点 active；
+控制台显示 `surface.state=busy`、`surface.queue=1`、`work.phase=T-AUDIT-20261211-065`，
+但界面没有任务正文，模型只回了一声“收到”便停住。
+
+根因是 auto-next 只把 `next_task` 写进本地 `active_task.json`，没有把任务消息投进窗口；
+`SurfacePump` 又因 `active.is_some()` 跳过了同任务号的 work item，队列里的提示永远不投递。
+
+0.7.0 起三层一起收口：
+
+- **服务端补投递**：`claimNextOutcome()` 领到下一件后调用 `announceAutoNextTask()`，
+  以 `task-dispatch:<task_id>:<dispatch_count>` 为 dedupe key 追加
+  `topic=task, kind=task, work_item=true` 消息，带 `directive` 与强制开工提示词；
+  若队列提升已写同 key 消息则复用原 `seq`，不重复 append。响应补
+  `next_delivery={queued,seq,transport:"inbox",dedupe_key}`。
+- **提示词补约束**：`continueDirective()` 生成完整任务正文、claim、lease、交付/阻塞调用模板；
+  `next_task` 明确为“待执行任务，不是通知”，只回复“收到/已领/马上开始”或以中间汇报结束
+  视为执行失败。
+- **客户端补投送**：`active_task.json` 增加 `prompt_delivered`/`prompt_seq`；
+  `SurfacePump` 允许同一 active task 且提示未投递的 work item 通过，投递后标记
+  `prompt_delivered=true`，后续同任务消息 ACK 后丢弃，既补投旧卡单又不重复粘贴。
+
+未解决边界：这次没有改变“服务端先 claim、客户端后投递”的时序；若窗口本身投递失败，
+仍会停留在 claimed/busy，需要现有 WAL/重试或管理侧 release 兜底。

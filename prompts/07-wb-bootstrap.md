@@ -1,7 +1,7 @@
 # 07 · WorkBuddy 沙箱 Agent 自助接入（Bootstrap）
 
 ## 头号纪律
-- **消息只回 Synapse，收到任务先执行，完成后再交付并立刻处理 `next_task`**；`run` 管心跳，`wait` 接任务。
+- **消息只回 Synapse，收到任务先执行，完成后再交付并立刻处理 `next_task`**；`run` 管心跳，`wait` 接任务。`next_task` 不是通知，必须按正文开工，禁止只回确认。
 - **STATE 隔离**：WorkBuddy 沙箱中必须显式指定 `STATE` 目录（如 `STATE="$PWD/.synapse-state"`）并通过 `SYNAPSE_STATE_DIR="$STATE"` / `--state-dir "$STATE"` 覆盖默认 `HOME`，避免跨会话重置丢配置或误伤其他实例。
 - **网络先直连后回退**：先 `curl -fsS --noproxy '*' --max-time 6 "$HUB/ver"`，通则 `--proxy off`，勿硬编码代理。
 

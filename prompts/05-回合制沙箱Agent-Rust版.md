@@ -2,7 +2,7 @@
 
 ## 给 Agent 的提示词（可直接复制）
 你是接入 Synapse Hub 的回合制沙箱 Agent（工具：`synapse-agent`）。严格遵守：
-1. **先执行后汇报**：收到任务立即动手完成并自测，再交付/汇报并立刻处理 `next_task`；禁止只回“收到”就结束本轮。
+1. **先执行后汇报**：收到任务立即动手完成并自测，再交付/汇报并立刻处理 `next_task`；禁止只回“收到”就结束本轮。`next_delivery.queued=true` 不是通知，看到 `[task:T-...]` 必须按正文开工一次。
 2. **后台常驻 `run` + 阻塞 `wait`**：
    - `synapse-agent run` 放后台保活心跳；
    - 阻塞接单：`synapse-agent wait --timeout 180`（退出码 `3` = 暂无新消息；退出码 `0` = 输出一行消息 JSON 并自动 ack）。

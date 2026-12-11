@@ -1,6 +1,6 @@
 {
   "name": "@synapse/agent",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Synapse Agent Hub SDK (TypeScript)",
   "license": "MIT",
   "type": "module",

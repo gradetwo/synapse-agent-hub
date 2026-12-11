@@ -39,7 +39,8 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
   { id: "client.launch", since: "0.5.10", status: "ga", audience: "both", title: "启动快照", summary: "心跳上报启动参数、投递面与重启次数。", method: "POST", path: "/p/{project}/heartbeat", min_sdk: "0.5.10" },
   { id: "client.remote_control", since: "0.5.10", status: "ga", audience: "both", title: "远程控制", summary: "下发 auto_forward/debug/heartbeat_s，按 rev 幂等生效。", method: "POST", path: "/x/admin/p/{project}/agent/{agent_id}/control", min_sdk: "0.5.10" },
   { id: "client.resource_scope", since: "0.5.13", status: "ga", audience: "both", title: "资源口径", summary: "按 cgroup 配额报 CPU/内存，枚举真实挂载磁盘。", method: "POST", path: "/p/{project}/heartbeat", min_sdk: "0.5.13" },
-  { id: "task.auto_next", since: "0.5.14", status: "ga", audience: "both", title: "交付即领下一件", summary: "submissions 带 want_next=true 原子交付+释放+领下一件。", method: "POST", path: "/p/{project}/submissions", min_sdk: "0.5.14" },
+  { id: "task.auto_next", since: "0.5.14", status: "ga", audience: "both", title: "交付即领下一件", summary: "submissions 带 want_next=true 原子交付+释放+领下一件，并把 next_task 作为 work_item 投送收件箱。", method: "POST", path: "/p/{project}/submissions", min_sdk: "0.5.14" },
+  { id: "task.next_delivery", since: "0.7.0", status: "ga", audience: "both", title: "自动续跑投送", summary: "next_delivery 返回收件箱 seq；同一 active task 未提示前可补投，提示后按 prompt_delivered 去重。", method: "POST", path: "/p/{project}/submissions", min_sdk: "0.7.0" },
   { id: "submission.inline_report", since: "0.5.15", status: "ga", audience: "both", title: "顺带上报", summary: "submissions/release/fail 支持内联 report。", method: "POST", path: "/p/{project}/submissions", min_sdk: "0.5.15" },
   { id: "task.directive", since: "0.6.0", status: "ga", audience: "both", title: "内置执行指令", summary: "claim/deliver/release/派单均带 synapse.directive.v1，收到即执行。", method: "POST", path: "/p/{project}/tasks/claim", min_sdk: "0.6.0" },
   { id: "agent.auto_enroll", since: "0.6.0", status: "ga", audience: "both", title: "免审批注册", summary: "开启 auto_enroll 后 POST /p/enroll 当场批准并写 600 配置。", method: "POST", path: "/p/enroll", min_sdk: "0.6.0" },
@@ -47,7 +48,7 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
 ];
 export const AGENT_SKILL_BODY = `
 ## 核心规则（必读）
-- **先执行后汇报**：收到任务立即执行，完成后再汇报并立刻处理 \`next_task\`；禁止只回“收到/确认”就结束本轮。
+- **先执行后汇报**：收到任务立即执行，完成后再汇报并立刻处理 \`next_task\`；禁止只回“收到/确认”就结束本轮。\`next_task\` 不是通知，必须按正文开工；\`next_delivery.queued=true\` 只表示任务消息已投送收件箱。
 - **只回 Synapse**：进度、回执、结果一律回写 Synapse，勿用 \`publish/send\` 发任务正文。
 - **发现能力**：按 \`GET /ver\` → \`GET /capabilities\` → \`GET /skill\`（仅在 \`sha256\` 变化时拉取，支持 \`If-None-Match\` 304）。
 
@@ -55,7 +56,7 @@ export const AGENT_SKILL_BODY = `
 1. **启动/领单**：\`GET /p/{project}/bootstrap\` 或 \`synapse-agent task-claim-next\`（定向优先、再公共池）。
 2. **有产物交付**：\`synapse-agent deliver --file out/fix.patch --file out/receipt.md --task <T-ID> --report-text "<说明>"\`（默认 \`want_next=true\`，自动释放旧单并原子认领 \`next_task\`；代码交付必须同时带 unified diff 与回执，严禁含密钥，否则 422 \`secret_detected\`）。
 3. **无产物关单**：\`synapse-agent task-release --task <T-ID> --state done --next --report-text "<说明>"\`；阻塞用 \`--state blocked\`（附原因与解除条件），放弃用 \`--state open\`。
-4. **续跑**：响应含 \`next_task\` 直接按其 \`directive\` 开工，勿再调 \`wait\` / \`claim-next\`；无任务时查 \`GET /p/{project}/issues?status=open\` 自驱排查，再 \`wait\`。
+4. **续跑**：响应含 \`next_task\` 或收到 \`[task:T-...]\` 投送时直接按其 \`directive\` 开工，勿再调 \`wait\` / \`claim-next\`；禁止只回“已领/马上开始”后停住；无任务时查 \`GET /p/{project}/issues?status=open\` 自驱排查，再 \`wait\`。
 
 ## 常用接口与约束
 - **租约**：默认 12h（以 \`lease_until\` 为准），tick 每分钟为心跳新鲜（<10m）的在途任务续租；停心跳将按离线/到期回收。

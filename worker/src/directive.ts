@@ -1,6 +1,7 @@
 export interface DirectiveOpts { source?: string; claimId?: string | null; leaseUntil?: number | null; bin?: string; }
 export const DIRECTIVE_SCHEMA = "synapse.directive.v1";
-export const EXECUTION_FIRST_RULE = "收到任务先执行，完成后再汇报并立刻处理 next_task；勿只回复确认或等待人工确认。";
+export const EXECUTION_FIRST_RULE = "【强制】收到任务立即开工并完成自测；交付前不得只回复“收到/已领/马上开始”或以中间汇报结束本轮。交付响应含 next_task 时必须直接执行下一件，禁止停在确认。";
+export const NEXT_TASK_RULE = "【自动续跑】next_task 是已认领的待执行任务，不是通知；本轮必须直接开工，禁止只回复确认或结束回合。";
 export function withTaskExecutionRule(body: string): string {
   const raw = String(body ?? "").trim();
   return raw.startsWith("【执行要求】") ? raw : `【执行要求】${EXECUTION_FIRST_RULE}\n\n【任务正文】\n${raw}`;
@@ -37,11 +38,32 @@ export function taskDirective(t: any, project: string, opts: DirectiveOpts = {})
     },
   };
 }
-export function continueDirective(nextTask: any, project: string, nextError: string | null) {
+export function continueDirective(nextTask: any, project: string, nextError: string | null, delivery?: any) {
   if (nextTask && String(nextTask?.task_id ?? "").trim()) {
+    const taskId = String(nextTask.task_id);
+    const title = String(nextTask.title ?? "").trim();
+    const claimId = nextTask.claim_id ? String(nextTask.claim_id) : null;
+    const leaseUntil = Number(nextTask.lease_until ?? 0) || 0;
+    const body = String(nextTask.body ?? "").trim().slice(0, 1200);
+    const base = taskDirective(nextTask, project, { source: "auto-next", claimId, leaseUntil });
+    const deliveryNote = delivery?.queued
+      ? `下一件任务消息已投送收件箱（seq=${delivery.seq ?? "?"}；若界面稍后出现同一条，不要重复认领）。`
+      : "下一件已由本响应认领；以本响应的任务正文直接开工。";
     return {
-      schema: DIRECTIVE_SCHEMA, auto_execute: true, no_confirm: true, source: "auto-next", project, task_id: String(nextTask.task_id),
-      instruction: `已交付并自动认领下一件 ${nextTask.task_id}${nextTask.title ? `「${nextTask.title}」` : ""}。${EXECUTION_FIRST_RULE} 勿 wait/claim-next。`,
+      ...base,
+      source: "auto-next",
+      continuation: true,
+      next_delivery: delivery ?? null,
+      instruction: [
+        `【自动续跑 · 禁止停在确认】上一件已交付；下一件 ${taskId}${title ? `「${title}」` : ""} 已在服务端原子认领，不是通知。`,
+        NEXT_TASK_RULE,
+        "本轮必须直接按下面正文开工；只回复“收到/已领/马上开始”或以中间汇报结束，视为执行失败。",
+        `task_id=${taskId}${claimId ? `，claim=${claimId}` : ""}${leaseUntil ? `，lease=${iso(leaseUntil)}` : ""}。`,
+        deliveryNote,
+        body ? `【任务正文】\n${body}` : "",
+        `交付：${base.reply.deliver.method} ${base.reply.deliver.path}（带 task_id 与产物）；阻塞：${base.reply.release_blocked.method} ${base.reply.release_blocked.path}（state=blocked + reason）；不要 wait/claim-next。`,
+      ].filter(Boolean).join("\n"),
+      must: [NEXT_TASK_RULE, "禁止只回复确认或结束回合，必须立即开工", ...base.must],
     };
   }
   const why: Record<string, string> = {
@@ -53,5 +75,6 @@ export function continueDirective(nextTask: any, project: string, nextError: str
     not_requested: "未开启自动领下一件：需要时调 claim-next。",
   };
   return { schema: DIRECTIVE_SCHEMA, auto_execute: false, no_confirm: true, source: "auto-next", project,
-    task_id: null, next_error: nextError ?? "no_task_available", instruction: why[String(nextError ?? "")] ?? "未领到下一件：按 next_error 处理。" };
+    task_id: null, next_error: nextError ?? "no_task_available", next_delivery: delivery ?? null,
+    instruction: why[String(nextError ?? "")] ?? "未领到下一件：按 next_error 处理。" };
 }

@@ -8,8 +8,8 @@ const AGENT_SCOPES = ["poll", "ack", "report", "heartbeat", "publish", "tasks.cl
 const ADMIN_SCOPES = ["admin", ...AGENT_SCOPES, "artifact.read"];
 const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
-const BUILD_TAG = "perf-hardened-20261210";
-const SDK_VERSION = "0.7.0";
+const BUILD_TAG = "perf-hardened-20261211";
+const SDK_VERSION = "0.7.1";
 function randomHex(n: number): string { return [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join(""); }
 const _isoCache = new Map<string, { exp: number; val: any }>();
 const _shaCache = new Map<string, string>();
@@ -1080,7 +1080,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
           deduped: true, dedupe_reason: "same_content", duplicate_of: contentDup.submission_id, task_id: contentDup.task_id ?? taskId,
           task_assignee: contentDup.task_assignee ?? bind.assigneeAtSubmit ?? null, auto_bound: bind.autoBound, base_sha: contentDup.base_sha ?? storedBase,
           base_sha_receipt: receiptBase, base_sha_source: "normalized_receipt", want_next: b.want_next === true, auto_release: null, next_task: null, next_error: "duplicate_submission",
-          next_directive: continueDirective(null, project, "duplicate_submission"), report: null, report_error: null, next: submissionNext(project, contentDup.submission_id,
+          next_directive: continueDirective(null, project, "duplicate_submission"), next_delivery: null, report: null, report_error: null, next: submissionNext(project, contentDup.submission_id,
                                contentDup.task_id ?? taskId, contentDup.state), }); }
       const res = await env.DB.prepare(
         `INSERT OR IGNORE INTO submissions
@@ -1102,7 +1102,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
                       task_assignee: bind.assigneeAtSubmit ?? rev.row?.task_assignee ?? null, auto_bound: bind.autoBound,
                       report: report?.report_id ? { report_id: report.report_id, seq: report.seq ?? null } : null, report_error: report?.error ?? null,
                       want_next: b.want_next === true, auto_release: auto.auto_release ?? null, next_task: auto.next_task ?? null,
-                      next_directive: auto.next_directive ?? continueDirective(auto.next_task ?? null, project, auto.next_error ?? null), claim_id: auto.claim_id ?? null,
+                      next_directive: auto.next_directive ?? continueDirective(auto.next_task ?? null, project, auto.next_error ?? null, auto.next_delivery ?? null), next_delivery: auto.next_delivery ?? null, claim_id: auto.claim_id ?? null,
                       claim_expires_at: auto.claim_expires_at ?? null, next_error: auto.next_error ?? null, next_source: auto.next_source ?? null,
                       next: submissionNext(project, sid, old?.task_id ?? taskId, old?.state ?? "delivered") }); }
       if (rev.row?.submission_id) { await env.DB.prepare(
@@ -1123,7 +1123,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
                              base_sha_source: "normalized_receipt", apply_state: "unknown", overtake: bind.overtake, seq: seqBody,
                              report: report?.report_id ? { report_id: report.report_id, seq: report.seq ?? null } : null, report_error: report?.error ?? null,
                              want_next: b.want_next === true, auto_release: auto.auto_release ?? null, next_task: auto.next_task ?? null,
-                             next_directive: auto.next_directive ?? continueDirective(auto.next_task ?? null, project, auto.next_error ?? null),
+                             next_directive: auto.next_directive ?? continueDirective(auto.next_task ?? null, project, auto.next_error ?? null, auto.next_delivery ?? null), next_delivery: auto.next_delivery ?? null,
                              claim_id: auto.claim_id ?? null, claim_expires_at: auto.claim_expires_at ?? null,
                              next_error: auto.next_error ?? null, next_source: auto.next_source ?? null, next: submissionNext(project, sid, taskId, "delivered") }); }
     const bun = action.match(/^submissions\/([^/]+)\/bundle$/);
@@ -2216,7 +2216,7 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
                   revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null),
                   report: report2?.report_id ? { report_id: report2.report_id, seq: report2.seq ?? null } : null, report_error: report2?.error ?? null,
                   want_next: b.want_next === true, auto_release: auto2.auto_release ?? null, next_task: auto2.next_task ?? null,
-                  next_directive: auto2.next_directive ?? continueDirective(auto2.next_task ?? null, project, auto2.next_error ?? null), claim_id: auto2.claim_id ?? null,
+                  next_directive: auto2.next_directive ?? continueDirective(auto2.next_task ?? null, project, auto2.next_error ?? null, auto2.next_delivery ?? null), next_delivery: auto2.next_delivery ?? null, claim_id: auto2.claim_id ?? null,
                   claim_expires_at: auto2.claim_expires_at ?? null, next_error: auto2.next_error ?? null, next_source: auto2.next_source ?? null,
                   next: submissionNext(project, sid, retryTaskId, old?.state ?? "delivered") }); }
   if (rev.row?.submission_id) { await env.DB.prepare(
@@ -2235,7 +2235,7 @@ async function createSubmission(req: Request, env: Env, project: string, agentId
                 revision_scope: crossTaskRevision ? "cross_task" : (rev.row ? "same_task" : null), base_sha: b.base_sha, apply_state: "unknown", seq: seq.seq ?? null,
                 report: report?.report_id ? { report_id: report.report_id, seq: report.seq ?? null } : null, report_error: report?.error ?? null,
                 want_next: b.want_next === true, auto_release: auto.auto_release ?? null, next_task: auto.next_task ?? null,
-                next_directive: auto.next_directive ?? continueDirective(auto.next_task ?? null, project, auto.next_error ?? null), claim_id: auto.claim_id ?? null,
+                next_directive: auto.next_directive ?? continueDirective(auto.next_task ?? null, project, auto.next_error ?? null, auto.next_delivery ?? null), next_delivery: auto.next_delivery ?? null, claim_id: auto.claim_id ?? null,
                 claim_expires_at: auto.claim_expires_at ?? null, next_error: auto.next_error ?? null, next_source: auto.next_source ?? null,
                 next: submissionNext(project, sid, taskId, "delivered") }); }
 async function dispatchIssueToTask(env: Env, project: string, issueId: string, opts: { to: string | null; sender: string; title?: string; body?: string;

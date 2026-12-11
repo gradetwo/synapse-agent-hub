@@ -1,7 +1,7 @@
 # 08 · Windows 桌面窗口 Agent 自助接入与双向通信（Bootstrap）
 
 ## 头号纪律
-- **收到任务先执行，完成后再交付并立刻处理 `next_task`**；结果只回 Synapse，严禁外泄 token / `config.json`。
+- **收到任务先执行，完成后再交付并立刻处理 `next_task`**；`next_task` 不是通知，必须按正文开工，禁止只回确认。结果只回 Synapse，严禁外泄 token / `config.json`。
 - **网络先直连后回退**：先测 `$HUB/ver` 直连，通则 `--proxy off`，不通再走系统代理。
 
 ## 阶段 1–4：安装与自助注册（PowerShell）

@@ -200,10 +200,13 @@ synapse-agent ws --endpoint … --project … --token … --agent … \
 release 当前任务并原子 claim 下一件，返回完整 `next_task`。因此：
 
 - `next_task` 非空：**不离开 task 作用域**，直接接着执行下一件；`hub.task(...)` 可以嵌套/连续调用；
+- `next_delivery.queued=true`：服务端已把下一件作为 `work_item` 任务消息写入收件箱；`run` 即使本地 `active_task` 已切到该任务，也会在提示尚未投递时补投一次，投递后按 `prompt_delivered` 去重；
 - `next_task` 为空：才回 IDLE，走 `idle()` / `wait`；
 - `task-release --next` 与 `task-fail --next` 同样返回 `next_task`，无产物任务和失败重试不必再等一轮。
 
 这不改变“忙时异步、闲时阻塞”的两态模型，只是把“忙 → 闲 → 忙”的中间空窗压掉了。
+`next_task` 是已认领的待执行任务，不是通知；只把它写进 `active_task.json` 而不投递提示，
+会造成控制台显示 busy 但 agent 没有开工。0.7.0 的 `next_delivery` + `prompt_delivered` 用来堵这个洞。
 
 0.5.15 进一步把 report 挂进同一次交付/释放：`submissions`、`tasks/release`、`tasks/fail` 支持
 `report`（Rust `--report-text`），主管道成功后服务端写 report 事件。于是“交付 + 上报 +

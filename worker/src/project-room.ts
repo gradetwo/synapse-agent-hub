@@ -605,7 +605,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       await this.st.put(`task:${taskId}`, next); const seq = await this.append({ project, sender: "admin", topic: "task", kind: "task", to: agentId,
         payload: { task_id: taskId, title: t.title ?? "", body: withTaskExecutionRule(t.body ?? ""),
                    work_item: true, dispatch_count: count, queue_promoted: true, priority: clampPriority(t.priority), effective_priority: this.effectivePriority(t),
-                   deadline_at: t.deadline_at ?? null, attempts: Number(t.attempts ?? 0), retried }, dedupe_key: `task-dispatch:${taskId}:${count}`, });
+                   deadline_at: t.deadline_at ?? null, attempts: Number(t.attempts ?? 0), retried,
+                   directive: taskDirective(next, project, { source: "queue" }) }, dedupe_key: `task-dispatch:${taskId}:${count}`, });
       promoted.push({ task_id: taskId, seq, retried, attempts: Number(t.attempts ?? 0) }); inFlight++; }
     return promoted; }
   async fetch(req: Request): Promise<Response> {
@@ -1336,15 +1337,39 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     for (const row of (rows.results ?? [])) { await this.append({ project, sender: "system", topic: "issue", kind: "reopened",
         payload: { issue_id: String(row.issue_id), task_id: taskId, status: "open", reopened_by: "review", message: `任务 ${taskId} 重新打开，issue 恢复` },
         dedupe_key: `issue-reopen:${row.issue_id}:${taskId}:${now}`, }).catch(() => {}); } }
+  private async announceAutoNextTask(project: string, agentId: string, task: any): Promise<any> {
+    const id = String(task?.task_id ?? task?.id ?? "").trim();
+    if (!id) return { queued: false, error: "missing_task_id" };
+    const count = Number(task?.dispatch_count ?? 0);
+    const dedupeKey = `task-dispatch:${id}:${count}`;
+    try {
+      const seq = await this.append({
+        project, sender: "admin", topic: "task", kind: "task", to: agentId,
+        payload: { task_id: id, title: task?.title ?? "", body: withTaskExecutionRule(task?.body ?? ""), work_item: true,
+          dispatch_count: count, auto_next: true, priority: clampPriority(task?.priority),
+          effective_priority: this.effectivePriority(task), deadline_at: task?.deadline_at ?? null,
+          attempts: Number(task?.attempts ?? 0), retried: Number(task?.attempts ?? 0) > 0,
+          directive: taskDirective(task, project, { source: "auto-next", claimId: task?.claim_id, leaseUntil: task?.lease_until }) },
+        dedupe_key: dedupeKey,
+      });
+      return { queued: true, seq, dedupe_key: dedupeKey, transport: "inbox" };
+    } catch (e: any) {
+      console.warn("auto-next task announcement failed", id, e?.message ?? e);
+      return { queued: false, error: "announce_failed", message: String(e?.message ?? e).slice(0, 240) };
+    }
+  }
   private async claimNextOutcome(project: string, agentId: string, excluded: string[] = [], singleFlight = true): Promise<any> {
     const r = await this.claimNext({ project, agent_id: agentId, exclude_task_ids: excluded, single_flight: singleFlight });
     const d: any = await r.json().catch(() => ({ error: "claim_bad_payload" }));
-    if (r.ok && d?.task) { const source = d.next_source ?? (d.already ? "already_active" : "claimed"); return { next_task: d.task, claim_id: d.claim_id ?? null,
+    if (r.ok && d?.task) { const source = d.next_source ?? (d.already ? "already_active" : "claimed");
+               const delivery = await this.announceAutoNextTask(project, agentId, d.task);
+               return { next_task: d.task, claim_id: d.claim_id ?? null,
                claim_expires_at: d.claim_expires_at ?? d.lease_until ?? null, next_source: source, next_status: r.status,
-               next_directive: d.directive ?? taskDirective(d.task, project, { source: "claim-next", claimId: d.claim_id ?? null,
-                   leaseUntil: d.claim_expires_at ?? d.lease_until ?? null }) }; }
+               next_delivery: delivery,
+               next_directive: continueDirective(d.task, project, null, delivery) }; }
     const nextError = String(d?.error ?? "no_task_available"); return { next_task: null, next_error: nextError, next_hint: d?.hint ?? null, next_status: r.status,
              ...(d?.diagnostics ? { next_diagnostics: d.diagnostics } : {}),...(d?.reclaim_skipped ? { next_reclaim_skipped: d.reclaim_skipped } : {}),
+             next_delivery: { queued: false, error: nextError },
              next_directive: continueDirective(null, project, nextError),...(d?.active_tasks != null ? { active_tasks: d.active_tasks } : {}) }; }
   private async autoNext(b: any): Promise<any> { if (b?.want_next !== true) { return { attempted: false, next_task: null, next_error: "not_requested" }; }
     const project = String(b?.project ?? this.projectName()); const agentId = String(b?.agent_id ?? "").trim();

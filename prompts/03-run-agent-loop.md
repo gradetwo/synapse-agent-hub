@@ -11,6 +11,7 @@ synapse-agent run   # 常驻心跳 + WS/轮询收件；窗口投递加 --window 
 
 ## 核心处理纪律
 1. **先执行后汇报**：收到任务立即执行，完成后再交付/汇报并立刻处理 `next_task`；严禁只回“收到”就结束。
+   - `next_delivery.queued=true` 只表示任务消息已投递；看到 `[task:T-...]` 必须按正文开工一次，禁止只回“已领/马上开始”后停住。
 2. **领单→执行→交付闭环**：
    - 领单：`synapse-agent task-claim-next`（定向优先，再公共池）或 `task-claim --task <T-ID>`。
    - 有产物：`synapse-agent deliver --file out/fix.patch --file out/receipt.md --task <T-ID> --report-text "<说明>"`（默认 `want_next=true`，一次完成上传、建单、上报、释放与领下一件；严禁含密钥，纯文档用 `--kind doc`）。

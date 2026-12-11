@@ -2,7 +2,7 @@ Synapse agent-hub 完整源码 / 提示词模板 / 文档包
 =================================================
 
 build:        perf-hardened-20261207
-sdk_version:  0.7.0
+sdk_version:  0.7.1
 snapshot:     2026-12-07
 license:      MIT (see LICENSE)
 
@@ -21,7 +21,7 @@ license:      MIT (see LICENSE)
 - docs/SELF-HOST.md 从空 Cloudflare 账号自部署指南
 - scripts/hubctl 管理 CLI（含 agent-move）
 - sdk/python、sdk/ts、sdk/rust 三端源码与构建产物
-- spec/openapi.yaml（0.7.0，57 paths）、conformance、mock_hub
+- spec/openapi.yaml（0.7.1，57 paths）、conformance、mock_hub
 - dist/ 当前 Linux x64 / ARM64（musl + glibc）/ Windows x64 / macOS arm64 / macOS x64 预编译二进制 + SHA256SUMS
 
 未包含

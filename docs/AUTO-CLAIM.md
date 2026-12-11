@@ -43,7 +43,8 @@
   "claim_id": "claim-...",
   "claim_expires_at": 1799999999999,
   "next_error": null,
-  "next_source": "claimed"
+  "next_source": "claimed",
+  "next_delivery": { "queued": true, "seq": 159450, "transport": "inbox", "dedupe_key": "task-dispatch:T-...:1" }
 }
 ```
 
@@ -62,6 +63,12 @@
 
 `deduped=true` 的重复提交也会走同一路径：`claim-next` 单飞会返回已经持有的那一件，
 不会因为网络重试再领第二件。
+
+`next_delivery.queued=true` 表示服务端已把下一件作为 `topic=task, kind=task, work_item=true`
+写入该节点收件箱，并附带 `directive` 与强制开工提示词。消息用与普通派单相同的
+`task-dispatch:<task_id>:<dispatch_count>` 去重键，已存在派单消息时只复用原 `seq`，不会重复投递。
+Rust `run` 的 `SurfacePump` 允许“同一 active task、尚未投递过提示”的消息通过；投递后把
+`active_task.json` 标记为 `prompt_delivered=true`，后续同任务消息按重复消息跳过。
 
 ## 3. 六条护栏与实现
 

@@ -465,12 +465,28 @@ fn is_task_lifecycle(m: &Value) -> bool { if m["topic"].as_str() != Some("task")
 fn active_task_path(dir: &PathBuf) -> PathBuf { dir.join("active_task.json") }
 fn active_task_load(dir: &PathBuf) -> Option<Value> { let v: Value = fs::read_to_string(active_task_path(dir)).ok().and_then(|s| serde_json::from_str(&s).ok())?;
     let id = v["task_id"].as_str().filter(|s| !s.is_empty())?; Some(json!({ "task_id": id, "seq": v["seq"].as_u64().unwrap_or(0),
-        "title": v["title"].as_str().unwrap_or(""), "since": v["since"].as_u64().unwrap_or(0), })) }
+        "title": v["title"].as_str().unwrap_or(""), "since": v["since"].as_u64().unwrap_or(0),
+        "prompt_delivered": v["prompt_delivered"].as_bool().unwrap_or(false), "prompt_seq": v["prompt_seq"].as_u64().unwrap_or(0), })) }
 fn active_task_set_id(cfg: &Cfg, id: &str, seq: u64, title: &str) { if id.trim().is_empty() { return; }
-    let body = json!({ "task_id": id, "seq": seq, "title": title, "since": now_ms(), "agent_id": cfg.agent_id, });
+    let prev = active_task_load(&cfg.dir); let same = prev.as_ref().and_then(|v| v["task_id"].as_str()) == Some(id);
+    let seq = if seq > 0 { seq } else if same { prev.as_ref().and_then(|v| v["seq"].as_u64()).unwrap_or(0) } else { 0 };
+    let prompt_delivered = same && prev.as_ref().and_then(|v| v["prompt_delivered"].as_bool()).unwrap_or(false);
+    let prompt_seq = if same { prev.as_ref().and_then(|v| v["prompt_seq"].as_u64()).unwrap_or(0) } else { 0 };
+    let body = json!({ "task_id": id, "seq": seq, "title": title, "since": now_ms(), "agent_id": cfg.agent_id,
+        "prompt_delivered": prompt_delivered, "prompt_seq": prompt_seq, });
     atomic_write(&active_task_path(&cfg.dir), body.to_string().as_bytes()); }
+fn active_task_mark_prompt_delivered(cfg: &Cfg, id: &str, seq: u64) { let Some(mut v) = active_task_load(&cfg.dir) else { return; };
+    if v["task_id"].as_str() != Some(id) { return; } v["prompt_delivered"] = json!(true); v["prompt_seq"] = json!(seq);
+    atomic_write(&active_task_path(&cfg.dir), v.to_string().as_bytes()); }
+fn active_task_prompt_delivered(cfg: &Cfg, id: &str) -> bool { active_task_load(&cfg.dir)
+    .map(|v| v["task_id"].as_str() == Some(id) && v["prompt_delivered"].as_bool() == Some(true)).unwrap_or(false) }
+fn active_task_prompt_seq(cfg: &Cfg, id: &str) -> u64 { active_task_load(&cfg.dir)
+    .filter(|v| v["task_id"].as_str() == Some(id)).and_then(|v| v["prompt_seq"].as_u64()).unwrap_or(0) }
+fn same_task_prompt_already_delivered(cfg: &Cfg, active: Option<&str>, m: &Value) -> bool { let Some(id) = active else { return false; };
+    if task_id_of(m) != Some(id) || !active_task_prompt_delivered(cfg, id) { return false; }
+    seq_of(m).map(|s| s <= active_task_prompt_seq(cfg, id)).unwrap_or(true) }
 fn active_task_set(cfg: &Cfg, m: &Value) { let Some(id) = task_id_of(m) else { return; };
-    active_task_set_id(cfg, id, seq_of(m).unwrap_or(0), m["payload"]["title"].as_str().unwrap_or("")); }
+    let seq = seq_of(m).unwrap_or(0); active_task_set_id(cfg, id, seq, m["payload"]["title"].as_str().unwrap_or("")); active_task_mark_prompt_delivered(cfg, id, seq); }
 fn active_task_clear(cfg: &Cfg, only: Option<&str>) { if let Some(id) = only { if let Some(cur) = active_task_load(&cfg.dir) {
             if cur["task_id"].as_str() != Some(id) { return; } } }
     let _ = fs::remove_file(active_task_path(&cfg.dir)); }
@@ -483,7 +499,7 @@ fn deliver_output(uploaded: &[Value], sub: &Value) -> Value { let first = upload
     json!({ "ok": true, "files": uploaded, "sha256": first["sha256"].clone(), "bytes": first["bytes"].clone(),
         "submission_id": sub["submission_id"], "task_id": sub["task_id"], "state": sub["state"], "seq": sub["seq"], "next": sub["next"],
         "want_next": sub["want_next"], "auto_release": sub["auto_release"], "report": sub["report"], "report_error": sub["report_error"], "next_task": sub["next_task"], "claim_id": sub["claim_id"],
-        "claim_expires_at": sub["claim_expires_at"], "next_directive": sub["next_directive"], "next_error": sub["next_error"] }) }
+        "claim_expires_at": sub["claim_expires_at"], "next_directive": sub["next_directive"], "next_delivery": sub["next_delivery"], "next_error": sub["next_error"] }) }
 fn lifecycle_task_id(m: &Value) -> Option<&str> { task_id_of(m).or_else(|| m["payload"]["task"]["task_id"].as_str()) }
 fn event_task_id(event: &Value) -> Option<&str> { event["task_id"].as_str().or_else(|| event["data"]["task_id"].as_str()).filter(|s| !s.is_empty()) }
 fn event_closes_active(cfg: &Cfg, event: &Value) -> bool { let Some(kind) = event["type"].as_str() else { return false; };
@@ -545,7 +561,13 @@ impl SurfacePump {
                     dequeue_message(&self.cfg.dir, &self.journal, &m); progressed = true; idx = 0; continue; }
                 if is_work_item(&m) { if !directed_to_me(&self.cfg, &m) { dequeue_message(&self.cfg.dir, &self.journal, &m); self.pending.remove(idx); progressed = true;
                         continue; }
-                    if active.is_some() { idx += 1; continue; }
+                    let mid = task_id_of(&m).map(|s| s.to_string());
+                    let same_active = active.is_some() && mid.as_deref() == active.as_deref();
+                    if active.is_some() && !same_active { idx += 1; continue; }
+                    if same_task_prompt_already_delivered(&self.cfg, active.as_deref(), &m) {
+                        if let Some(seq) = seq_of(&m) { let _ = ack_message(&self.cfg, agent, base, seq, "done",
+                            &json!({"note": "同一任务的提示已投递，跳过重复消息"}), ack_required(&m)); }
+                        dequeue_message(&self.cfg.dir, &self.journal, &m); self.pending.remove(idx); progressed = true; continue; }
                     if surface_was_delivered(&m) { if let Some(id) = task_id_of(&m) { active_task_set(&self.cfg, &m); let mut st = self.status.lock().unwrap();
                             st.active_task = Some(id.to_string()); st.active_seq = seq; st.state = "busy".into(); active = Some(id.to_string()); }
                         self.pending.remove(idx); progressed = true; continue; }
@@ -2100,6 +2122,16 @@ mod tests {
         assert!(active_task_load(&cfg.dir).is_some()); assert!(event_closes_active(&cfg, &json!({"type": "task.done", "data": {"task_id": "T-1"}})));
         assert!(active_task_load(&cfg.dir).is_none()); }
     #[test]
+    fn active_task_prompt_flag_tracks_surface_delivery() { let dir = scratch("active-prompt"); let cfg = test_cfg(dir); active_task_set_id(&cfg, "T-2", 9, "next");
+        assert!(!active_task_prompt_delivered(&cfg, "T-2")); active_task_mark_prompt_delivered(&cfg, "T-2", 159450);
+        assert!(active_task_prompt_delivered(&cfg, "T-2")); assert_eq!(active_task_load(&cfg.dir).unwrap()["prompt_seq"], json!(159450));
+        let delivered = json!({"topic": "task", "seq": 159450, "payload": {"task_id": "T-2"}});
+        assert!(same_task_prompt_already_delivered(&cfg, Some("T-2"), &delivered));
+        assert!(!same_task_prompt_already_delivered(&cfg, Some("T-2"), &json!({"topic": "task", "seq": 159451, "payload": {"task_id": "T-2"}})));
+        assert!(!same_task_prompt_already_delivered(&cfg, Some("T-9"), &delivered));
+        active_task_set_id(&cfg, "T-2", 10, "next"); assert!(active_task_prompt_delivered(&cfg, "T-2"), "同一任务更新不应重置已投递标记");
+        active_task_set_id(&cfg, "T-3", 11, "other"); assert!(!active_task_prompt_delivered(&cfg, "T-3")); }
+    #[test]
     fn tmux_message_flat_and_marker() { let raw = "[Synapse #12] 定向\ngit pull\n第二段"; assert_eq!(flatten_hub_message(raw), "[Synapse #12] 定向 git pull 第二段"); assert_eq!(message_marker(raw), Some("[Synapse #12]"));
         assert_eq!(message_marker("plain text"), None); }
     #[test]
@@ -2191,5 +2223,7 @@ mod resource_tests {
         if let Some((used, total, host, _)) = mem_mb() { assert!(total <= host); assert!(used <= total); } }
     #[test]
     fn deliver_output_keeps_next_directive() { let sub = json!({ "submission_id": "sub-1", "next_task": {"task_id": "T-2"},
-            "next_directive": {"auto_execute": true, "instruction": "start next"} }); let out = deliver_output(&[], &sub); assert_eq!(out["next_directive"]["auto_execute"], json!(true));
-        assert_eq!(out["next_directive"]["instruction"], "start next"); assert_eq!(out["next_task"]["task_id"], "T-2"); } }
+            "next_directive": {"auto_execute": true, "instruction": "start next"}, "next_delivery": {"queued": true, "seq": 159450} });
+        let out = deliver_output(&[], &sub); assert_eq!(out["next_directive"]["auto_execute"], json!(true));
+        assert_eq!(out["next_directive"]["instruction"], "start next"); assert_eq!(out["next_task"]["task_id"], "T-2");
+        assert_eq!(out["next_delivery"]["seq"], json!(159450)); } }
