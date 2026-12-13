@@ -48,7 +48,7 @@
 ## 8. “已认领未开工”可观测
 
 - 任务新增 `prompt_sent_at`、`prompt_acked_at`、`started_at`、`last_progress_at`。
-- `/x/admin/p/{project}/tasks` 返回 `dispatch_phase`（`claimed_no_prompt` / `prompt_sent_no_ack` / `working`）、`claim_age_ms`、`prompt_age_ms`。
+- `/x/admin/p/{project}/tasks` 返回 `dispatch_phase`（`claimed_no_prompt` / `prompt_sent_no_ack` / `working`）、`claim_age_ms`、`prompt_age_ms`。（0148 起第三态按心跳证据判定，`prompt_sent_no_ack` 更名为 `not_started`，见 `docs/TASK-LIST-0148.md`。）
 - 同一响应新增 `dispatch_health`：`claimed`、`claimed_no_prompt`、`prompt_sent_no_ack`、`oldest_claim_age_ms`、`oldest_prompt_age_ms`，可作为最小 canary 指标接入告警。
 
 ## 验证

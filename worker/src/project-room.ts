@@ -1,4 +1,5 @@
 import { taskDirective, continueDirective, withTaskExecutionRule } from "./directive";
+import { pageTaskList, parseTaskFull, parseTaskLimit, parseTaskOffset } from "./task-list";
 import { Env, Msg, Task, ClientEvent, IDLE_AFTER_DEFAULT_S, IDLE_DEFAULT_MESSAGE, IDLE_FOLLOWUP_DEFAULT_S, IDLE_ONLINE_MS } from "./types";
 const LATEST_KEEP = 2000;
 const DEDUPE_TTL_MS = 7 * 86400_000;
@@ -679,7 +680,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       case "observability": return this.observability(body);
       case "ci/status": return this.ciStatus();
       case "tasks/submission-settled": return this.submissionSettled(body);
-      case "tasks/list": return this.listTasks(url.searchParams.get("state"), url.searchParams.get("agent"));
+      case "tasks/list": return this.listTasks(url.searchParams);
       case "tasks/active-load": return this.activeLoad(body);
       case "tasks/get":    return this.getTask(body);
       case "tasks/create": return this.createTask(body);
@@ -1679,9 +1680,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (!agentId) return json({ error: "agent_id_required" }, 422);
     if (b?.seen === true) await this.markAgentAlive(agentId); return json({ agent_id: agentId, ...(await this.activeTaskLoad(agentId)),
                   limit: await this.activeTaskLimit(agentId) }); }
-  private async listTasks(stateFilter: string | null = null, agentFilter: string | null = null) {
-    const now = Date.now(); const sf = stateFilter ? String(stateFilter).trim() : ""; const af = agentFilter ? String(agentFilter).trim() : "";
-    const ckey = `${sf}:${af}:${this.st.taskVer}:${this.st.agentVer}:${Math.floor(now / 1000)}`;
+  private async listTasks(sp: URLSearchParams) {
+    const now = Date.now(); const sf = String(sp.get("state") ?? "").trim(); const af = String(sp.get("agent") ?? "").trim();
+    const q = String(sp.get("q") ?? "").trim().slice(0, 120); const limit = parseTaskLimit(sp.get("limit")); const offset = parseTaskOffset(sp.get("offset"));
+    const full = parseTaskFull(sp.get("full"));
+    const ckey = [sf, af, q, limit, offset, full ? 1 : 0, this.st.taskVer, this.st.agentVer, Math.floor(now / 1000)].join(":");
     if (this.listTasksCache?.key === ckey) { return new Response(this.listTasksCache.body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
     let sourceTasks: any[];
     if (af) {
@@ -1703,18 +1706,31 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       list.forEach((t: any, i: number) => queuePos.set(String(t.task_id ?? t.id ?? ""), i + 1)); }
     const tasks = [...r.values()].map((t: any) => { const ownerSeen = t.owner ? this.seenMs(agents.get(t.owner)) : 0; const toSeen = t.to ? this.seenMs(agents.get(t.to)) : 0;
       const ownerAge = ownerSeen > 0 ? now - ownerSeen : Infinity; const toAge = toSeen > 0 ? now - toSeen : Infinity; const deadlineAt = Number(t.deadline_at ?? 0) || null;
+      const ownerActive = t.owner ? String((agents.get(t.owner) as any)?.surface?.active_task_id ?? "").trim() : "";
       return {...t, priority: clampPriority(t.priority), effective_priority: this.effectivePriority(t, now), deadline_at: deadlineAt,
         deadline_left_ms: deadlineAt ? deadlineAt - now : null, sla_breached: !!deadlineAt && deadlineAt <= now && !["done", "failed"].includes(String(t.state)),
         attempts: Number(t.attempts ?? 0), max_attempts: Number(t.max_attempts ?? DEFAULT_MAX_ATTEMPTS),
         retry_in_ms: t.next_retry_at ? Math.max(0, Number(t.next_retry_at) - now) : null, dispatch_state: this.dispatchStateOf(t),
+        // 心跳的 surface.active_task_id 是“真的在跑”的唯一外部证据；ack 只代表提示词送达到界面。
+        started: t.state === "claimed" && !!ownerActive && ownerActive === String(t.task_id ?? t.id ?? ""),
         queue_position: queuePos.get(String(t.task_id ?? t.id ?? "")) ?? 0, lease_left_ms: Math.max(0, Number(t.lease_until ?? 0) - now),
         owner_online: t.owner ? ownerAge <= 300_000 : null,
         owner_alive: t.owner ? (ownerAge <= 120_000 ? "alive" : ownerAge <= 300_000 ? "late" : "offline") : null,
         to_online: !t.owner && t.to ? toAge <= 300_000 : null,
         to_alive: !t.owner && t.to ? (toAge <= 120_000 ? "alive" : toAge <= 300_000 ? "late" : "offline") : null, pending_review: Number(t.pending_review ?? 0), };
-    }); const rank = (s: string) => s === "claimed" ? 0 : s === "open" ? 1 : s === "released" ? 2 : s === "blocked" ? 3 : s === "failed" ? 4 : 5;
-    tasks.sort((a: any, b: any) => rank(a.state) - rank(b.state) || Number(b.updated_at ?? b.created_at ?? 0) - Number(a.updated_at ?? a.created_at ?? 0));
-    const body = jsonBody({ tasks }); this.listTasksCache = { key: ckey, body }; return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
+    });
+    // 派单健康度按整个项目算（agent 过滤时只看该节点），否则筛选 done 也会把 claimed 的堆积藏起来。
+    // healthTasks 必须带 started（来自心跳），否则 raw 任务全是 not_started。
+    const startedSet = new Set<string>();
+    for (const t of this.st.tasks.values()) { const anyT: any = t; if (anyT.state !== "claimed" || !anyT.owner) continue;
+      const act = String((agents.get(anyT.owner) as any)?.surface?.active_task_id ?? "").trim(); const id = String(anyT.task_id ?? anyT.id ?? "");
+      if (act && act === id) startedSet.add(id); }
+    const healthSource = af ? this.st.tasksForActor(af) : [...this.st.tasks.values()];
+    const healthTasks = healthSource.map((t: any) => ({ state: t.state, prompt_sent_at: t.prompt_sent_at, claimed_at: t.claimed_at,
+      started: startedSet.has(String(t.task_id ?? t.id ?? "")) }));
+    const page = pageTaskList({ tasks, healthTasks, q, limit, offset, full, now });
+    const body = jsonBody({ ...page, generated_at: new Date(now).toISOString() });
+    this.listTasksCache = { key: ckey, body }; return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
   private adminReason(b: any): string { return String(b?.reason ?? "").trim().slice(0, 240); }
   private activeLease(t: any, now = Date.now()): boolean { return t?.state === "claimed" && !!t.owner && Number(t.lease_until ?? 0) > now; }
   private leaseConflict(t: any, op: string): Response { const now = Date.now(); return json({ error: "task_active_lease", task_id: t.task_id ?? t.id, state: t.state,

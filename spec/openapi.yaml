@@ -1204,10 +1204,40 @@ paths:
         '503': { description: idle_migration_required / idle_remind_failed / idle_state_save_failed }
   /admin/p/{project}/tasks:
     get:
-      summary: 任务台账
+      summary: 任务台账（分页 + 默认裁剪正文）
+      description: >-
+        0148 起默认 `limit=200`，按 `offset` 翻页；默认不返回 `body`（只给 `body_preview`/`body_len`），
+        `full=1` 才回整段正文。原实现整包返回全部任务（含最长 64KB 正文），yeban 项目实测响应 37.5MB 且
+        30–60 秒读不完。响应带 `total`/`counts`/`has_more`/`next_offset` 与 `dispatch_health`（claimed 中
+        未投提示、未开工、在跑的计数与最久时长；是否“在跑”以心跳 surface.active_task_id 是否指向该任务为准），
+        用于发现“挂着 claimed 但没开工”的假忙。
       parameters:
         - $ref: '#/components/parameters/Project'
-      responses: { '200': { description: '{ tasks: [] }' } }
+        - name: state
+          in: query
+          schema: { type: string, enum: [open, claimed, released, blocked, done, failed, active, held] }
+          description: 过滤状态；active=未终结（open/claimed/released/blocked），held=hold=true
+        - name: agent
+          in: query
+          schema: { type: string }
+          description: 只看该节点名下/定向的任务
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 120 }
+          description: 子串匹配 task_id/title/issue_id/owner/to
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 0, maximum: 2000, default: 200 }
+          description: 单页条数；0 或 all 为显式全量（仅脚本用）
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: full
+          in: query
+          schema: { type: boolean, default: false }
+          description: true 时返回完整 body 与完整 blocked_history
+      responses:
+        '200': { description: '{ tasks: [], total, offset, limit, has_more, next_offset, counts{total,open,claimed,released,blocked,done,failed}, dispatch_health{claimed,claimed_no_prompt,not_started,working,oldest_claim_age_ms,oldest_prompt_age_ms} }' }
     post:
       summary: 创建任务（task_id 幂等）
       parameters:

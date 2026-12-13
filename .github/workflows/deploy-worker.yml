@@ -2,6 +2,13 @@ name: deploy-worker
 
 # push 到 main 且只改 Worker / 管理台 / 部署配置时，自动部署 Cloudflare Worker。
 # 只发布二进制不会触发这里；二进制走 release.yml 的 tag 工作流。
+#
+# 0148：凭据缺失不再把工作流打红。过去每一轮 push 都在 "Require deployment secrets"
+# 步骤失败（缺少 secrets.CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID），真正的
+# 版本一致性校验根本没跑，CI 长期红灯掩盖了真实问题。现在没有凭据时：
+#   1) 仍然执行版本一致性校验（能抓 VERSION/BUILD_TAG/SDK 不一致）；
+#   2) 部署步骤跳过并在 UI 留下 warning 注释；
+#   3) 工作流结论为成功，不再是无信息量的红灯。
 on:
   push:
     branches: [main]
@@ -35,20 +42,38 @@ jobs:
         with:
           node-version: 20
 
-      - name: Require deployment secrets
+      - name: Check deployment credentials
+        id: creds
         env:
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          [ -n "$CF_TOKEN" ] || { echo "::error::缺少 secrets.CLOUDFLARE_API_TOKEN"; exit 1; }
-          [ -n "$CF_ACCOUNT" ] || { echo "::error::缺少 secrets.CLOUDFLARE_ACCOUNT_ID"; exit 1; }
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::部署凭据齐全，继续自动部署。"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=跳过自动部署::未配置 secrets.CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID；本次只做版本一致性校验，生产部署请手动执行 ./scripts/deploy.sh（或补齐 secrets 后重跑本工作流）。"
+          fi
 
       - name: Version consistency
+        id: version
         run: ./scripts/ci/check-version.sh
 
       - name: Deploy and verify
+        if: steps.creds.outputs.ready == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SYNAPSE_ENDPOINT: ${{ vars.SYNAPSE_ENDPOINT }}
         run: ./scripts/ci/deploy-worker.sh
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          {
+            echo "### deploy-worker"
+            echo ""
+            echo "- 凭据: ${{ steps.creds.outputs.ready == 'true' && '齐全，已尝试自动部署' || '缺失，部署步骤已跳过' }}"
+            echo "- 版本一致性: ${{ steps.version.outcome == 'success' && '通过 check-version.sh' || '未通过（见上方日志）' }}"
+          } >> "$GITHUB_STEP_SUMMARY"

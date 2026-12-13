@@ -130,7 +130,7 @@ open ──claim──▶ claimed ──release(state=done)──▶ done / rele
 全部在 `/admin/p/{project}/` 下，沿用 admin scope / Cloudflare Access。
 
 ```
-GET  /admin/p/{project}/tasks
+GET  /admin/p/{project}/tasks?limit=200&offset=0          # 分页台账；默认裁剪 body，full=1 回全文
 POST /admin/p/{project}/tasks                 # 创建/派单；task_id 可省略，服务端原子发号
 POST /admin/p/{project}/tasks/allocate-id     # 只预取任务号，body {id_prefix?}
 POST /admin/p/{project}/tasks/close           # 完成
@@ -138,6 +138,13 @@ POST /admin/p/{project}/tasks/reclaim         # 取回；活跃租约需 force:t
 POST /admin/p/{project}/tasks/reassign        # 转派；活跃租约需 force:true
 POST /admin/p/{project}/tasks/hold            # 单条/批量 Hold 或解除，body {task_ids, hold, reason?}
 ```
+
+**台账分页（2026-12-13，0148）**：
+
+- 默认 `limit=200`（上限 2000），`offset` 翻页，`limit=0`/`all` 为显式全量；响应带 `total`、`counts`、`has_more`、`next_offset`、`generated_at`。
+- 默认不回 `body`，只给 `body_preview`（≤200 字）与 `body_len`；需要整段正文用 `full=1` 或走单任务详情/时间线接口。`blocked_history` 默认只留最近 3 条并给 `blocked_history_count`。
+- `dispatch_health` 按整个项目统计（`agent` 过滤时只看该节点）：`claimed` / `claimed_no_prompt` / `not_started` / `working` / `oldest_claim_age_ms` / `oldest_prompt_age_ms`。`claimed_no_prompt>0` 说明领了单却从未投递提示词；`not_started>0` 说明提示词已发、但心跳 `surface.active_task_id` 没有指向该任务（“报一声就停”）。`working` 只认心跳证据，不认 ack。
+- 控制台改为按页拉取（单项目最多 10 页），任务状态栏显示派单健康度；`ops-watch/watch.sh` 同步改成分页拉取，并在巡检里对 `claimed_no_prompt`、`not_started`、`claimed>1h` 单独告警。
 
 **任务 Hold / 暂停（2026-12-08）**：
 

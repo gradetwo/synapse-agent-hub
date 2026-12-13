@@ -1648,20 +1648,34 @@ function taskIsStale(t) { if (!t) return false;
     if (t.dispatch_state === "queued") return false; const at = Number(t.notified_at || t.updated_at || 0); const age = at ? Date.now() - at : Infinity;
     if (t.to_alive === "offline") return age > 2 * 60 * 1000; return age > 10 * 60 * 1000; }
   if (t.state === "claimed") return t.owner_online === false || (hasNum(t.lease_left_ms) && Number(t.lease_left_ms) <= 0); return false; }
+async function fetchTaskPages(project, { pageSize = 200, maxPages = 10 } = {}) { let offset = 0; const rows = []; const seen = new Set();
+  let total = 0; let meta = { counts: null, dispatch_health: null, has_more: false };
+  for (let i = 0; i < maxPages; i++) {
+    const d = await api(`/admin/p/${encodeURIComponent(project)}/tasks?limit=${pageSize}&offset=${offset}`);
+    const list = Array.isArray(d) ? d : (d && Array.isArray(d.tasks) ? d.tasks : null);
+    if (!list) throw new Error("bad tasks payload");
+    if (!Array.isArray(d)) { total = Number(d.total ?? list.length); meta = d; }
+    for (const t of list) { const k = String(t.task_id ?? t.id ?? ""); if (k && seen.has(k)) continue; if (k) seen.add(k); rows.push(t); }
+    if (Array.isArray(d) || !list.length || d.has_more !== true) { if (!total) total = rows.length; break; }
+    offset = Number(d.next_offset ?? offset + list.length);
+  }
+  return { rows, total: total || rows.length, partial: (total || rows.length) > rows.length, meta };
+}
 async function loadTasks() { const project = current;
-  const isAll = project === "*"; let rows = []; let failedProjects = 0; const failedNames = []; TASK_LOADED = false; TASK_PARTIAL = 0; TASK_FAILED_PROJECTS = [];
+  const isAll = project === "*"; let rows = []; let failedProjects = 0; const failedNames = []; let meta = {}; let total = 0; let partialRows = false;
+  TASK_LOADED = false; TASK_PARTIAL = 0; TASK_FAILED_PROJECTS = [];
   if (isAll) { const projects = (allProjects || []).filter((p) => p.project !== "*");
-    const got = await Promise.allSettled(projects.map((p) => api(`/admin/p/${p.project}/tasks`)));
+    const got = await Promise.allSettled(projects.map((p) => api(`/admin/p/${p.project}/tasks?limit=200`)));
     if (current !== project) return; got.forEach((r, i) => { if (r.status !== "fulfilled") { failedProjects++; failedNames.push(projects[i]?.project);
         console.warn("[hub] task list failed", projects[i]?.project, r.reason); return; }
       const raw = r.value; const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.tasks) ? raw.tasks : null);
       if (!list) { failedProjects++; failedNames.push(projects[i]?.project); console.warn("[hub] task list bad payload", projects[i]?.project); return; }
-      rows.push(...list.map((t) => ({ ...t, project: t.project || projects[i].project }))); }); TASK_FAILED_PROJECTS = failedNames.filter(Boolean); } else { let raw;
-    try { raw = await api(`/admin/p/${project}/tasks`);
-      if (!Array.isArray(raw) && !(raw && Array.isArray(raw.tasks))) throw new Error("bad tasks payload"); } catch (e) { if (current !== project) return;
+      rows.push(...list.map((t) => ({ ...t, project: t.project || projects[i].project }))); }); TASK_FAILED_PROJECTS = failedNames.filter(Boolean); } else { let page;
+    try { page = await fetchTaskPages(project);
+      if (!Array.isArray(page.rows)) throw new Error("bad tasks payload"); } catch (e) { if (current !== project) return;
       if (e instanceof AuthError) throw e; console.warn("[hub] tasks failed", e); TASK_ROWS = []; BADGES.task = 0; updateBadges(); $("taskStat").textContent = "任务读取失败";
       $("tasks").replaceChildren(emptyTableRow(8, "任务读取失败，请稍后重试")); renderDashboard(); syncBulkAvailability(); return; }
-    if (current !== project) return; rows = Array.isArray(raw) ? raw : (raw.tasks || []); }
+    if (current !== project) return; rows = page.rows; total = page.total; partialRows = page.partial; meta = page.meta || {}; }
   if (isAll && failedProjects && failedProjects === (allProjects || []).filter((p) => p.project !== "*").length) { TASK_ROWS = []; TASK_PARTIAL = failedProjects;
     BADGES.task = 0; updateBadges(); $("taskStat").textContent = `任务读取失败：${failedProjects} 个项目全部未加载`; $("tasks").replaceChildren(emptyTableRow(8, "任务读取失败，请稍后重试"));
     renderDashboard(); syncBulkAvailability(); return; }
@@ -1670,10 +1684,14 @@ async function loadTasks() { const project = current;
     || Number(b.updated_at ?? b.created_at ?? 0) - Number(a.updated_at ?? a.created_at ?? 0)); TASK_ROWS = rows;
   const active = rows.filter((t) => !["done", "failed"].includes(String(t.state))).length; const staleCount = rows.filter(taskIsStale).length;
   const unmergedCount = rows.filter((t) => Number(t.unmerged_collected ?? 0) > 0).length;
+  const dh = meta && meta.dispatch_health && Number(meta.dispatch_health.claimed ?? 0) > 0 ? meta.dispatch_health : null;
+  const dhNote = dh ? ` · 派单 ${dh.claimed}（未投 ${dh.claimed_no_prompt} / 未开工 ${dh.not_started} / 在跑 ${dh.working}，最久 ${Math.round(Number(dh.oldest_claim_age_ms ?? 0) / 60000)}m）` : "";
+  const totalNote = isAll ? "" : partialRows ? `（已载 ${rows.length}/${total}）` : "";
   const partialNote = isAll && TASK_PARTIAL ? ` · ${TASK_PARTIAL} 个项目未加载` : ""; $("taskStat").textContent = isAll && TASK_PARTIAL
-    ? `≥${active} 活跃 · ≥${rows.length} 条已加载${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""} · 全部项目（只读）${partialNote}` : isAll
+    ? `≥${active} 活跃 · ≥${rows.length} 条已加载${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""} · 全部项目（只读）${partialNote}`
+    : isAll
       ? `${active} 活跃 / 共 ${rows.length}${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""} · 全部项目（只读）${partialNote}`
-      : `${active} 活跃 / 共 ${rows.length}${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""}`; BADGES.task = active; updateBadges(); const keepTo = $("taskTo").value;
+      : `${active} 活跃 / 共 ${total || rows.length}${totalNote}${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""}${dhNote}`; BADGES.task = active; updateBadges(); const keepTo = $("taskTo").value;
   _setHtml($("taskTo"), taskAgentOptions(keepTo));
   if (keepTo) $("taskTo").value = keepTo; window._tasks = rows; const emptyTaskText = isAll ? "全部项目还没有任务" : "当前项目还没有任务，先在上面派一件";
   $("tasks").replaceChildren(...(rows.length ? rows.map((t) => taskRow(t, isAll)) : [emptyTableRow(8, emptyTaskText)])); reapplyFilters(); renderDashboard();

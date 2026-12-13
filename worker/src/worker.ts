@@ -8,7 +8,7 @@ const AGENT_SCOPES = ["poll", "ack", "report", "heartbeat", "publish", "tasks.cl
 const ADMIN_SCOPES = ["admin", ...AGENT_SCOPES, "artifact.read"];
 const ALL_SCOPES = new Set([...ADMIN_SCOPES, ...AGENT_SCOPES]);
 const OBSERVER_SCOPES = ["poll", "heartbeat", "tasks.read", "issues.read", "submissions.read"];
-const BUILD_TAG = "perf-hardened-20261211";
+const BUILD_TAG = "perf-hardened-20261213";
 const SDK_VERSION = "0.7.1";
 function randomHex(n: number): string { return [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join(""); }
 const _isoCache = new Map<string, { exp: number; val: any }>();
@@ -860,7 +860,9 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required"); const dr = await stub.fetch(new Request("https://do/tasks/annotate-block", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, project, sender: "admin" }), }));
       const d: any = await dr.json().catch(() => ({})); return Response.json(d, { status: dr.status }); }
-    if (action === "tasks" && req.method === "GET") { const r = await stub.fetch(new Request("https://do/tasks/list"));
+    if (action === "tasks" && req.method === "GET") { const doParams = new URLSearchParams();
+      for (const k of ["state", "agent", "q", "limit", "offset", "full"]) { const v = url.searchParams.get(k); if (v !== null && v !== "") doParams.set(k, v); }
+      const qs = doParams.toString(); const r = await stub.fetch(new Request("https://do/tasks/list" + (qs ? "?" + qs : "")));
       if (!r.ok) return r; const data: any = await r.json().catch(() => ({ tasks: [] })); const counts = await env.DB.prepare(
         `SELECT task_id, COUNT(*) AS n FROM submissions
           WHERE project = ? AND task_id IS NOT NULL AND state != 'archived'
@@ -875,17 +877,10 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       const ar = await stub.fetch(new Request("https://do/agent/list")); const ad: any = await ar.json().catch(() => ({ agents: [] }));
       const hbBy = new Map((ad.agents ?? []).map((a: any) => [a.agent_id, Number(a.last_seen_ms ?? a.last_hb_ms ?? 0)])); data.tasks = (data.tasks ?? []).map((t: any) => {
         const target = t.owner ?? t.to; const age = target ? Date.now() - Number(hbBy.get(target) ?? 0) : Infinity; const col = collectedBy.get(t.task_id ?? t.id) ?? { n: 0, oldest: 0 };
-        const dispatchPhase = t.state === "claimed" ? (!t.prompt_sent_at ? "claimed_no_prompt" : !t.prompt_acked_at ? "prompt_sent_no_ack" : "working")
-          : t.state === "open" ? (t.dispatch_state ?? "open") : t.state;
-        return {...t, dispatch_phase: dispatchPhase, claim_age_ms: t.claimed_at ? Math.max(0, Date.now() - Number(t.claimed_at)) : null,
-          prompt_age_ms: t.prompt_sent_at ? Math.max(0, Date.now() - Number(t.prompt_sent_at)) : null,
+        return {...t,
           collected: col.n, oldest_collected_at: col.oldest || null, unmerged_collected: col.n > 0 && !t.merged_sha,
           pending_review: byTask.get(t.task_id ?? t.id) ?? 0, to_online: !t.owner && t.to ? (t.to_online ?? age <= 300_000) : null, to_alive: !t.owner && t.to
-            ? (t.to_alive ?? (age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline")) : null, }; }); const claimedRows = (data.tasks ?? []).filter((t: any) => t.state === "claimed");
-      data.dispatch_health = { claimed: claimedRows.length, claimed_no_prompt: claimedRows.filter((t: any) => !t.prompt_sent_at).length,
-        prompt_sent_no_ack: claimedRows.filter((t: any) => t.prompt_sent_at && !t.prompt_acked_at).length,
-        oldest_claim_age_ms: claimedRows.reduce((n: number, t: any) => Math.max(n, Date.now() - Number(t.claimed_at ?? Date.now())), 0),
-        oldest_prompt_age_ms: claimedRows.reduce((n: number, t: any) => Math.max(n, t.prompt_sent_at ? Date.now() - Number(t.prompt_sent_at) : 0), 0), };
+            ? (t.to_alive ?? (age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline")) : null, }; });
       return Response.json(data); }
     if (["tasks/close", "tasks/reclaim", "tasks/reassign"].includes(action) && req.method === "POST") { const b: any = await req.json().catch(() => ({}));
       if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required"); const doAction = action === "tasks/close" ? "tasks/admin-close"

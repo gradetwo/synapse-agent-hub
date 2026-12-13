@@ -34,6 +34,14 @@
 
 `deploy-worker.yml` 和 `release.yml` 的发布 job 使用 `environment: production`。如果希望上线前人工审批，在 **Settings → Environments → production** 加 Required reviewers；不加则 push 后自动执行。
 
+### 凭据缺失时的行为（0148 起）
+
+`deploy-worker.yml` 不再因缺少 `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` 直接失败（过去每次 push 都在 `Require deployment secrets` 步骤红灯，版本一致性校验根本没跑）：
+
+- 凭据齐全：照旧 `check-version.sh` → `deploy-worker.sh` → 回读 `/ver`。
+- 凭据缺失：`check-version.sh` 仍执行；`Deploy and verify` 跳过；步骤写 `::warning::` 注释，工作流结论为成功。
+- 因此绿灯只代表“版本一致性通过 + 部署被跳过”，**不代表已上线**；看 `Deployment summary` 或 `/ver` 的 build 确认。
+
 ### Cloudflare token 权限
 
 自定义域名部署需要 zone 级权限，只有 Account 级 Workers 权限时会出现 `workers routes` 相关 403。建议单独建一个 CI token，不要复用个人全局 token。
