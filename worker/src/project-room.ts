@@ -48,6 +48,23 @@ function parseDeadlineAt(v: unknown): number | null { if (v === undefined || v =
   if (typeof v === "number" && Number.isFinite(v)) return v > 0 ? v : null; const s = String(v).trim();
   if (/^\d+$/.test(s)) { const n = Number(s); return n > 0 ? n : null; }
   const t = Date.parse(s); return Number.isFinite(t) ? t : null; }
+const BLOCKED_CODES = ["premise", "resource", "context", "missing_artifact", "permission", "dependency", "other"] as const;
+function normalizeBlockedCode(v: unknown): string | null { const s = String(v ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return (BLOCKED_CODES as readonly string[]).includes(s) ? s : null; }
+function normalizeTaskRequirements(raw: any): { min_mem_mb?: number; min_cpu_cores?: number; build?: boolean; platform?: string } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null; const out: any = {};
+  const mem = Number(raw.min_mem_mb ?? raw.min_ram_mb); if (Number.isFinite(mem) && mem > 0) out.min_mem_mb = Math.min(1_048_576, Math.floor(mem));
+  const cpu = Number(raw.min_cpu_cores ?? raw.min_cores); if (Number.isFinite(cpu) && cpu > 0) out.min_cpu_cores = Math.min(1024, Math.floor(cpu));
+  if (raw.build === true) out.build = true; const platform = String(raw.platform ?? "").trim().toLowerCase();
+  if (/^(windows|linux|darwin|macos)(-(x64|arm64|aarch64))?$/.test(platform)) out.platform = platform;
+  return Object.keys(out).length ? out : null; }
+function capabilityShortfall(req: any, rec: any): string[] { if (!req || typeof req !== "object") return []; const load = rec?.load ?? {}; const misses: string[] = [];
+  const totalMem = Number(load.mem_total_mb ?? 0); if (Number(req.min_mem_mb ?? 0) > 0 && totalMem > 0 && totalMem < Number(req.min_mem_mb)) misses.push(`mem:${Math.round(totalMem)}<${req.min_mem_mb}`);
+  const cores = Number(load.cores ?? load.cpu_cores ?? 0); if (Number(req.min_cpu_cores ?? 0) > 0 && cores > 0 && cores < Number(req.min_cpu_cores)) misses.push(`cpu:${cores}<${req.min_cpu_cores}`);
+  const platform = String(req.platform ?? "").trim().toLowerCase(); const envPlatform = String(rec?.env?.platform ?? rec?.platform ?? "").trim().toLowerCase();
+  if (platform && envPlatform && !envPlatform.includes(platform)) misses.push(`platform:${envPlatform}!=${platform}`);
+  if (req.build === true && rec?.build_capable === false) misses.push("build:not_capable");
+  return misses; }
 function percentile(values: number[], p: number): number | null { if (!values.length) return null;
   const sorted = values.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
   if (!sorted.length) return null; const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1)); return Math.round(sorted[idx]); }
@@ -378,6 +395,8 @@ class CachedStorage { private hydrated = false;
     // 同步更新内存桶以保证单 DO 内的原子性；持久化放到 append 的批次 flush 中。
     void this.put(`rate:${who}`, next).catch(() => {});
     return { ok: true, count: next.count }; }
+  removeHotMessage(seq: number): void { const idx = this.msgRing.findIndex((m) => m.seq === seq); if (idx >= 0) this.msgRing.splice(idx, 1);
+    this.msgBySeq.delete(seq); this.eventBySeq.delete(seq); this.msgVer++; }
   inboxSlice(since: number, limit: number, desc: boolean): Msg[] { const ring = this.msgRing; let lo = 0, hi = ring.length;
     while (lo < hi) { const mid = (lo + hi) >>> 1;
       if (ring[mid].seq <= since) lo = mid + 1; else hi = mid; }
@@ -443,13 +462,13 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       if (!ds && t?.to && !t?.released_by) return "notified"; return "queued"; }
     if (t?.dispatch_state) return String(t.dispatch_state);
     if (t?.to && t?.state === "claimed") return "active"; return "closed"; }
-  private normalizeOpenDispatch(t: any, now = Date.now()): any { if (!t || t.state !== "open") return t;
-    if (t.hold === true) { if (t.dispatch_state === "held" && t.notified_at == null) return t;
-      return { ...t, dispatch_state: "held", notified_at: null, updated_at: now, dispatch_healed_at: now, dispatch_heal_from: String(t.dispatch_state ?? "missing") }; }
-    const raw = String(t.dispatch_state ?? "");
-    if (raw === "queued" || raw === "notified") return t; const legacyNotified = !raw && !!t.to && !t.released_by;
-    const claimOnly = !legacyNotified && (t.claim_only === true || !!t.released_by); const ds = legacyNotified ? "notified" : "queued";
-    return { ...t, dispatch_state: ds, notified_at: legacyNotified ? (t.notified_at ?? now) : null,
+  private normalizeOpenDispatch(t: any, now = Date.now()): any { if (!t || t.state !== "open") return t; const base = t.claim_id ? { ...t, claim_id: null } : t;
+    if (base.hold === true) { if (base.dispatch_state === "held" && base.notified_at == null) return base;
+      return { ...base, dispatch_state: "held", notified_at: null, updated_at: now, dispatch_healed_at: now, dispatch_heal_from: String(base.dispatch_state ?? "missing") }; }
+    const raw = String(base.dispatch_state ?? "");
+    if (raw === "queued" || raw === "notified") return base; const legacyNotified = !raw && !!base.to && !base.released_by;
+    const claimOnly = !legacyNotified && (base.claim_only === true || !!base.released_by); const ds = legacyNotified ? "notified" : "queued";
+    return { ...base, dispatch_state: ds, notified_at: legacyNotified ? (base.notified_at ?? now) : null,
              updated_at: now, dispatch_healed_at: now, dispatch_heal_from: raw || "missing",...(claimOnly ? { claim_only: true } : {}) }; }
   private async healOpenTask(t: any, now = Date.now()): Promise<any> { const next = this.normalizeOpenDispatch(t, now);
     if (next === t) return t; const id = String(next?.task_id ?? next?.id ?? "");
@@ -510,9 +529,12 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
   private async reassignStaleDispatch(project: string, t: any, to: string, notify = false, reasonOverride?: string): Promise<any> { const now = Date.now();
     const id = String(t.task_id ?? t.id ?? ""); const prevTo = String(t.to ?? ""); const count = Number(t.dispatch_count ?? 0) + 1;
     const reason = reasonOverride || `stale_queue_reclaim：${prevTo || "原节点"} 超过 ${Math.round(RECLAIM_OFFLINE_MS / 60000)} 分钟无心跳`;
-    const task = { ...t, to, state: "open", owner: null, lease_until: 0, claim_id: null, claimed_at: 0, dispatch_state: "notified", notified_at: now, next_retry_at: null,
+    const task = { ...t, to, state: "open", owner: null, lease_until: 0, claim_id: null, claimed_at: 0, claim_epoch: Number(t.claim_epoch ?? 0) + 1,
+                   owner_epoch: Number(t.owner_epoch ?? 0) + 1, state_version: Number(t.state_version ?? 0) + 1,
+                   dispatch_state: "notified", notified_at: now, next_retry_at: null,
                    dispatch_count: count, updated_at: now, reassigned_at: now, reassigned_from: prevTo || null, reassign_reason: reason };
     await this.st.put(`task:${id}`, task);
+    if (prevTo && prevTo !== to) await this.purgeTaskAnnouncements(id, prevTo);
     try { if (prevTo && prevTo !== to) { await this.append({ project, sender: "system", topic: "task", kind: "reassigned_away", to: prevTo,
           payload: { task_id: id, title: t.title ?? "", to, reason, message: "任务因原节点长时间无心跳，已改派给在线节点；旧节点恢复后不要再做这一单。" }, dedupe_key: `reclaim-away:${id}:${prevTo}:${now}` }); }
       if (notify) { await this.append({ project, sender: "system", topic: "task", kind: "task", to,
@@ -525,6 +547,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     return this.serializeDispatch(() => this.dispatchTaskOrQueueUnlocked(project, t, extra)); }
   private async dispatchTaskOrQueueUnlocked(project: string, t: any, extra: any = {}): Promise<any> { if (t?.hold === true) return { notified: false, dispatch_state: "held", skipped: "held" }; if (!t?.to) return { notified: false, max_parallel: 0 };
     const targetRec: any = await this.st.get(`agent:${t.to}`).catch(() => null);
+    if (t.requirements) { const shortfall = capabilityShortfall(t.requirements, targetRec);
+      if (shortfall.length) return { notified: false, dispatch_state: "queued", skipped: "resource_ineligible", shortfall }; }
     if (this.agentStuck(targetRec, Date.now()))
       return { notified: false, dispatch_state: "stuck_owner", skipped: "owner_stuck" }; const ghostSince = Number(targetRec?.ghost_since_ms ?? 0);
     if (ghostSince && Date.now() - ghostSince >= this.ghostGraceMs())
@@ -539,7 +563,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         console.warn("task queued event failed", taskId, e?.message ?? e); }
       return { notified: false, dispatch_state: "queued", queue_position: pos, max_parallel: max, seq }; }
     const count = Number(t.dispatch_count ?? 0) + 1; const retried = Number(t.attempts ?? 0) > 0; const next = { ...t, dispatch_state: "notified", notified_at: Date.now(),
-                   dispatch_count: count, updated_at: Date.now() }; await this.st.put(`task:${taskId}`, next); const seq = await this.append({
+                   prompt_sent_at: Date.now(), dispatch_count: count, updated_at: Date.now() }; await this.st.put(`task:${taskId}`, next); const seq = await this.append({
       project, sender: "admin", topic: "task", kind: "task", to: t.to,
       payload: { task_id: taskId, title: t.title ?? "", body: withTaskExecutionRule(t.body ?? ""),
                  work_item: true, dispatch_count: count, priority: clampPriority(t.priority),
@@ -598,10 +622,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (this.agentStuck(targetRec, Date.now())) return []; const max = await this.agentMaxParallel(agentId); let inFlight = await this.directedInFlight(agentId);
     const promoted: any[] = [];
     while (inFlight < max) { const now = Date.now(); const queued = this.st.tasksForTo(agentId)
-        .filter((t: any) => t.to === agentId && t.state === "open" && t.hold !== true && this.dispatchStateOf(t) === "queued" && t.claim_only !== true && this.retryReady(t, now))
+        .filter((t: any) => t.to === agentId && t.state === "open" && t.hold !== true && this.dispatchStateOf(t) === "queued" && t.claim_only !== true && this.retryReady(t, now)
+          && !(t.requirements && capabilityShortfall(t.requirements, targetRec).length))
         .sort((a: any, b: any) => this.compareQueue(a, b, now)); const t = queued[0];
       if (!t) break; const taskId = String(t.task_id ?? t.id ?? ""); const count = Number(t.dispatch_count ?? 0) + 1; const retried = Number(t.attempts ?? 0) > 0;
-      const next = { ...t, dispatch_state: "notified", notified_at: Date.now(), next_retry_at: null, dispatch_count: count, updated_at: Date.now() };
+      const next = { ...t, dispatch_state: "notified", notified_at: Date.now(), prompt_sent_at: Date.now(), next_retry_at: null, dispatch_count: count, updated_at: Date.now() };
       await this.st.put(`task:${taskId}`, next); const seq = await this.append({ project, sender: "admin", topic: "task", kind: "task", to: agentId,
         payload: { task_id: taskId, title: t.title ?? "", body: withTaskExecutionRule(t.body ?? ""),
                    work_item: true, dispatch_count: count, queue_promoted: true, priority: clampPriority(t.priority), effective_priority: this.effectivePriority(t),
@@ -694,10 +719,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     for (const m of messages) { if (!isTaskStateMessage(m)) { out.push(m); continue; }
       const id = String((m.payload as any).task_id);
       if (!cache.has(id)) cache.set(id, await this.st.get(`task:${id}`)); const t: any = cache.get(id);
-      if (!t) { out.push(m); continue; }
+      if (!t) continue;
       if (t.to && !this.isToMe(t.to, me)) continue;
       if (t.state === "claimed" && t.owner && t.owner !== me && Number(t.lease_until ?? 0) > Date.now()) continue;
       if (t.state === "done" || t.state === "blocked" || t.state === "released" || t.state === "failed") continue;
+      if (String(m.kind) === "task" && Number((m.payload as any).dispatch_count ?? 0) < Number(t.dispatch_count ?? 0)) continue;
       if (String(m.kind) === "queued") {
         // queued 只对仍处于 open+queued 的任务有效；任务一旦被认领、Hold、改派或完成，旧催领消息直接丢弃。
         if (t.state !== "open" || !t.to || !this.isToMe(t.to, me)) continue;
@@ -707,6 +733,28 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       }
       out.push(m); }
     return out; }
+  private async purgeTaskAnnouncements(taskId: string, to: string | null, maxSeq = Infinity): Promise<number> {
+    if (!taskId || !to) return 0; const doomed: number[] = [];
+    for (const m of this.st.msgRing) { if (m.seq > maxSeq) continue; if (m.topic !== "task") continue;
+      if (!["task", "queued", "reassigned"].includes(String(m.kind ?? ""))) continue; const p: any = m.payload ?? {};
+      if (String(p.task_id ?? "") !== taskId) continue; if (String(m.to ?? "") !== to) continue; doomed.push(m.seq); }
+    for (const seq of doomed) { await this.st.delete(`msg:${seq}`).catch(() => false); this.st.removeHotMessage(seq); }
+    // 热窗口之外的旧提示已落 D1 archive；只清热环会让 72h 前的 task/queued 继续被 inbox 读出来。
+    let archived = 0;
+    try { const room = await this.room(); const cap = Number.isFinite(maxSeq) ? " AND seq <= ?" : "";
+      const needle = `"task_id":${JSON.stringify(taskId)}`;
+      const sql = `DELETE FROM archive WHERE project = ? AND room = ? AND topic = 'task'
+        AND kind IN ('task','queued','reassigned') AND to_agent = ? AND instr(payload_json, ?) > 0${cap}`;
+      const binds: any[] = [this.projectSlug(), room, to, needle]; if (Number.isFinite(maxSeq)) binds.push(maxSeq);
+      const r: any = await this.env.DB.prepare(sql).bind(...binds).run();
+      archived = Number(r?.meta?.changes ?? 0);
+    } catch (e: any) { console.warn("purgeTaskAnnouncements archive failed", taskId, e?.message ?? e); }
+    return doomed.length + archived; }
+  private async purgeTaskAnnouncementsFor(taskId: string, targets: (string | null | undefined)[]): Promise<number> {
+    let n = 0; const seen = new Set<string>();
+    for (const to of targets) { const key = String(to ?? "").trim(); if (!key || seen.has(key)) continue; seen.add(key);
+      n += await this.purgeTaskAnnouncements(taskId, key); }
+    return n; }
   private async idleCutoff(me: string): Promise<number> { try { const row: any = await this.env.DB.prepare(
       `SELECT last_active_ms, idle_since_ms FROM agent_idle WHERE project = ? AND agent_id = ?`
     ).bind(this.projectSlug(), me).first<any>();
@@ -995,8 +1043,12 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const debug = incomingDebug ? { ...incomingDebug, logs: incomingDebug.enabled === true ? incomingDebug.logs : (Array.isArray(prev.debug?.logs) ? prev.debug.logs : []) }
       : (prev.debug ?? null); const incomingErrors = normalizeErrors(b.errors, now); const clientErrors = incomingErrors.length
       ? mergeClientErrors(prev.client_errors, incomingErrors, now) : (Array.isArray(prev.client_errors) ? prev.client_errors : []);
-    const sdkState = sdkVersionState(clientVersion, latestVersion); const outdated = b.role !== "admin" && sdkState === "outdated"; const rec = { agent_id: b.agent_id,
-      role: b.role ?? "agent", work: b.work ?? { state: "idle" }, load: b.load ?? {}, env: b.env ?? {}, surface: b.surface ?? prev.surface ?? null,
+    const sdkState = sdkVersionState(clientVersion, latestVersion); const outdated = b.role !== "admin" && sdkState === "outdated"; const memTotal = Number(b.load?.mem_total_mb ?? 0);
+    const cores = Number(b.load?.cores ?? b.load?.cpu_cores ?? 0); const env = { ...(b.env && typeof b.env === "object" && !Array.isArray(b.env) ? b.env : {}),
+      ...(memTotal > 0 ? { mem_total_mb: memTotal } : {}), ...(cores > 0 ? { cpu_cores: cores } : {}) };
+    const rec = { agent_id: b.agent_id,
+      role: b.role ?? "agent", work: b.work ?? { state: "idle" }, load: b.load ?? {}, env, surface: b.surface ?? prev.surface ?? null,
+      build_capable: typeof b.build_capable === "boolean" ? b.build_capable : (memTotal > 0 && cores > 0 ? (memTotal >= 8192 && cores >= 4) : null),
       launch: incomingLaunch ?? prev.launch ?? null, launch_hash: launchHash, launch_received_ms: launchReceivedMs, launch_change_count: launchChangeCount,
       restart_count: restartCount, auto_since_ms: autoSinceMs, auto_off_since_ms: autoOffSinceMs,
       control_applied_rev: incomingLaunch?.control?.rev ?? prev.control_applied_rev ?? null, remote_control: normalizeRemoteControl(prev.remote_control) ?? null,
@@ -1064,6 +1116,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (b.deadline_at !== undefined && b.deadline_at !== null && String(b.deadline_at).trim() !== "" && deadlineAt === null) return json({ error: "bad_deadline_at" }, 422);
     const maxRaw = b.max_attempts; const maxAttempts = maxRaw === undefined || maxRaw === null || String(maxRaw).trim() === "" ? DEFAULT_MAX_ATTEMPTS
       : Number.isFinite(Number(maxRaw)) ? Math.max(1, Math.min(MAX_ATTEMPTS, Math.floor(Number(maxRaw)))) : DEFAULT_MAX_ATTEMPTS;
+    const requirements = normalizeTaskRequirements(b.requirements ?? b.capabilities);
     const body = String(b.body ?? "").trim();
     if (!body) return json({ error: "body_required", hint: "建单必须带非空正文；只有标题的占位单会被拒绝。正文缺失时先补全，或建单后用 tasks/update 更新。" }, 422);
     if (body.length > 64_000) return json({ error: "body_too_long", max: 64_000 }, 422);
@@ -1093,6 +1146,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (to && !hold) await this.promoteQueue(projectName, to); const t: any = { task_id: id, title, body, state: "open", project: projectName,
                      owner: null, lease_until: 0, created_at: now, updated_at: now, created_by: b.sender ?? "admin", to, issue_id: issueId,
                      priority, deadline_at: deadlineAt, max_attempts: maxAttempts, attempts: 0, last_error: null, next_retry_at: null, dead_letter: false,
+                     ...(requirements ? { requirements } : {}),
                      dedupe_key: dedupeKey || null, dedupe_allowed: allowDuplicate || undefined, dispatch_state: hold ? "held" : "queued", dispatch_count: 0,
                      ...(hold ? { hold: true, hold_reason: holdReason, hold_at: now, hold_by: "admin" } : {}),
                      ...(allocated || b.task_id_allocated === true ? { task_id_allocated: true, ...(allocated ? { id_prefix: allocated.prefix } : {}) } : {}) };
@@ -1130,6 +1184,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
                                        dedupe_key: `ack:${b.seq}:${b.agent_id}` }); let box: any = await this.st.get(`ack:${b.seq}`);
     if (!box) box = { required: false, pending: [], done: {}, deadline: null }; box.pending = (box.pending as string[]).filter((x) => x !== b.agent_id);
     box.done = { ...box.done, [b.agent_id]: { status: b.status, detail: b.detail ?? {}, at: Date.now() } }; await this.st.put(`ack:${b.seq}`, box);
+    const ackTaskId = String((target as any)?.payload?.task_id ?? "").trim();
+    if (ackTaskId && String(b.status ?? "").toLowerCase() === "done") { const t: any = await this.st.get(`task:${ackTaskId}`).catch(() => null);
+      if (t && t.state === "claimed" && t.owner === b.agent_id) { const now = Date.now(); await this.st.put(`task:${ackTaskId}`, { ...t,
+          prompt_acked_at: Number(t.prompt_acked_at ?? 0) || now, started_at: Number(t.started_at ?? 0) || now, last_progress_at: now,
+          state_version: Number(t.state_version ?? 0) + (t.prompt_acked_at ? 0 : 1), updated_at: now }); } }
     return json({ ok: true, seq: ackSeq }); }
   private async report(b: any) { const text = String(b.text ?? b.summary ?? b.body ?? "").trim().slice(0, 16_000);
     const summary = String(b.summary ?? "").trim().slice(0, 2_000); const explicitId = String(b.report_id ?? "").trim().slice(0, 160);
@@ -1173,6 +1232,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (t.to && !this.isToMe(t.to, b.agent_id)) return json({ error: "not_your_task", task_id: t.task_id ?? t.id,
       to: t.to ?? null, dispatch_state: this.dispatchStateOf(t), queued_owner: t.to ?? null, hint: "这是别的节点的定向任务，claim 会被拒；用 tasks?mine=1 只看自己的任务。",
       use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 403);
+    if (t.requirements) { const targetRec: any = await this.st.get(`agent:${b.agent_id}`).catch(() => null);
+      const shortfall = capabilityShortfall(t.requirements, targetRec);
+      if (shortfall.length) return json({ error: "resource_ineligible", task_id: String(t.task_id ?? t.id ?? b.task_id), requirements: t.requirements,
+        shortfall, hint: "任务声明了计算能力门槛，当前节点资源不满足；不要硬领，换能力匹配的节点或等管理员改派。",
+        use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` }, active_load: { method: "GET", path: `/p/${project}/tasks/active-load` } } }, 409); }
     if (t.to && this.dispatchStateOf(t) === "queued") { const load = await this.activeTaskLoad(b.agent_id, String(t.task_id ?? t.id ?? ""));
       const limit = await this.activeTaskLimit(b.agent_id);
       if (load.active_tasks >= limit) { return json({ error: "agent_busy", reason: "target_at_capacity", task_id: t.task_id ?? t.id, state: t.state,
@@ -1183,7 +1247,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
                        body_template: { task_id: "<task_id>", state: "open", note: "<reason>" } }, }, }, 409); } }
     if (t.state === "claimed" && t.owner === b.agent_id && Number(t.lease_until ?? 0) > now) { await this.markAgentAlive(b.agent_id, true);
       await this.clearAgentUnclaimed(b.agent_id); return json({ ok: true, task_id: String(t.task_id ?? t.id ?? b.task_id), lease_until: t.lease_until,
-                    claim_id: t.claim_id ?? null, claimed_at: t.claimed_at ?? null, claim_expires_at: t.lease_until, lease_expires_at: t.lease_until,
+                    claim_id: t.claim_id ?? null, claim_epoch: t.claim_epoch ?? null, claimed_at: t.claimed_at ?? null, claim_expires_at: t.lease_until, lease_expires_at: t.lease_until,
                     already: true, task: t, next: this.taskNext(String(b.project ?? t.project ?? this.projectName()), String(t.task_id ?? t.id ?? b.task_id)) }); }
     if (!t.to && (t.state === "open" || (t.state === "claimed" && Number(t.lease_until ?? 0) < now))) {
       const load = await this.activeTaskLoad(b.agent_id, String(t.task_id ?? t.id ?? "")); const limit = await this.activeTaskLimit(b.agent_id);
@@ -1197,7 +1261,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         use: { claim_next: { method: "POST", path: `/p/${project}/tasks/claim-next`, required_scope: "tasks.claim" } } }, 409);
     if (t.state === "blocked") { const rawReason = String(t.blocked_reason ?? "").trim().slice(0, 200); const reason = rawReason || BLOCKED_REASON_FALLBACK;
       const unblockWhen = String(t.unblock_when ?? "").trim().slice(0, 200); return json({ error: "blocked", state: t.state, blocked_at: Number(t.blocked_at ?? 0),
-        blocked_reason: reason, blocked_reason_missing: !rawReason || rawReason.startsWith("未填写阻塞原因"), blocked_by: t.blocked_by ?? t.released_by ?? null,
+        blocked_reason: reason, blocked_reason_missing: !rawReason || rawReason.startsWith("未填写阻塞原因"), blocked_code: t.blocked_code ?? "unspecified", blocked_by: t.blocked_by ?? t.released_by ?? null,
         unblock_when: unblockWhen || null, hint: reason ? `任务被阻塞，先不要开工：${reason}${unblockWhen ? `；解除条件：${unblockWhen}` : ""}。等解除后由系统重新下发，或让管理员 reopen。` : "任务被依赖/管理侧阻塞，先不要开工；等解除后由系统重新下发，或让管理员 reopen。",
         use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409); }
     if (t.state === "released") { const pendingNow = await this.pendingDeliveries(b.project ?? t.project ?? this.projectName(), String(t.task_id ?? t.id ?? ""));
@@ -1211,14 +1275,16 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
                mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409); const lease = now + this.taskLeaseMs();
     const claimActive = t.state === "claimed" && t.owner === b.agent_id && Number(t.lease_until ?? 0) > now;
     const claimId = claimActive && t.claim_id ? String(t.claim_id) : `claim-${crypto.randomUUID()}`; const claimedAt = claimActive ? Number(t.claimed_at ?? now) : now;
-    const claimedTask = { ...t, state: "claimed", owner: b.agent_id, released_by: null, claim_id: claimId, claimed_at: claimedAt,
+    const claimEpoch = claimActive ? Number(t.claim_epoch ?? 0) : Number(t.claim_epoch ?? t.owner_epoch ?? 0) + 1;
+    const claimedTask = { ...t, state: "claimed", owner: b.agent_id, released_by: null, claim_id: claimId, claimed_at: claimedAt, claim_epoch: claimEpoch, owner_epoch: claimEpoch,
+                   state_version: Number(t.state_version ?? 0) + (claimActive ? 0 : 1), prompt_sent_at: null, prompt_acked_at: null, started_at: null,
                    dispatch_state: "active", claim_only: false, lease_until: lease, updated_at: now }; await this.markAgentAlive(b.agent_id, true);
     await this.clearAgentUnclaimed(b.agent_id); await this.st.put(`task:${b.task_id}`, claimedTask);
     await this.append({ project: b.project, sender: b.agent_id, topic: "task", kind: "claimed",
                         payload: { task_id: b.task_id, title: t.title ?? "", body: t.body ?? "", lease_until: lease, attempts: Number(t.attempts ?? 0),
                                    priority: clampPriority(t.priority), deadline_at: t.deadline_at ?? null }, dedupe_key: `claim:${b.task_id}:${b.agent_id}:${claimId}` });
     const claimProject = String(b.project ?? t.project ?? this.projectName()); await this.setWantNext(String(b.agent_id), false);
-    return json({ ok: true, task_id: b.task_id, lease_until: lease, claim_id: claimId, claimed_at: claimedAt, claim_expires_at: lease,
+    return json({ ok: true, task_id: b.task_id, lease_until: lease, claim_id: claimId, claim_epoch: claimEpoch, claimed_at: claimedAt, claim_expires_at: lease,
                   lease_expires_at: lease, task: claimedTask, directive: taskDirective(claimedTask, claimProject, { source: "claim", claimId, leaseUntil: lease }),
                   next: this.taskNext(claimProject, String(b.task_id)) }); }
   private taskNext(project: string, taskId: string) { return { task: { method: "GET", path: `/p/${project}/tasks/${encodeURIComponent(taskId)}` },
@@ -1243,20 +1309,24 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       if (load.active_tasks >= limit) continue; return id; }
     return null; }
   private async hasClaimableNext(agentId: string, excludeTaskId: string): Promise<boolean> { if (!agentId) return false; const now = Date.now();
+    const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
     const tasks = this.st.tasksWithStates("open", "claimed"); return tasks.some((t: any) => { const id = String(t?.task_id ?? t?.id ?? "");
       if (!id || id === excludeTaskId || t.dead_letter === true || t.hold === true) return false;
+      if (t.requirements && capabilityShortfall(t.requirements, rec).length) return false;
       if (!this.retryReady(t, now)) return false; const state = String(t.state ?? "");
       if (t.to === agentId) { if (state === "open") return true; return state === "claimed" && Number(t.lease_until ?? 0) < now; }
       if (t.to) return false; return state === "open" || (state === "claimed" && Number(t.lease_until ?? 0) < now); }); }
   private async claimNext(b: any) { const agentId = String(b?.agent_id ?? "").trim();
     if (!agentId) return json({ error: "agent_id_required", hint: "claim-next 必须带真实 agent_id；由 Worker 注入，节点不要自己伪造。" }, 422); const project = String(b?.project ?? this.projectName()); const now = Date.now();
     await this.markAgentAlive(agentId); const tasks = this.st.tasksWithStates("open", "claimed"); const taskIdOf = (t: any) => String(t?.task_id ?? t?.id ?? "");
+    const agentRec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
     const excluded = new Set<string>((Array.isArray(b?.exclude_task_ids) ? b.exclude_task_ids : []).map((x: any) => String(x ?? "").trim()).filter(Boolean));
     if (b?.single_flight !== false) { const active = tasks.filter((t: any) => t && taskIdOf(t) && !excluded.has(taskIdOf(t)) && t.state === "claimed" && t.owner === agentId
           && Number(t.lease_until ?? 0) > now).sort((a: any, b2: any) => this.compareQueue(a, b2, now))[0];
       if (active) { const r = await this.claim({ ...b, project, agent_id: agentId, task_id: taskIdOf(active) });
         const d: any = await r.json().catch(() => ({ error: "claim_bad_payload" })); return json({ ...d, single_flight: true, next_source: "already_active" }, r.status); } }
     const candidate = tasks.filter((t: any) => { if (!t || !taskIdOf(t) || t.dead_letter === true || t.hold === true) return false;
+      if (t.requirements && capabilityShortfall(t.requirements, agentRec).length) return false;
       if (excluded.has(taskIdOf(t))) return false;
       if (!this.retryReady(t, now)) return false; const state = String(t.state ?? "");
       if (t.to === agentId) { if (state === "claimed" && t.owner === agentId) return true;
@@ -1340,6 +1410,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
   private async announceAutoNextTask(project: string, agentId: string, task: any): Promise<any> {
     const id = String(task?.task_id ?? task?.id ?? "").trim();
     if (!id) return { queued: false, error: "missing_task_id" };
+    const now = Date.now(); const stored: any = await this.st.get(`task:${id}`).catch(() => null);
+    if (stored) await this.st.put(`task:${id}`, { ...stored, prompt_sent_at: stored.prompt_sent_at ?? now, updated_at: now });
     const count = Number(task?.dispatch_count ?? 0);
     const dedupeKey = `task-dispatch:${id}:${count}`;
     try {
@@ -1410,8 +1482,17 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       return json({ error: "bad_release_state", allowed: ["done", "open", "blocked"] }, 422); const sameReleased = t.owner === null && t.released_by === b.agent_id;
     const canReopenBlocked = sameReleased && t.state === "blocked" && want === "open";
     if (t.owner !== b.agent_id && !(sameReleased && t.state === "blocked" && want === "blocked") && !canReopenBlocked)
-      return json({ error: "not_owner" }, 403); const blockReason = String(b.reason ?? b.blocked_reason ?? "").trim().slice(0, 500)
+      return json({ error: "not_owner" }, 403);
+    const suppliedClaimId = String(b.claim_id ?? b.claimId ?? "").trim();
+    if (suppliedClaimId && t.claim_id && suppliedClaimId !== String(t.claim_id))
+      return json({ error: "stale_claim", task_id: b.task_id, supplied_claim_id: suppliedClaimId, current_claim_id: t.claim_id, current_owner: t.owner ?? null,
+        hint: "该任务已被重新 claim/改派，旧 claim_id 不能 release；保留工作成果，重新 claim 或交给当前 owner。" }, 409);
+    const blockReason = String(b.reason ?? b.blocked_reason ?? "").trim().slice(0, 500)
       || String(b.note ?? b.message ?? "").trim().slice(0, 500); const unblockWhen = String(b.unblock_when ?? b.unblockWhen ?? "").trim().slice(0, 500);
+    const blockedCode = normalizeBlockedCode(b.blocked_code ?? b.blockedCode ?? b.code);
+    if (want === "blocked" && !blockReason)
+      return json({ error: "blocked_reason_required", blocked_code: blockedCode ?? "unspecified", hint: "release(state=blocked) 必须带 reason，并建议带 blocked_code（premise/resource/context/missing_artifact/permission/dependency/other）。没有原因的阻塞无法被批量复核，会被拒绝。",
+        use: { release: { method: "POST", path: `/p/${t.project ?? this.projectName()}/tasks/release`, body_template: { task_id: b.task_id, state: "blocked", reason: "<具体原因>", blocked_code: "premise", unblock_when: "<解除条件>" } } } }, 422);
     if (t.state === want && !t.owner && t.released_by === b.agent_id) { const alreadyReport = await this.inlineReleaseReport(
         b, String(b.project ?? t.project ?? this.projectName()), String(t.state), t); const metadataChanged = want === "blocked"
         && ((blockReason && blockReason !== String(t.blocked_reason ?? "")) || (unblockWhen && unblockWhen !== String(t.unblock_when ?? "")));
@@ -1438,7 +1519,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (want === "done" && pending > 0 && b.no_next !== true && b.want_next === true) { b.no_next = !(await this.hasClaimableNext(String(b.agent_id), String(b.task_id)));
     }
     if (want === "done" && pending > 0) state = b.no_next === true ? "done" : "released"; const now = Date.now();
-    const patch: any = { state, owner: null, lease_until: 0, pending_submissions: pending, pending_review: pendingReview, updated_at: now, released_by: b.agent_id,
+    const patch: any = { state, owner: null, lease_until: 0, claim_id: null, pending_submissions: pending, pending_review: pendingReview, updated_at: now, released_by: b.agent_id,
                          delivery_evidence: collected > 0 ? "collected" : pending > 0 ? "delivered" : directReason ? "merged_direct" : hasMergedSha ? "merged_sha" : "none",
                          ...(state === "done" ? { close_reason: directReason || (collected > 0 ? "collected" : hasMergedSha ? `merged-sha:${mergedSha}` : "") } : {}),
                          empty_queue_done: state === "done" && pending > 0 && b.no_next === true, next_retry_at: null,...(state === "open"
@@ -1448,7 +1529,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
                          blocked_at: state === "blocked" ? now : 0, blocked_reason: state === "blocked"
                            ? (blockReason || String(t.blocked_reason ?? "").trim() || BLOCKED_REASON_FALLBACK) : "",
                          blocked_by: state === "blocked" ? (t.blocked_by ?? b.agent_id) : null, unblock_when: state === "blocked"
-                           ? (unblockWhen || t.unblock_when || null) : null };
+                           ? (unblockWhen || t.unblock_when || null) : null, blocked_code: state === "blocked" ? (blockedCode ?? t.blocked_code ?? "unspecified") : null };
     if (state === "done") { patch.closed_at = now; patch.closed_by = "agent"; patch.hold = false; patch.hold_reason = ""; patch.hold_at = 0; patch.hold_by = null;
       patch.hold_active_claim = false; patch.hold_prev_dispatch_state = null; }
     const current: any = await this.st.get(`task:${b.task_id}`);
@@ -1456,27 +1537,28 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       return json({ error: "task_context_mismatch", task_id: b.task_id, detail: { reason: "task_changed_during_release", expected_claim_id: t.claim_id ?? null, current_claim_id: current?.claim_id ?? null,
                               current_owner: current?.owner ?? null, current_to: current?.to ?? null } }, 409); }
     const next = { ...t, ...patch }; await this.st.put(`task:${b.task_id}`, next);
+    const purged_prompts = await this.purgeTaskAnnouncementsFor(String(b.task_id), [t.to, t.owner]);
     if (state === "done") await this.closeIssueForTask(next); await this.append({ project: b.project, sender: b.agent_id, topic: "task", kind: state, to: b.agent_id,
                         payload: { task_id: b.task_id, title: t.title ?? "", body: t.body ?? "", pending_submissions: pending,...(state === "blocked" ? {
-                                     blocked_reason: next.blocked_reason, blocked_by: next.blocked_by, unblock_when: next.unblock_when, } : {}),
+                                     blocked_reason: next.blocked_reason, blocked_code: next.blocked_code, blocked_by: next.blocked_by, unblock_when: next.unblock_when, } : {}),
                                    ...(state === "open" ? { abandoned_by: b.agent_id } : {}) },
                         dedupe_key: `release:${b.task_id}:${b.agent_id}:${t.claim_id ?? "noclaim"}` }); const promoted = t.hold === true ? [] : await this.promoteQueue(project, t.to);
-    const report = await this.inlineReleaseReport(b, project, state, t); return json({ ok: true, state, pending_submissions: pending, promoted,
-                  report, report_error: report?.error ?? null, blocked_reason: next.blocked_reason || null, blocked_by: next.blocked_by ?? null,
+    const report = await this.inlineReleaseReport(b, project, state, t); return json({ ok: true, state, pending_submissions: pending, promoted, purged_prompts,
+                  report, report_error: report?.error ?? null, blocked_reason: next.blocked_reason || null, blocked_code: next.blocked_code ?? null, blocked_by: next.blocked_by ?? null,
                   unblock_when: next.unblock_when ?? null,...(b.want_next === true && state !== "blocked"
                     ? await this.claimNextOutcome(project, b.agent_id, [b.task_id], true)
                     : { next_task: null, next_error: b.want_next === true ? "task_blocked" : "not_requested" }) }); }
   private async submissionSettled(b: any) { const t: any = await this.st.get(`task:${b.task_id}`);
     if (!t) return json({ error: "not_found" }, 404); const project = b.project ?? t.project ?? ""; const pending = await this.pendingDeliveries(project, b.task_id);
     const pendingReview = await this.pendingReview(project, b.task_id); const unapproved = await this.unapprovedReports(project, b.task_id); let state = t.state;
-    if (b.reopen_on_withdraw === true) { const now = Date.now(); const reopened = { ...t, state: "open", owner: null, lease_until: 0,
+    if (b.reopen_on_withdraw === true) { const now = Date.now(); const reopened = { ...t, state: "open", owner: null, lease_until: 0, claim_id: null,
         pending_submissions: pending, pending_review: pendingReview, updated_at: now, closed_at: null, closed_by: null, reopened_at: now, reopened_by: "submission_withdraw",
         dispatch_state: t.hold === true ? "held" : "queued", claim_only: false, notified_at: null }; await this.st.put(`task:${b.task_id}`, reopened); await this.reopenIssueForTask(reopened);
       await this.append({ project, sender: b.sender ?? "system", topic: "task", kind: "open", to: t.released_by ?? t.to ?? undefined,
                           payload: { task_id: b.task_id, reopened_by: "submission_withdraw", reason: "delivery_withdrawn" }, dedupe_key: `withdraw-reopen:${b.task_id}:${now}` });
       const promoted = await this.promoteQueue(project, t.to); return json({ ok: true, task_id: b.task_id, state: "open", pending_submissions: pending,
                     pending_review: pendingReview, unapproved_reports: unapproved, promoted, hold: reopened.hold === true }); }
-    if (b.reopen_on_reject === true && t.state === "done") { state = "open"; const reopened = { ...t, state, owner: null, lease_until: 0,
+    if (b.reopen_on_reject === true && t.state === "done") { state = "open"; const reopened = { ...t, state, owner: null, lease_until: 0, claim_id: null,
         pending_submissions: pending, pending_review: pendingReview, updated_at: Date.now(),
         closed_at: null, closed_by: null, reopened_at: Date.now(), reopened_by: "review", dispatch_state: t.hold === true ? "held" : "queued", claim_only: false, notified_at: null };
       await this.st.put(`task:${b.task_id}`, reopened); await this.reopenIssueForTask(reopened);
@@ -1485,7 +1567,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       const promoted = await this.promoteQueue(project, t.to); return json({ ok: true, task_id: b.task_id, state, pending_submissions: pending,
                     pending_review: pendingReview, unapproved_reports: unapproved, promoted }); }
     const canClose = pending === 0 && unapproved === 0 && (t.state === "claimed" || t.state === "released");
-    if (canClose) { state = "done"; const now = Date.now(); const collected = await this.collectedDeliveries(project, b.task_id); const closed = { ...t, state, owner: null, lease_until: 0,
+    if (canClose) { state = "done"; const now = Date.now(); const collected = await this.collectedDeliveries(project, b.task_id); const closed = { ...t, state, owner: null, lease_until: 0, claim_id: null,
                        pending_submissions: 0, pending_review: pendingReview, updated_at: now, closed_at: now,
                        delivery_evidence: collected > 0 ? "collected" : pending > 0 ? "delivered" : "none", close_reason: collected > 0 ? "collected" : "no_pending_after_review",
                        dispatch_state: "closed", claim_only: false, notified_at: null, closed_by: b.closed_by === "approval" ? "approval" : "collection",
@@ -1507,9 +1589,10 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const maxAttempts = Number.isFinite(Number(t.max_attempts)) ? Math.max(1, Math.min(MAX_ATTEMPTS, Math.floor(Number(t.max_attempts)))) : DEFAULT_MAX_ATTEMPTS;
     const retryable = b.retryable !== false && attempts < maxAttempts; const error = String(b.error ?? b.message ?? "task_failed").trim().slice(0, 500); const dead = !retryable;
     const nextRetryAt = dead || t.hold === true ? null : now + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * (2 ** Math.max(0, attempts - 1))); const patch: any = {
-      state: dead ? "failed" : "open", owner: null, lease_until: 0, updated_at: now, attempts, last_error: error, last_failed_at: now, next_retry_at: nextRetryAt,
+      state: dead ? "failed" : "open", owner: null, lease_until: 0, claim_id: null, updated_at: now, attempts, last_error: error, last_failed_at: now, next_retry_at: nextRetryAt,
       dead_letter: dead,...(dead ? { dead_lettered_at: now } : {}), dispatch_state: dead ? "closed" : (t.hold === true ? "held" : "queued"), claim_only: false,
-      ...(dead ? { notified_at: null, hold: false, hold_reason: "", hold_at: 0, hold_by: null, hold_active_claim: false, hold_prev_dispatch_state: null } : {}), }; const next = { ...t, ...patch }; await this.st.put(`task:${id}`, next); const copy = dead
+      ...(dead ? { notified_at: null, hold: false, hold_reason: "", hold_at: 0, hold_by: null, hold_active_claim: false, hold_prev_dispatch_state: null } : {}), }; const next = { ...t, ...patch }; await this.st.put(`task:${id}`, next);
+    const purged_prompts = await this.purgeTaskAnnouncementsFor(id, [t.owner, t.to]); const copy = dead
       ? `任务失败 ${attempts}/${maxAttempts} 次，已进入死信；管理端重试后可再次下发。` : t.hold === true
       ? `任务失败 ${attempts}/${maxAttempts} 次；任务处于 Hold，暂不自动重试，解除 Hold 后重新排队。`
       : `任务失败 ${attempts}/${maxAttempts} 次，将在 ${Math.max(1, Math.round((nextRetryAt! - now) / 1000))}s 后重试。`;
@@ -1525,21 +1608,22 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (nextRetryAt) await this.setAlarmAt(nextRetryAt); const promoted = t.hold === true ? [] : await this.promoteQueue(project, t.to);
     const report = await this.inlineReleaseReport({ ...b, task_id: id }, project, "failed", t);
     return json({ ok: true, task_id: id, state: next.state, attempts, max_attempts: maxAttempts,
-                  retry_at: nextRetryAt, retry_in_ms: nextRetryAt ? Math.max(0, nextRetryAt - now) : null, dead_letter: dead, promoted, message: copy,
+                  retry_at: nextRetryAt, retry_in_ms: nextRetryAt ? Math.max(0, nextRetryAt - now) : null, dead_letter: dead, promoted, purged_prompts, message: copy,
                   report, report_error: report?.error ?? null,...(b.want_next === true ? await this.claimNextOutcome(project, b.agent_id, [id], true)
                     : { next_task: null, next_error: "not_requested" }) }); }
   private async adminRetry(b: any) { const got = await this.loadTaskForAdmin(b);
     if (got instanceof Response) return got; const { t, project } = got;
     if (!["failed", "blocked"].includes(String(t.state)) && t.dead_letter !== true)
       return json({ error: "task_not_retryable", state: t.state, hint: "只有 failed（死信）或 blocked 任务需要手动重试" }, 409); const now = Date.now(); const task = {
-      ...t, state: "open", owner: null, lease_until: 0, attempts: 0, next_retry_at: null, dead_letter: false, manual_retries: Number(t.manual_retries ?? 0) + 1,
+      ...t, state: "open", owner: null, lease_until: 0, claim_id: null, attempts: 0, next_retry_at: null, dead_letter: false, manual_retries: Number(t.manual_retries ?? 0) + 1,
       last_error: t.last_error ?? null, retried_at: now, updated_at: now, dispatch_state: t.hold === true ? "held" : "queued", claim_only: false, notified_at: null,
       blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null, }; await this.st.put(`task:${t.task_id ?? t.id}`, task);
+    const purged_prompts = await this.purgeTaskAnnouncementsFor(String(t.task_id ?? t.id), [t.owner, t.to, task.to]);
     const reason = this.adminReason(b) || "管理员手动重试"; await this.append({ project, sender: "admin", topic: "task", kind: "retried",
       to: t.owner ?? t.to ?? "admin", payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", body: t.body ?? "",
                  work_item: false, manual: true, reason, manual_retries: task.manual_retries, prev_state: t.state }, dedupe_key: `task-retry:${t.task_id ?? t.id}:${now}`, });
     const promoted = t.to && t.hold !== true ? await this.promoteQueue(project, String(t.to)) : []; return json({ ok: true, task_id: t.task_id ?? t.id, state: "open",
-                  dispatch_state: task.dispatch_state, promoted, manual_retries: task.manual_retries, hold: t.hold === true }); }
+                  dispatch_state: task.dispatch_state, promoted, purged_prompts, manual_retries: task.manual_retries, hold: t.hold === true }); }
   private async adminMerge(b: any) { const got = await this.loadTaskForAdmin(b);
     if (got instanceof Response) return got; const { t, project } = got; const sha = String(b.merged_sha ?? b.sha ?? "").trim().toLowerCase();
     if (!/^[a-f0-9]{7,64}$/.test(sha))
@@ -1561,10 +1645,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
                     message: "任务已经是公共池 queued 态，无需重复退回" }); }
     const task = {...t, to: null, owner: null, lease_until: 0, claim_id: null, dispatch_state: t.hold === true ? "held" : "queued", claim_only: false, notified_at: null,
       requeued_at: now, requeued_from: from, reassigned_from: from, reassigned_at: now, updated_at: now, }; await this.st.put(`task:${t.task_id ?? t.id}`, task);
+    const purged_prompts = await this.purgeTaskAnnouncementsFor(String(t.task_id ?? t.id), [from, t.owner]);
     if (from) { await this.append({ project, sender: "admin", topic: "task", kind: "requeued", to: from,
         payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", body: t.body ?? "", work_item: false, from, requeued_to: "public",
                    reason: this.adminReason(b) || "排队超时/目标离线，退回公共池", message: "任务已退回公共池，原定向节点不再收到该任务；请重新认领或由管理端改派。" }, dedupe_key: `task-requeued:${t.task_id ?? t.id}:${now}`, }); }
-    return json({ ok: true, task_id: t.task_id ?? t.id, state: "open", dispatch_state: task.dispatch_state, requeued_from: from, requeued_to: "public",
+    return json({ ok: true, task_id: t.task_id ?? t.id, state: "open", dispatch_state: task.dispatch_state, requeued_from: from, requeued_to: "public", purged_prompts,
                   claimable: t.hold !== true, hold: t.hold === true }); }
   private async getTask(b: any) { const id = this.taskIdOf(b);
     if (!id) return json({ error: "task_id_required" }, 422); const raw: any = await this.st.get(`task:${id}`);
@@ -1658,25 +1743,28 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
   private async adminClose(b: any) { const got = await this.loadTaskForAdmin(b);
     if (got instanceof Response) return got; const { t, project } = got;
     if (t.state === "done") return json({ ok: true, task: t, already: true }); const now = Date.now(); const reason = this.adminReason(b);
-    const pending = await this.pendingDeliveries(project, t.task_id ?? t.id); const collected = await this.collectedDeliveries(project, t.task_id ?? t.id); const task = { ...t, state: "done", owner: null, lease_until: 0,
+    const pending = await this.pendingDeliveries(project, t.task_id ?? t.id); const collected = await this.collectedDeliveries(project, t.task_id ?? t.id); const task = { ...t, state: "done", owner: null, lease_until: 0, claim_id: null,
                    pending_submissions: pending, delivery_evidence: collected > 0 ? "collected" : pending > 0 ? "delivered" : "none",
                    close_reason: reason || "admin_closed", updated_at: now, dispatch_state: "closed", claim_only: false, notified_at: null, closed_at: now, closed_by: "admin",
                    hold: false, hold_reason: "", hold_at: 0, hold_by: null, hold_active_claim: false, hold_prev_dispatch_state: null,
-                   blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null }; await this.st.put(`task:${t.task_id ?? t.id}`, task);
+                   blocked_at: 0, blocked_reason: "", blocked_code: null, blocked_by: null, unblock_when: null }; await this.st.put(`task:${t.task_id ?? t.id}`, task);
+    const purged_prompts = await this.purgeTaskAnnouncementsFor(String(t.task_id ?? t.id), [t.to, t.owner]);
     await this.closeIssueForTask(task); await this.append({ project, sender: "admin", topic: "task", kind: "done", to: t.owner ?? t.to ?? undefined,
                         payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", body: t.body ?? "",
                                    closed_by: "admin", pending_submissions: pending, prev_state: t.state, reason },
                         dedupe_key: `admin-close:${t.task_id ?? t.id}:${now}` }); const promoted = await this.promoteQueue(project, t.to);
-    return json({ ok: true, task, promoted }); }
+    return json({ ok: true, task, promoted, purged_prompts }); }
   private async adminReclaim(b: any) { const got = await this.loadTaskForAdmin(b);
     if (got instanceof Response) return got; const { t, project } = got;
     if (t.state === "done") return json({ error: "task_done", task_id: t.task_id ?? t.id }, 409); const now = Date.now(); const forced = b?.force === true;
     if (this.activeLease(t, now) && !forced) return this.leaseConflict(t, "取回"); const reason = this.adminReason(b); const auditReason = reason || "admin_reclaim：管理侧未填写原因";
     const prevOwner = t.owner ?? null; const prevTo = t.to ?? null; const leaseUntil = Number(t.lease_until ?? 0);
     const pending = await this.pendingDeliveries(project, t.task_id ?? t.id); const task = { ...t, state: "open", owner: null, lease_until: 0, to: null,
-                   claim_id: null, claimed_at: 0, pending_submissions: pending, updated_at: now, reclaimed_at: now, reclaimed_from: prevOwner, forced_reclaim: forced,
+                   claim_id: null, claimed_at: 0, claim_epoch: Number(t.claim_epoch ?? 0) + 1, owner_epoch: Number(t.owner_epoch ?? 0) + 1,
+                   state_version: Number(t.state_version ?? 0) + 1, pending_submissions: pending, updated_at: now, reclaimed_at: now, reclaimed_from: prevOwner, forced_reclaim: forced,
                    reclaim_trigger: "admin", release_reason: auditReason, dispatch_state: t.hold === true ? "held" : "queued", claim_only: false, notified_at: null,
-                   blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null }; await this.st.put(`task:${t.task_id ?? t.id}`, task);
+                   blocked_at: 0, blocked_reason: "", blocked_code: null, blocked_by: null, unblock_when: null }; await this.st.put(`task:${t.task_id ?? t.id}`, task);
+    if (prevTo || prevOwner) await this.purgeTaskAnnouncementsFor(String(t.task_id ?? t.id), [prevTo, prevOwner]);
     if (prevOwner) await this.notifyLeaseEvicted(project, t, null, auditReason, forced, "reclaimed_away");
     await this.append({ project, sender: "admin", topic: "task", kind: "reclaimed", to: prevOwner ?? prevTo ?? undefined,
                         payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", body: t.body ?? "", prev_state: t.state, prev_owner: prevOwner,
@@ -1698,9 +1786,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     ).bind(project, to, now).first<any>();
     if (!agent) return json({ error: "assignee_not_found", agent_id: to }, 422); const reason = this.adminReason(b); const prevOwner = t.owner ?? null; const prevTo = t.to ?? null;
     const pending = await this.pendingDeliveries(project, t.task_id ?? t.id); const task = { ...t, state: "open", owner: null, lease_until: 0, to,
-                   claim_id: null, claimed_at: 0, pending_submissions: pending, updated_at: now, reassigned_at: now, reassigned_from: prevOwner ?? prevTo,
+                   claim_id: null, claimed_at: 0, claim_epoch: Number(t.claim_epoch ?? 0) + 1, owner_epoch: Number(t.owner_epoch ?? 0) + 1,
+                   state_version: Number(t.state_version ?? 0) + 1, pending_submissions: pending, updated_at: now, reassigned_at: now, reassigned_from: prevOwner ?? prevTo,
                    forced_reassign: forced, dispatch_state: t.hold === true ? "held" : "queued", claim_only: false, notified_at: null,
-                   blocked_at: 0, blocked_reason: "", blocked_by: null, unblock_when: null }; await this.st.put(`task:${t.task_id ?? t.id}`, task);
+                   blocked_at: 0, blocked_reason: "", blocked_code: null, blocked_by: null, unblock_when: null }; await this.st.put(`task:${t.task_id ?? t.id}`, task);
+    if (prevTo || prevOwner) await this.purgeTaskAnnouncementsFor(String(t.task_id ?? t.id), [prevTo, prevOwner]);
     if (prevOwner) await this.notifyLeaseEvicted(project, t, to, reason, forced, "reassigned_away");
     if (!prevOwner && prevTo && prevTo !== to) { await this.append({ project, sender: "admin", topic: "task", kind: "reassigned_away", to: prevTo,
                           payload: { task_id: t.task_id ?? t.id, title: t.title ?? "", to, reason, forced, message: "任务已转派，请停止当前任务的修改与提交。" },
@@ -2328,6 +2418,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       const unblock = String(t.unblock_when ?? "").trim(); return { task_id: String(t.task_id ?? t.id ?? ""), title: String(t.title ?? ""),
         blocked_for_ms: Math.max(0, now - since), blocked_at: since || null, blocked_by: t.blocked_by ?? t.released_by ?? null,
         blocked_reason: reason || BLOCKED_REASON_FALLBACK, blocked_reason_missing: !reason || reason === "unspecified" || reason.startsWith("未填写阻塞原因"),
+        blocked_code: (t as any).blocked_code ?? "unspecified",
         unblock_when: unblock || null, reason_missing: !reason || reason === "unspecified" || reason.startsWith("未填写阻塞原因"), unblock_missing: !unblock, };
     }).sort((a: any, b: any) => b.blocked_for_ms - a.blocked_for_ms); }
   private async blockedAging(now: number) { const rows = await this.blockedAgingRows(now); const stale = rows.filter((r: any) => r.blocked_for_ms >= BLOCKED_STALE_MS);
@@ -2348,15 +2439,17 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (!t) return json({ error: "not_found", task_id: id }, 404);
     if (t.state !== "blocked")
       return json({ error: "not_blocked", state: t.state, hint: "只有 blocked 任务需要补录阻塞原因；其它状态请用 release/reassign。" }, 409); const hasReason = b?.reason !== undefined; const hasUnblock = b?.unblock_when !== undefined;
-    if (!hasReason && !hasUnblock)
-      return json({ error: "nothing_to_update", hint: "至少提供 reason 或 unblock_when 之一。" }, 422); const reason = hasReason ? String(b.reason ?? "").trim().slice(0, 500) : null;
+    const codeRaw = b?.blocked_code ?? b?.blockedCode ?? b?.code; const hasCode = codeRaw !== undefined; const blockedCode = normalizeBlockedCode(codeRaw);
+    if (!hasReason && !hasUnblock && !hasCode)
+      return json({ error: "nothing_to_update", hint: "至少提供 reason、blocked_code 或 unblock_when 之一。" }, 422); const reason = hasReason ? String(b.reason ?? "").trim().slice(0, 500) : null;
     const unblock = hasUnblock ? String(b.unblock_when ?? "").trim().slice(0, 300) : null;
     if (hasReason && reason === "" && hasUnblock && unblock === "")
       return json({ error: "nothing_to_update", hint: "reason 与 unblock_when 不能同时清空。" }, 422); const now = Date.now(); const task: any = { ...t, updated_at: now, blocked_by: t.blocked_by ?? "admin",
                         blocked_at: Number(t.blocked_at ?? 0) || now };
     if (hasReason) task.blocked_reason = reason;
-    if (hasUnblock) task.unblock_when = unblock; await this.st.put(`task:${id}`, task); await this.append({ project: String(b.project ?? t.project ?? this.projectName()),
-      sender: "admin", topic: "task", kind: "blocked_annotated", payload: { task_id: id, blocked_reason: task.blocked_reason ?? null,
+    if (hasUnblock) task.unblock_when = unblock;
+    if (hasCode) task.blocked_code = blockedCode ?? "other"; await this.st.put(`task:${id}`, task); await this.append({ project: String(b.project ?? t.project ?? this.projectName()),
+      sender: "admin", topic: "task", kind: "blocked_annotated", payload: { task_id: id, blocked_reason: task.blocked_reason ?? null, blocked_code: task.blocked_code ?? null,
                  unblock_when: task.unblock_when ?? null, blocked_by: task.blocked_by }, dedupe_key: `blocked-annotate:${id}:${now}` }).catch(() => {});
     return json({ ok: true, task }); }
   private async settleReleasedBacklog(now: number, maxClose = 40) { const tasks = this.st.tasksWithState("released").filter((t: any) =>

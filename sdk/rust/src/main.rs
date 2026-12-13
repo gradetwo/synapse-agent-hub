@@ -465,16 +465,25 @@ fn is_task_lifecycle(m: &Value) -> bool { if m["topic"].as_str() != Some("task")
 fn active_task_path(dir: &PathBuf) -> PathBuf { dir.join("active_task.json") }
 fn active_task_load(dir: &PathBuf) -> Option<Value> { let v: Value = fs::read_to_string(active_task_path(dir)).ok().and_then(|s| serde_json::from_str(&s).ok())?;
     let id = v["task_id"].as_str().filter(|s| !s.is_empty())?; Some(json!({ "task_id": id, "seq": v["seq"].as_u64().unwrap_or(0),
-        "title": v["title"].as_str().unwrap_or(""), "since": v["since"].as_u64().unwrap_or(0),
+        "title": v["title"].as_str().unwrap_or(""), "since": v["since"].as_u64().unwrap_or(0), "claim_id": v["claim_id"].as_str().unwrap_or(""),
         "prompt_delivered": v["prompt_delivered"].as_bool().unwrap_or(false), "prompt_seq": v["prompt_seq"].as_u64().unwrap_or(0), })) }
 fn active_task_set_id(cfg: &Cfg, id: &str, seq: u64, title: &str) { if id.trim().is_empty() { return; }
     let prev = active_task_load(&cfg.dir); let same = prev.as_ref().and_then(|v| v["task_id"].as_str()) == Some(id);
     let seq = if seq > 0 { seq } else if same { prev.as_ref().and_then(|v| v["seq"].as_u64()).unwrap_or(0) } else { 0 };
     let prompt_delivered = same && prev.as_ref().and_then(|v| v["prompt_delivered"].as_bool()).unwrap_or(false);
     let prompt_seq = if same { prev.as_ref().and_then(|v| v["prompt_seq"].as_u64()).unwrap_or(0) } else { 0 };
-    let body = json!({ "task_id": id, "seq": seq, "title": title, "since": now_ms(), "agent_id": cfg.agent_id,
+    let claim_id = if same { prev.as_ref().and_then(|v| v["claim_id"].as_str()).unwrap_or("") } else { "" };
+    let body = json!({ "task_id": id, "seq": seq, "title": title, "since": now_ms(), "agent_id": cfg.agent_id, "claim_id": claim_id,
         "prompt_delivered": prompt_delivered, "prompt_seq": prompt_seq, });
     atomic_write(&active_task_path(&cfg.dir), body.to_string().as_bytes()); }
+fn active_task_set_claim(cfg: &Cfg, id: &str, claim_id: &str) { if id.trim().is_empty() || claim_id.trim().is_empty() { return; }
+    let Some(mut v) = active_task_load(&cfg.dir) else { return; }; if v["task_id"].as_str() != Some(id) { return; }
+    v["claim_id"] = json!(claim_id); atomic_write(&active_task_path(&cfg.dir), v.to_string().as_bytes()); }
+fn active_task_clear_claim(cfg: &Cfg, id: &str) { let Some(mut v) = active_task_load(&cfg.dir) else { return; };
+    if v["task_id"].as_str() != Some(id) { return; } v["claim_id"] = json!("");
+    atomic_write(&active_task_path(&cfg.dir), v.to_string().as_bytes()); }
+fn active_task_claim_id(cfg: &Cfg, id: &str) -> Option<String> { active_task_load(&cfg.dir).filter(|v| v["task_id"].as_str() == Some(id))
+    .and_then(|v| v["claim_id"].as_str().map(|s| s.to_string())).filter(|s| !s.is_empty()) }
 fn active_task_mark_prompt_delivered(cfg: &Cfg, id: &str, seq: u64) { let Some(mut v) = active_task_load(&cfg.dir) else { return; };
     if v["task_id"].as_str() != Some(id) { return; } v["prompt_delivered"] = json!(true); v["prompt_seq"] = json!(seq);
     atomic_write(&active_task_path(&cfg.dir), v.to_string().as_bytes()); }
@@ -486,15 +495,46 @@ fn same_task_prompt_already_delivered(cfg: &Cfg, active: Option<&str>, m: &Value
     if task_id_of(m) != Some(id) || !active_task_prompt_delivered(cfg, id) { return false; }
     seq_of(m).map(|s| s <= active_task_prompt_seq(cfg, id)).unwrap_or(true) }
 fn active_task_set(cfg: &Cfg, m: &Value) { let Some(id) = task_id_of(m) else { return; };
-    let seq = seq_of(m).unwrap_or(0); active_task_set_id(cfg, id, seq, m["payload"]["title"].as_str().unwrap_or("")); active_task_mark_prompt_delivered(cfg, id, seq); }
+    let seq = seq_of(m).unwrap_or(0); let prev_seq = active_task_prompt_seq(cfg, id);
+    active_task_set_id(cfg, id, seq, m["payload"]["title"].as_str().unwrap_or(""));
+    // 只有“更新的 prompt”才允许改写 claim：SurfacePump 重放同 seq 的旧 prompt 不能清掉刚 claim 的 token。
+    if seq == 0 || seq > prev_seq { if let Some(d) = m["payload"]["directive"].as_object() { if d.contains_key("claim_id") {
+            match d["claim_id"].as_str() { Some(cid) if !cid.trim().is_empty() => active_task_set_claim(cfg, id, cid),
+                _ => active_task_clear_claim(cfg, id), } } } }
+    active_task_mark_prompt_delivered(cfg, id, seq); }
 fn active_task_clear(cfg: &Cfg, only: Option<&str>) { if let Some(id) = only { if let Some(cur) = active_task_load(&cfg.dir) {
             if cur["task_id"].as_str() != Some(id) { return; } } }
     let _ = fs::remove_file(active_task_path(&cfg.dir)); }
 fn apply_next_response(cfg: &Cfg, v: &Value, current: &str) -> bool { if let Some(id) = v["next_task"]["task_id"].as_str().filter(|s| !s.trim().is_empty()) {
-        active_task_set_id(cfg, id, v["next_task"]["seq"].as_u64().unwrap_or(0), v["next_task"]["title"].as_str().unwrap_or("")); return true; }
+        active_task_set_id(cfg, id, v["next_task"]["seq"].as_u64().unwrap_or(0), v["next_task"]["title"].as_str().unwrap_or(""));
+        if let Some(cid) = v["next_task"]["claim_id"].as_str().or_else(|| v["claim_id"].as_str()) { active_task_set_claim(cfg, id, cid); }
+        return true; }
     if v["want_next"].as_bool() == Some(true) { active_task_clear(cfg, Some(current)); return true; }
     false }
 fn active_task_id(cfg: &Cfg) -> Option<String> { active_task_load(&cfg.dir).and_then(|v| v["task_id"].as_str().map(|s| s.to_string())) }
+fn verify_token_identity(cfg: &Cfg, agent: &Agent, base: &str) -> Result<(), String> {
+    let v = match admin_get(cfg, agent, base, &format!("/p/{}/whoami", cfg.project)) {
+        Ok(v) => v, Err(e) => { eprintln!("[startup] 身份自检暂时失败（网络/服务端不可用，继续启动）：{e}"); return Ok(()); } };
+    let actual = v["agent_id"].as_str().unwrap_or("").trim();
+    if actual.is_empty() { return Err("whoami 没有返回 agent_id".into()); }
+    if actual != cfg.agent_id { let msg = format!("token 身份错绑：配置 agent_id={}，token 实际={}；拒绝启动，避免交付写到错误身份", cfg.agent_id, actual);
+        record_client_error("identity", &msg, Some("config/token mismatch".into())); return Err(msg); }
+    Ok(()) }
+fn reconcile_active_task(cfg: &Cfg, agent: &Agent, base: &str) {
+    let Some(v) = active_task_load(&cfg.dir) else { return; }; let Some(id) = v["task_id"].as_str().filter(|s| !s.is_empty()) else {
+        let _ = fs::remove_file(active_task_path(&cfg.dir)); return; };
+    let terminal = |state: &str| matches!(state, "done" | "released" | "blocked" | "failed");
+    match admin_get(cfg, agent, base, &format!("/p/{}/tasks/{}", cfg.project, urlencode(id))) {
+        Ok(t) => { let t = t.get("task").cloned().unwrap_or(t); let state = t["state"].as_str().unwrap_or(""); let owner = t["owner"].as_str().unwrap_or(""); let to = t["to"].as_str().unwrap_or("");
+            // open 只代表已投递/排队，尚未 claim；不能把 active_task 继续当成“忙”。
+            let unclaimed_open = state == "open";
+            if terminal(state) || unclaimed_open || (!owner.is_empty() && owner != cfg.agent_id) {
+                let reason = if terminal(state) { format!("任务已是 {state}") } else if unclaimed_open {
+                    if !to.is_empty() && to != cfg.agent_id { "任务已释放/改派，不再属于本节点".to_string() } else { "任务尚未 claim（open），不算本节点在忙".to_string() }
+                    } else { format!("owner 已变为 {owner}") };
+                eprintln!("[startup] 清理本地 active_task {id}：{reason}；不把它继续显示为忙");
+                let _ = fs::remove_file(active_task_path(&cfg.dir)); } }
+        Err(e) => eprintln!("[startup] active_task 对账失败（保留本地状态，等下一轮）：{e}"), } }
 fn deliver_output(uploaded: &[Value], sub: &Value) -> Value { let first = uploaded.first().cloned().unwrap_or_else(|| json!({}));
     json!({ "ok": true, "files": uploaded, "sha256": first["sha256"].clone(), "bytes": first["bytes"].clone(),
         "submission_id": sub["submission_id"], "task_id": sub["task_id"], "state": sub["state"], "seq": sub["seq"], "next": sub["next"],
@@ -780,6 +820,8 @@ fn main() { let argv: Vec<String> = std::env::args().collect();
             } else { i += 1; } } }
     let _run_lock = if matches!(cfg.cmd.as_str(), "run" | "ws") { match acquire_run_lock(&cfg.dir) { Some(f) => Some(f), None => { eprintln!("✗ 已有另一个 synapse-agent 常驻/等待进程持有 {}/run.lock；本进程退出",
                           cfg.dir.display()); std::process::exit(3); } } } else { None };
+    if matches!(cfg.cmd.as_str(), "run" | "ws") { if let Err(e) = verify_token_identity(&cfg, &agent, &base) { eprintln!("✗ {e}"); std::process::exit(4); }
+        reconcile_active_task(&cfg, &agent, &base); }
     if matches!(cfg.cmd.as_str(), "run" | "ws") { match auto_upgrade_once(&cfg, &agent, &base, true) { Ok(v) => { if v["update"].as_bool() == Some(true) {
                     eprintln!("[auto-upgrade] 已准备升级重启"); } }
             Err(e) => eprintln!("[auto-upgrade] 启动检查失败，继续当前版本：{e}"), }
@@ -972,7 +1014,8 @@ fn main() { let argv: Vec<String> = std::env::args().collect();
             return; }
         "claim-next" | "task-claim-next" => { match admin_post_retry(&cfg, &agent, &base, &format!("/p/{}/tasks/claim-next", cfg.project), json!({}), 3) { Ok(v) => {
                     if let Some(id) = v["task_id"].as_str() { let seq = v["task"]["seq"].as_u64().or_else(|| v["seq"].as_u64()).unwrap_or(0);
-                        let title = v["task"]["title"].as_str().unwrap_or(""); active_task_set_id(&cfg, id, seq, title); }
+                        let title = v["task"]["title"].as_str().unwrap_or(""); active_task_set_id(&cfg, id, seq, title);
+                        if let Some(cid) = v["claim_id"].as_str() { active_task_set_claim(&cfg, id, cid); } }
                     println!("{}", serde_json::to_string(&v).unwrap_or_default()); }
                 Err(e) => { eprintln!("claim-next 失败：{e}"); std::process::exit(1); } }
             return; }
@@ -982,14 +1025,19 @@ fn main() { let argv: Vec<String> = std::env::args().collect();
                     let claimed = v["task"]["task_id"].as_str().or_else(|| v["task_id"].as_str()).unwrap_or(&id);
                     let seq = v["task"]["seq"].as_u64().or_else(|| v["seq"].as_u64()).unwrap_or(0); let title = v["task"]["payload"]["title"].as_str()
                         .or_else(|| v["task"]["title"].as_str()).unwrap_or(""); active_task_set_id(&cfg, claimed, seq, title);
+                    if let Some(cid) = v["claim_id"].as_str() { active_task_set_claim(&cfg, claimed, cid); }
                     println!("{}", serde_json::to_string(&v).unwrap_or_default()); }
-                Err(e) => { eprintln!("task-claim 失败：{e}"); std::process::exit(1); } }
+                Err(e) => { eprintln!("task-claim 失败：{e}"); if e.contains("already_done") || e.contains("task_done") {
+                        active_task_clear(&cfg, Some(&id)); let journal = Arc::new(Mutex::new(journal_load(&cfg.dir)));
+                        dequeue_task_messages(&cfg.dir, &journal, &id, u64::MAX); eprintln!("[claim] 服务端已终态，已清理本地 active/queue，避免继续显示忙"); }
+                    std::process::exit(1); } }
             return; }
         "task-release" => { let id = args_map.get("task").or_else(|| args_map.get("task-id")).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_default();
             if id.trim().is_empty() { eprintln!("task-release 需要显式 --task <id>；不会从 active_task.json 推断（避免误关别的任务）。先用 tasks?mine=1 核对 task_id。"); std::process::exit(2); }
             let state = args_map.get("state").cloned().unwrap_or_else(|| "done".into());
             if !["done", "open", "blocked"].contains(&state.as_str()) { eprintln!("task-release --state 只能是 done|open|blocked"); std::process::exit(2); }
             let want_next = args_map.get("next").map(|v| cfg_truthy(v)).unwrap_or(false); let mut payload = json!({ "task_id": id, "state": state });
+            if let Some(cid) = active_task_claim_id(&cfg, &id) { payload["claim_id"] = json!(cid); }
             if want_next { payload["want_next"] = json!(true); }
             if let Some(r) = inline_report(&args_map, state.as_str()) { payload["report"] = r; }
             if state == "blocked" { let reason = args_map.get("reason").or_else(|| args_map.get("blocked-reason")).map(|s| s.trim().to_string()).unwrap_or_default();
@@ -1504,7 +1552,8 @@ fn artifact_submit(cfg: &Cfg, agent: &Agent, base: &str, kind: &str, title: &str
             title, &sha, &refs, task_id, revision_of)), "agent_id": cfg.agent_id, "kind": if kind.is_empty() { "patch" } else { kind }, "title": title,
         "refs": refs, "base_sha": sha, "checks": checks, "notes": notes, });
     if let Some(r) = repo.filter(|s| !s.trim().is_empty()) { body["repo"] = json!(r.trim()); }
-    if let Some(t) = task_id.filter(|s| !s.trim().is_empty()) { body["task_id"] = json!(t.trim()); }
+    if let Some(t) = task_id.filter(|s| !s.trim().is_empty()) { body["task_id"] = json!(t.trim());
+        if let Some(cid) = active_task_claim_id(cfg, t.trim()) { body["claim_id"] = json!(cid); } }
     if let Some(r) = revision_of.filter(|s| !s.trim().is_empty()) { body["revision_of"] = json!(r.trim()); }
     if want_next { body["want_next"] = json!(true); }
     if let Some(r) = report { body["report"] = r; }
@@ -1732,11 +1781,12 @@ fn handle_heartbeat_result(res: std::result::Result<ureq::Response, ureq::Error>
         Err(e) => { record_client_error("heartbeat", "heartbeat request failed", Some(format!("{e}"))); diag_log("warn", format!("heartbeat failed: {e}")); *need_launch = true; false } } }
 fn heartbeat_payload(cfg: &Cfg, hb: u64, queue: usize, journal: &Arc<Mutex<Vec<Value>>>, surface: &Arc<Mutex<SurfaceStatus>>, include_launch: bool) -> Value {
     let load = collect_load(); let st = surface.lock().unwrap().clone(); let active = st.active_task.clone(); let launch = launch_snapshot(cfg);
-    let launch_hash = launch_digest(&launch); let mut body = json!({"hb": hb, "agent_id": cfg.agent_id,
+    let launch_hash = launch_digest(&launch); let build_capable = load["mem_total_mb"].as_u64().unwrap_or(0) >= 8192 && load["cores"].as_u64().unwrap_or(0) >= 4;
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH); let mut body = json!({"hb": hb, "agent_id": cfg.agent_id,
            "work": {"state": if active.is_some() { "busy" } else { "idle" }, "phase": if active.is_some() { "task" } else { "idle" },
                      "task_id": active}, "surface": {"kind": surface_kind(cfg), "backend": surface_backend(cfg), "target": surface_target(cfg), "forward": cfg.surface_forward(),
                         "state": st.state, "active_task_id": st.active_task, "queue": st.queue_len}, "max_parallel_tasks": if surface_kind(cfg) == "none" { 2 } else { 1 },
-           "load": load, "env": {"git_head": git_head()}, "sdk_version": env!("CARGO_PKG_VERSION"), "launch_hash": launch_hash,
+           "load": load, "env": {"git_head": git_head(), "platform": platform}, "build_capable": build_capable, "sdk_version": env!("CARGO_PKG_VERSION"), "launch_hash": launch_hash,
            "debug": debug_payload(), "errors": errors_payload(), "delivery_health": delivery_health_payload(), "queue": queue, "unacked": journal.lock().unwrap().len()});
     if include_launch { body["launch"] = launch; }
     body }
@@ -2131,6 +2181,16 @@ mod tests {
         assert!(!same_task_prompt_already_delivered(&cfg, Some("T-9"), &delivered));
         active_task_set_id(&cfg, "T-2", 10, "next"); assert!(active_task_prompt_delivered(&cfg, "T-2"), "同一任务更新不应重置已投递标记");
         active_task_set_id(&cfg, "T-3", 11, "other"); assert!(!active_task_prompt_delivered(&cfg, "T-3")); }
+    #[test]
+    fn active_task_claim_id_is_fenced_and_preserved_for_same_task() { let dir = scratch("active-claim"); let cfg = test_cfg(dir);
+        active_task_set_id(&cfg, "T-2", 1, "task"); active_task_set_claim(&cfg, "T-2", "claim-a");
+        assert_eq!(active_task_claim_id(&cfg, "T-2").as_deref(), Some("claim-a"));
+        active_task_set_id(&cfg, "T-2", 2, "task"); assert_eq!(active_task_claim_id(&cfg, "T-2").as_deref(), Some("claim-a"), "同任务更新不应丢 claim_id");
+        let replay = json!({"seq": 2, "topic": "task", "payload": {"task_id": "T-2", "title": "task", "directive": {"claim_id": null}}});
+        active_task_mark_prompt_delivered(&cfg, "T-2", 2); active_task_set(&cfg, &replay);
+        assert_eq!(active_task_claim_id(&cfg, "T-2").as_deref(), Some("claim-a"), "同 seq 重放不能清掉 active claim");
+        active_task_clear_claim(&cfg, "T-2"); assert_eq!(active_task_claim_id(&cfg, "T-2"), None, "released/reassigned 任务必须清掉旧 claim_id");
+        active_task_set_id(&cfg, "T-3", 3, "other"); assert_eq!(active_task_claim_id(&cfg, "T-3"), None); }
     #[test]
     fn tmux_message_flat_and_marker() { let raw = "[Synapse #12] 定向\ngit pull\n第二段"; assert_eq!(flatten_hub_message(raw), "[Synapse #12] 定向 git pull 第二段"); assert_eq!(message_marker(raw), Some("[Synapse #12]"));
         assert_eq!(message_marker("plain text"), None); }

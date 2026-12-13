@@ -12,7 +12,9 @@ export function taskDirective(t: any, project: string, opts: DirectiveOpts = {})
   const leaseUntil = Number(opts.leaseUntil ?? t?.lease_until ?? 0) || 0, deadlineAt = Number(t?.deadline_at ?? 0) || 0;
   const labels = Array.isArray(t?.required_labels) ? t.required_labels.map((x: any) => String(x)).filter(Boolean).slice(0, 8) : [];
   const base = String(t?.base_sha ?? t?.baseline_sha ?? "").trim(), body = String(t?.body ?? "").trim().slice(0, 800);
-  const source = opts.source || "claim", claimId = opts.claimId ?? t?.claim_id ?? null;
+  const source = opts.source || "claim", rawClaimId = opts.claimId ?? t?.claim_id ?? null;
+  // open/released/blocked 任务不携带旧 claim_id；只有当前确实处于 claimed 的任务才能发 fencing token。
+  const claimId = String(t?.state ?? "") === "claimed" ? rawClaimId : null;
   const instruction = [
     `【Synapse 指令 v1】task_id=${taskId}${title ? `「${title}」` : ""} (source=${source}${claimId ? `,claim=${claimId}` : ""}${leaseUntil ? `,lease=${iso(leaseUntil)}` : ""})。${EXECUTION_FIRST_RULE}`,
     `1) 读正文${base ? `/基线 ${base}` : ""}并完成改动与自测；`,

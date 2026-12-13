@@ -875,9 +875,18 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       const ar = await stub.fetch(new Request("https://do/agent/list")); const ad: any = await ar.json().catch(() => ({ agents: [] }));
       const hbBy = new Map((ad.agents ?? []).map((a: any) => [a.agent_id, Number(a.last_seen_ms ?? a.last_hb_ms ?? 0)])); data.tasks = (data.tasks ?? []).map((t: any) => {
         const target = t.owner ?? t.to; const age = target ? Date.now() - Number(hbBy.get(target) ?? 0) : Infinity; const col = collectedBy.get(t.task_id ?? t.id) ?? { n: 0, oldest: 0 };
-        return {...t, collected: col.n, oldest_collected_at: col.oldest || null, unmerged_collected: col.n > 0 && !t.merged_sha,
+        const dispatchPhase = t.state === "claimed" ? (!t.prompt_sent_at ? "claimed_no_prompt" : !t.prompt_acked_at ? "prompt_sent_no_ack" : "working")
+          : t.state === "open" ? (t.dispatch_state ?? "open") : t.state;
+        return {...t, dispatch_phase: dispatchPhase, claim_age_ms: t.claimed_at ? Math.max(0, Date.now() - Number(t.claimed_at)) : null,
+          prompt_age_ms: t.prompt_sent_at ? Math.max(0, Date.now() - Number(t.prompt_sent_at)) : null,
+          collected: col.n, oldest_collected_at: col.oldest || null, unmerged_collected: col.n > 0 && !t.merged_sha,
           pending_review: byTask.get(t.task_id ?? t.id) ?? 0, to_online: !t.owner && t.to ? (t.to_online ?? age <= 300_000) : null, to_alive: !t.owner && t.to
-            ? (t.to_alive ?? (age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline")) : null, }; }); return Response.json(data); }
+            ? (t.to_alive ?? (age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline")) : null, }; }); const claimedRows = (data.tasks ?? []).filter((t: any) => t.state === "claimed");
+      data.dispatch_health = { claimed: claimedRows.length, claimed_no_prompt: claimedRows.filter((t: any) => !t.prompt_sent_at).length,
+        prompt_sent_no_ack: claimedRows.filter((t: any) => t.prompt_sent_at && !t.prompt_acked_at).length,
+        oldest_claim_age_ms: claimedRows.reduce((n: number, t: any) => Math.max(n, Date.now() - Number(t.claimed_at ?? Date.now())), 0),
+        oldest_prompt_age_ms: claimedRows.reduce((n: number, t: any) => Math.max(n, t.prompt_sent_at ? Date.now() - Number(t.prompt_sent_at) : 0), 0), };
+      return Response.json(data); }
     if (["tasks/close", "tasks/reclaim", "tasks/reassign"].includes(action) && req.method === "POST") { const b: any = await req.json().catch(() => ({}));
       if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required"); const doAction = action === "tasks/close" ? "tasks/admin-close"
         : action === "tasks/reclaim" ? "tasks/admin-reclaim" : "tasks/admin-reassign"; const dr = await stub.fetch(new Request("https://do/" + doAction, {
@@ -1051,7 +1060,12 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       ).bind(project, agentId, Date.now()).first<any>();
       if (!activeAgent) return err(422, "agent_not_found"); const scan = JSON.stringify({ title: b.title, refs: b.refs, checks: b.checks });
       if (/(AKIA[0-9A-Z]{16}|-----BEGIN[^"]{0,40}PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|xox[baprs]-)/.test(scan))
-        return err(422, "secret_detected"); const norm = normalizeRefs(b.refs);
+        return err(422, "secret_detected");
+      const localPathProbe = JSON.stringify({ title: b.title, notes: b.notes, report: b.report }).match(/(?:[A-Za-z]:\\|\/home\/[^\s"]+\/workspace\/)[^\s"]*synapse-deliveries[^\s"]*/i);
+      if (localPathProbe)
+        return err(422, "local_path_in_delivery", { path: String(localPathProbe[0]).slice(0, 300), hint: "交付元数据不能引用执行机本机路径；先把文件 PUT /p/{project}/artifact/{sha} 上传，再用 refs 的 sha256 引用。", use: {
+          upload: { method: "PUT", path: `/p/${project}/artifact/<sha256>` }, submit: { method: "POST", path: `/p/${project}/submissions` } } });
+      const norm = normalizeRefs(b.refs);
       if (norm.error) return err(422, norm.error);
       for (const r of norm.refs) { let obj: any = null;
         for (let attempt = 0; attempt < 3 && !obj; attempt++) { obj = await env.BLOBS.head(`p/${project}/artifacts/${r.sha256}`);
@@ -1065,7 +1079,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       const overtakeReason = String(b.overtake_reason ?? "").trim().slice(0, 240);
       if (allowOvertake && !overtakeReason) return err(422, "overtake_reason_required"); const rev = await resolveRevisionSubmission(
         env, project, agentId, b.revision_of ?? b.supersedes ?? b.rebase_of, kind, b.task_id === undefined || b.task_id === null ? null : String(b.task_id).trim(), true);
-      if (rev.error) return rev.error; const bind = await resolveSubmissionTask(env, project, agentId, rev.taskId ?? b.task_id, allowOvertake, false, !!rev.row);
+      if (rev.error) return rev.error; const bind = await resolveSubmissionTask(env, project, agentId, rev.taskId ?? b.task_id, allowOvertake, false, !!rev.row, b.claim_id);
       if (bind.error) return bind.error; const missing = deliveryFormatMissing(kind, norm.refs).concat(deliveryChecksMissing(kind, b.checks));
       if (missing.length) return deliveryFormatError(project, kind, missing); const effectiveRepo = repoOverride || await taskRepoOverride(env, project, bind.task);
       const contentMissing = await deliveryFormatContentMissing(env, project, kind, norm.refs, String(b.base_sha), b.checks, effectiveRepo);
@@ -1675,7 +1689,7 @@ async function resolveRevisionSubmission(env: Env, project: string, agentId: str
       return { row, taskId, error: err(409, "revision_cross_task_requires_collected", { revision_of: id, revision_task_id: oldTask, task_id: taskId, state: row.state, hint: "跨任务修正只能接在已 collected 的旧交付后面；旧交付还在 pending/delivered 时先等裁决，或先在原任务内修正。", }) };
     return { row, taskId, crossTask: true }; }
   return { row, taskId: oldTask ?? taskId }; }
-async function resolveSubmissionTask(env: Env, project: string, agentId: string, rawTaskId: unknown, allowOvertake = false, requireClaimed = true, allowDoneRevision = false
+async function resolveSubmissionTask(env: Env, project: string, agentId: string, rawTaskId: unknown, allowOvertake = false, requireClaimed = true, allowDoneRevision = false, rawClaimId: unknown = null
 ): Promise<TaskBinding> { const taskId = rawTaskId === undefined || rawTaskId === null || String(rawTaskId).trim() === "" ? null : String(rawTaskId).trim();
   const autoBound = false; const all = await projectTasks(env, project); const activeIds = all.filter((t: any) => t?.state !== "done"
       && ((t.state === "claimed" && t.owner === agentId) || (t.to === agentId && t.state === "open"
@@ -1688,12 +1702,14 @@ async function resolveSubmissionTask(env: Env, project: string, agentId: string,
   if (!/^[a-zA-Z0-9._:-]{1,64}$/.test(taskId))
     return { taskId: null, task: null, autoBound, overtake: false, assigneeAtSubmit: null, error: err(422, "bad_task_id", { hint: "task_id 只能用字母、数字、点、下划线、冒号、连字符；从任务消息的 [task:<id>] 复制，不要截断。",
                use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } }, }) };
-  let t: any = all.find((x: any) => String(x.task_id ?? x.id ?? "") === taskId) ?? null;
-  if (!t) t = await taskMeta(env, project, taskId);
-  if (!t)
+  const meta = await taskMetaResult(env, project, taskId); const t: any = meta.task;
+  if (!t) {
+    if (meta.status !== 404)
+      return { taskId, task: null, autoBound, overtake: false, assigneeAtSubmit: null, error: err(503, "task_state_unavailable", { task_id: taskId, upstream_status: meta.status,
+        retryable: true, hint: "任务状态存储暂时不可用，不能据此判断 task_not_found；保留交付物，稍后原样重试。", use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }) };
     return { taskId, task: null, autoBound, overtake: false, assigneeAtSubmit: null, error: err(422, `task_not_found:${taskId}`, { hint: "任务不存在或已删除；先列自己的任务，别继续猜 task_id。", use: {
                  mine: { method: "GET", path: `/p/${project}/tasks?mine=1` },
-                 claim_next: { method: "POST", path: `/p/${project}/tasks/claim-next`, required_scope: "tasks.claim" }, }, }) };
+                 claim_next: { method: "POST", path: `/p/${project}/tasks/claim-next`, required_scope: "tasks.claim" }, }, }) }; }
   if (t.state === "done") { if (allowDoneRevision)
       return { taskId, task: t, autoBound, overtake: false, assigneeAtSubmit: t.owner ?? t.to ?? null };
     return { taskId, task: t, autoBound, overtake: false, assigneeAtSubmit: null, error: err(409, `task_done:${taskId}`, { state: "done", hint: "任务已完成，不能再交付；领下一个任务，或让管理员 reopen。若这是已 collected 补丁的 rebase 修正，用 POST submissions 带 revision_of=<旧 submission_id>，任务不必 reopen。", use: {
@@ -1703,6 +1719,13 @@ async function resolveSubmissionTask(env: Env, project: string, agentId: string,
                  mine: { method: "GET", path: `/p/${project}/tasks?mine=1` }, }, }) }; }
   const isOwner = t.state === "claimed" && t.owner === agentId; const isAssigned = t.to === agentId && t.state !== "done";
   const isActive = isOwner || activeIds.includes(taskId);
+  const suppliedClaimId = rawClaimId === undefined || rawClaimId === null ? "" : String(rawClaimId).trim();
+  if (suppliedClaimId && t.claim_id && suppliedClaimId !== String(t.claim_id))
+    return { taskId, task: t, autoBound, overtake: false, assigneeAtSubmit: t.owner ?? t.to ?? null, error: json({ error: "stale_claim", task_id: taskId,
+      supplied_claim_id: suppliedClaimId, current_claim_id: t.claim_id, current_owner: t.owner ?? null, task_state: t.state,
+      hint: "本地保存的 claim_id 已被改派/重领替换；不要继续用旧上下文交付。保留补丁，重新 claim 后按新 claim_id 提交。", use: {
+        claim: { method: "POST", path: `/p/${project}/tasks/claim`, body: { task_id: taskId } },
+        mine: { method: "GET", path: `/p/${project}/tasks?mine=1` }, } }, 409) };
   if (!isActive && t.state === "blocked" && !allowOvertake && (t.to === agentId || t.released_by === agentId)) {
     const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)); const rr = await stub.fetch(new Request("https://do/tasks/revive-for-submit", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project, task_id: taskId, agent_id: agentId, sender: agentId }),
@@ -2120,10 +2143,15 @@ function deliveryFormatError(project: string, kind: string, missing: string[]) {
                                checks: { tests: { applicable: false, reason: "doc-only" } } }, hint: "按 required 逐项补齐后重新提交；这是格式门，原样重试不会通过。", use: {
                   receipt_template: { method: "GET", path: `/p/${project}/receipt-template` }, submit: { method: "POST", path: `/p/${project}/submissions` },
                 } }, 422); }
-async function taskMeta(env: Env, project: string, taskId: string): Promise<any | null> {
+async function taskMetaResult(env: Env, project: string, taskId: string): Promise<{ task: any | null; status: number }> {
   const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)); const r = await stub.fetch(new Request("https://do/tasks/get", {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project, task_id: taskId }), }));
-  if (!r.ok) return null; return r.json<any>().catch(() => null); }
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project, task_id: taskId, full: true }), }));
+  if (!r.ok) return { task: null, status: r.status };
+  const data: any = await r.json<any>().catch(() => null);
+  // full:true 返回 { task: {...} }；兼容尚未升级的 DO 只返回扁平元数据。
+  return { task: data?.task ?? data, status: r.status }; }
+async function taskMeta(env: Env, project: string, taskId: string): Promise<any | null> {
+  return (await taskMetaResult(env, project, taskId)).task; }
 async function publishTaskBrief(env: Env, project: string, taskId: string, to: string, reason: string): Promise<any | null> {
   const _tr = await env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project)).fetch(new Request("https://do/tasks/get", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ task_id: taskId, full: true }) })).then((r) => r.ok ? r.json<any>() : null).catch(() => null);
   let t = _tr?.task ?? null;
