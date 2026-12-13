@@ -34,6 +34,14 @@
 
 `deploy-worker.yml` 和 `release.yml` 的发布 job 使用 `environment: production`。如果希望上线前人工审批，在 **Settings → Environments → production** 加 Required reviewers；不加则 push 后自动执行。
 
+### 部署后 Durable Object 的延迟切换（0149 起记录）
+
+Cloudflare 自 2026-10-30 起对 Durable Object 代码更新默认延迟：活跃对象最多继续跑旧代码 **300 秒**，之后重置并采用新代码。因此：
+
+- `/ver` 变成新 `build` 只证明 Worker 已是新代码，**不代表 DO 已切换**；
+- 改了 `worker/src/project-room.ts` 的行为后，等 ≥5 分钟再验收该接口；
+- 本轮 0148 的台账分页就出现了“部署后 4 分钟仍是 37MB 旧响应、第 6 分钟才生效”的现象。
+
 ### 凭据缺失时的行为（0148 起）
 
 `deploy-worker.yml` 不再因缺少 `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` 直接失败（过去每次 push 都在 `Require deployment secrets` 步骤红灯，版本一致性校验根本没跑）：

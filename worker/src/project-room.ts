@@ -1,5 +1,5 @@
 import { taskDirective, continueDirective, withTaskExecutionRule } from "./directive";
-import { pageTaskList, parseTaskFull, parseTaskLimit, parseTaskOffset } from "./task-list";
+import { buildDispatchHealth, parseTaskFull, parseTaskLimit, parseTaskOffset, selectTaskPage, trimTaskForList } from "./task-list";
 import { Env, Msg, Task, ClientEvent, IDLE_AFTER_DEFAULT_S, IDLE_DEFAULT_MESSAGE, IDLE_FOLLOWUP_DEFAULT_S, IDLE_ONLINE_MS } from "./types";
 const LATEST_KEEP = 2000;
 const DEDUPE_TTL_MS = 7 * 86400_000;
@@ -452,11 +452,14 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
   private taskLeaseMs(): number { const sec = Number(this.env.LEASE_TTL_S);
     if (sec === 120) return DEFAULT_TASK_LEASE_MS; return Number.isFinite(sec) && sec > 0 ? Math.round(sec * 1000) : DEFAULT_TASK_LEASE_MS; }
   private async agentMaxParallel(agentId: string): Promise<number> { const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
+    // 客户端心跳会报 client_max_parallel_tasks（它真正能并行跑几件）；服务端配置只能再收紧，不能放大。
+    const clientCap = Number(rec?.client_max_parallel_tasks ?? 0);
+    const cap = Number.isFinite(clientCap) && clientCap >= 1 ? Math.min(MAX_PARALLEL_TASKS, Math.floor(clientCap)) : MAX_PARALLEL_TASKS;
     const configured = Number(rec?.max_parallel_tasks ?? 0);
-    if (Number.isFinite(configured) && configured >= 1) return Math.min(MAX_PARALLEL_TASKS, Math.floor(configured));
+    if (Number.isFinite(configured) && configured >= 1) return Math.min(cap, Math.floor(configured));
     const kind = String(rec?.surface?.kind ?? "").toLowerCase();
-    if (kind === "window" || kind === "tmux") return DEFAULT_SURFACE_PARALLEL;
-    if (kind === "none") return DEFAULT_HEADLESS_PARALLEL; return DEFAULT_SURFACE_PARALLEL; }
+    if (kind === "window" || kind === "tmux") return Math.min(cap, DEFAULT_SURFACE_PARALLEL);
+    if (kind === "none") return Math.min(cap, DEFAULT_HEADLESS_PARALLEL); return Math.min(cap, DEFAULT_SURFACE_PARALLEL); }
   private dispatchStateOf(t: any): string { if (t?.hold === true && !this.isTerminalDispatch(t)) return "held";
     if (t?.state === "open") { const ds = String(t?.dispatch_state ?? "");
       if (ds === "queued" || ds === "notified" || ds === "held") return ds;
@@ -488,10 +491,16 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (pa !== pb) return pa - pb; const da = Number(a?.deadline_at ?? Infinity); const db = Number(b?.deadline_at ?? Infinity);
     if (da !== db) return da - db; return Number(a?.created_at ?? 0) - Number(b?.created_at ?? 0); }
   private retryReady(t: any, now = Date.now()): boolean { return !t?.next_retry_at || Number(t.next_retry_at) <= now; }
-  private async directedInFlight(agentId: string): Promise<number> { if (!agentId) return 0; let n = 0;
-    for (const t of this.st.tasksForTo(agentId)) { if (t.to === agentId && !this.isTerminalDispatch(t)) { const ds = this.dispatchStateOf(t);
-        if (ds === "notified" || ds === "active" || (t.hold === true && t.state === "claimed")) n++; } }
-    return n; }
+  // “在飞”不只看 to=我的 open 通知，还要算已经 claim 到手、租约有效的任务；
+  // 否则节点正在跑一件公共池任务时，服务端仍认为它空闲，继续推定向单，10 分钟后判它“未认领假忙”。
+  private async directedInFlight(agentId: string, now = Date.now()): Promise<number> { if (!agentId) return 0;
+    const ids = new Set<string>();
+    for (const t of this.st.tasksForOwner(agentId)) { if (!t || t.owner !== agentId || t.state !== "claimed") continue;
+      if (Number(t.lease_until ?? 0) <= now) continue; const id = String(t.task_id ?? t.id ?? ""); if (id) ids.add(id); }
+    for (const t of this.st.tasksForTo(agentId)) { if (!t || t.to !== agentId || this.isTerminalDispatch(t)) continue;
+      const ds = this.dispatchStateOf(t); if (ds !== "notified" && ds !== "active") continue;
+      const id = String(t.task_id ?? t.id ?? ""); if (id) ids.add(id); }
+    return ids.size; }
   private async queuePosition(agentId: string, taskId: string): Promise<number> { if (!agentId) return 0; const now = Date.now(); const queued = this.st.tasksForTo(agentId)
       .filter((t: any) => t.to === agentId && t.state === "open" && this.dispatchStateOf(t) === "queued" && this.retryReady(t, now))
       .sort((a: any, b: any) => this.compareQueue(a, b, now)); const idx = queued.findIndex((t: any) => String(t.task_id ?? t.id ?? "") === taskId);
@@ -582,7 +591,10 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       if (!hb || now - hb > RECLAIM_OFFLINE_MS) { skipped++; continue; }
       const sf: any = rec?.surface ?? {}; const wk: any = rec?.work ?? {}; const activeId = String(sf.active_task_id ?? "").trim();
       const taskId = String(t.task_id ?? t.id ?? "");
-      if (!taskId) continue; const activeThis = !!activeId && activeId === taskId;
+      if (!taskId) continue; const workTaskId = String(wk.task_id ?? "").trim();
+      // surface.active_task_id 指向这单，但 work 明确在跑另一件：这是客户端串台，不是“收到不 claim”，别判假忙。
+      if (workTaskId && workTaskId !== taskId) { skipped++; continue; }
+      const activeThis = !!activeId && activeId === taskId;
       if (!activeThis) { if (activeId || String(wk.state ?? "").toLowerCase() === "busy") { skipped++; continue; }
         const surfaceState = String(sf.state ?? "").toLowerCase();
         if (surfaceState && surfaceState !== "idle") { skipped++; continue; } }
@@ -1136,7 +1148,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       if (!active) return json({ error: "target_not_found", to }, 422);
       if (b.enforce_agent_limit === true) { const load = await this.activeTaskLoad(to); const limit = await this.activeTaskLimit(to);
         if (load.active_tasks >= limit)
-          return json({ error: "agent_task_limit_exceeded", active_tasks: load.active_tasks, limit, task_ids: load.task_ids, hint: "先完成或释放部分任务，再认领新任务；定向任务不受这个上限限制。", use: {
+          return json({ error: "agent_task_limit_exceeded", active_tasks: load.active_tasks, limit, task_ids: load.task_ids, hint: "先完成或释放部分任务，再认领新任务；管理员推送到名下的排队提示不占坑，但节点自己 claim（含定向单）同样受单节点并发上限约束。", use: {
                           mine: { method: "GET", path: `/p/${project}/tasks?mine=1` },
                           release: { method: "POST", path: `/p/${project}/tasks/release`, required_scope: "tasks.release",
                                      body_template: { task_id: "<task_id>", state: "open", note: "<reason>" } }, } }, 409); } }
@@ -1230,6 +1242,9 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         hold_reason: String(t.hold_reason ?? "").trim() || "管理侧暂停", hold_at: Number(t.hold_at ?? 0) || null, hold_by: t.hold_by ?? "admin",
         hint: "任务已被管理侧 Hold，暂停领取和开发；等管理台解除 Hold 后再 claim，不要换 task_id 反复试。",
         use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409);
+    // 终态要先于归属判断：任务已 done/改派后，旧节点再来 claim 应得到 already_done，而不是误导性的 not_your_task。
+    if (t.state === "done") return json({ error: "already_done", state: t.state, hint: "任务已完成或被管理侧收走，不能再次 claim；用 tasks?mine=1 看自己的新单。",
+      use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` }, claim_next: { method: "POST", path: `/p/${project}/tasks/claim-next`, required_scope: "tasks.claim" } } }, 409);
     if (t.to && !this.isToMe(t.to, b.agent_id)) return json({ error: "not_your_task", task_id: t.task_id ?? t.id,
       to: t.to ?? null, dispatch_state: this.dispatchStateOf(t), queued_owner: t.to ?? null, hint: "这是别的节点的定向任务，claim 会被拒；用 tasks?mine=1 只看自己的任务。",
       use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 403);
@@ -1274,11 +1289,21 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       return json({ error: "locked", state: t.state, owner: t.owner, lease_until: t.lease_until, hint: "任务在别人名下且租约未过期；等 lease_until 到期后再 claim，或换下一个任务。",
         use: { claim_next: { method: "POST", path: `/p/${project}/tasks/claim-next`, required_scope: "tasks.claim" },
                mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409); const lease = now + this.taskLeaseMs();
+    // 定向任务过去只在 dispatch_state=queued 时查上限，notified 的定向单可被无限领走（muse-ext-001 一次占 19 件）。
+    // 这里对所有“新 claim”统一查活跃上限，已在自己名下且租约有效的 claim 早在上面的 already 分支返回。
+    if (t.state === "open" || t.state === "released" || (t.state === "claimed" && Number(t.lease_until ?? 0) < now)) {
+      const load = await this.activeTaskLoad(b.agent_id, String(t.task_id ?? t.id ?? "")); const limit = await this.activeTaskLimit(b.agent_id);
+      if (load.active_tasks >= limit) return json({ error: "agent_task_limit_exceeded", active_tasks: load.active_tasks, limit, task_ids: load.task_ids, retryable: false,
+        hint: "先完成或释放部分任务，再领取新任务；定向任务同样受单节点并发上限约束，不要再换个 task_id 继续领。",
+        use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` }, release: { method: "POST", path: `/p/${project}/tasks/release`, required_scope: "tasks.release",
+          body_template: { task_id: "<task_id>", state: "open", note: "<reason>" } } } }, 409); }
     const claimActive = t.state === "claimed" && t.owner === b.agent_id && Number(t.lease_until ?? 0) > now;
     const claimId = claimActive && t.claim_id ? String(t.claim_id) : `claim-${crypto.randomUUID()}`; const claimedAt = claimActive ? Number(t.claimed_at ?? now) : now;
     const claimEpoch = claimActive ? Number(t.claim_epoch ?? 0) : Number(t.claim_epoch ?? t.owner_epoch ?? 0) + 1;
     const claimedTask = { ...t, state: "claimed", owner: b.agent_id, released_by: null, claim_id: claimId, claimed_at: claimedAt, claim_epoch: claimEpoch, owner_epoch: claimEpoch,
-                   state_version: Number(t.state_version ?? 0) + (claimActive ? 0 : 1), prompt_sent_at: null, prompt_acked_at: null, started_at: null,
+                   state_version: Number(t.state_version ?? 0) + (claimActive ? 0 : 1),
+                   // 保留已推送过提示词的证据；claim 响应本身就是一次投递，从未推送过的补 now。
+                   prompt_sent_at: Number(t.prompt_sent_at ?? 0) || now, prompt_acked_at: null, started_at: null,
                    dispatch_state: "active", claim_only: false, lease_until: lease, updated_at: now }; await this.markAgentAlive(b.agent_id, true);
     await this.clearAgentUnclaimed(b.agent_id); await this.st.put(`task:${b.task_id}`, claimedTask);
     await this.append({ project: b.project, sender: b.agent_id, topic: "task", kind: "claimed",
@@ -1660,8 +1685,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       task_id: t.task_id ?? t.id, state: t.state, owner: t.owner ?? null, to: t.to ?? null, project: t.project ?? this.projectName(), dispatch_state: this.dispatchStateOf(t),
       dispatch_count: Number(t.dispatch_count ?? 0), notified_at: Number(t.notified_at ?? 0) || null, }); }
   private async activeTaskLimit(agentId: string): Promise<number> { const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
+    // 客户端只有一个执行槽时，claim 上限也必须跟着收：否则会像 muse-ext-001 一样名下压 22 件、心跳只跑 1 件。
+    const clientCap = Number(rec?.client_max_parallel_tasks ?? 0);
+    const cap = Number.isFinite(clientCap) && clientCap >= 1 ? Math.min(MAX_ACTIVE_TASKS, Math.floor(clientCap)) : MAX_ACTIVE_TASKS;
     const raw = Number(rec?.max_active_tasks ?? 0);
-    if (Number.isFinite(raw) && raw >= 1) return Math.min(MAX_ACTIVE_TASKS, Math.floor(raw)); return ACTIVE_TASK_LIMIT; }
+    if (Number.isFinite(raw) && raw >= 1) return Math.min(cap, Math.floor(raw)); return Math.min(cap, ACTIVE_TASK_LIMIT); }
   private async activeTaskLoad(agentId: string, excludeTaskId = ""): Promise<{ active_tasks: number; task_ids: string[] }> { const now = Date.now();
     const ids: string[] = [];
     for (const t of this.st.tasksForOwner(agentId)) { if (!t || t.state !== "claimed" || t.owner !== agentId || Number(t.lease_until ?? 0) <= now) continue;
@@ -1696,15 +1724,19 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     } else {
       sourceTasks = sf ? this.st.tasksWithState(sf) : [...this.st.tasks.values()];
     }
-    const r = { values: () => sourceTasks }; const agents = new Map<string, any>();
-    for (const a of (await this.st.list<any>({ prefix: "agent:" })).values()) agents.set(a.agent_id, a); const queuedBy = new Map<string, any[]>();
-    for (const t of r.values()) { const anyT: any = t;
-      if (anyT.hold === true || !anyT.to || anyT.state !== "open" || this.dispatchStateOf(anyT) !== "queued" || !this.retryReady(anyT, now)) continue;
+    // 1.3 万条任务时先切片再 enrich：以前对全量逐条算 effective_priority/在线态，单页 2–6 秒。
+    const sel = selectTaskPage(sourceTasks, { q, limit, offset });
+    const agents = new Map<string, any>();
+    for (const a of (await this.st.list<any>({ prefix: "agent:" })).values()) agents.set(a.agent_id, a);
+    // 队列位置始终按全项目 open 队列算，避免筛选后位置跳变。
+    const queuedBy = new Map<string, any[]>();
+    for (const anyT of this.st.tasksWithStates("open")) {
+      if (anyT.hold === true || !anyT.to || this.dispatchStateOf(anyT) !== "queued" || !this.retryReady(anyT, now)) continue;
       const list = queuedBy.get(String(anyT.to)) ?? []; list.push(anyT); queuedBy.set(String(anyT.to), list); }
     const queuePos = new Map<string, number>();
     for (const [to, list] of queuedBy) { list.sort((a: any, b: any) => this.compareQueue(a, b, now));
       list.forEach((t: any, i: number) => queuePos.set(String(t.task_id ?? t.id ?? ""), i + 1)); }
-    const tasks = [...r.values()].map((t: any) => { const ownerSeen = t.owner ? this.seenMs(agents.get(t.owner)) : 0; const toSeen = t.to ? this.seenMs(agents.get(t.to)) : 0;
+    const tasks = sel.tasks.map((t: any) => { const ownerSeen = t.owner ? this.seenMs(agents.get(t.owner)) : 0; const toSeen = t.to ? this.seenMs(agents.get(t.to)) : 0;
       const ownerAge = ownerSeen > 0 ? now - ownerSeen : Infinity; const toAge = toSeen > 0 ? now - toSeen : Infinity; const deadlineAt = Number(t.deadline_at ?? 0) || null;
       const ownerActive = t.owner ? String((agents.get(t.owner) as any)?.surface?.active_task_id ?? "").trim() : "";
       return {...t, priority: clampPriority(t.priority), effective_priority: this.effectivePriority(t, now), deadline_at: deadlineAt,
@@ -1719,17 +1751,14 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         to_online: !t.owner && t.to ? toAge <= 300_000 : null,
         to_alive: !t.owner && t.to ? (toAge <= 120_000 ? "alive" : toAge <= 300_000 ? "late" : "offline") : null, pending_review: Number(t.pending_review ?? 0), };
     });
-    // 派单健康度按整个项目算（agent 过滤时只看该节点），否则筛选 done 也会把 claimed 的堆积藏起来。
-    // healthTasks 必须带 started（来自心跳），否则 raw 任务全是 not_started。
-    const startedSet = new Set<string>();
-    for (const t of this.st.tasks.values()) { const anyT: any = t; if (anyT.state !== "claimed" || !anyT.owner) continue;
-      const act = String((agents.get(anyT.owner) as any)?.surface?.active_task_id ?? "").trim(); const id = String(anyT.task_id ?? anyT.id ?? "");
-      if (act && act === id) startedSet.add(id); }
-    const healthSource = af ? this.st.tasksForActor(af) : [...this.st.tasks.values()];
-    const healthTasks = healthSource.map((t: any) => ({ state: t.state, prompt_sent_at: t.prompt_sent_at, claimed_at: t.claimed_at,
-      started: startedSet.has(String(t.task_id ?? t.id ?? "")) }));
-    const page = pageTaskList({ tasks, healthTasks, q, limit, offset, full, now });
-    const body = jsonBody({ ...page, generated_at: new Date(now).toISOString() });
+    // 派单健康度只看 claimed（最多几十条），按整个项目算；agent 过滤时只看该节点。
+    const claimed = (af ? this.st.tasksForActor(af) : this.st.tasksWithState("claimed")).filter((t: any) => t && t.state === "claimed");
+    const healthTasks = claimed.map((t: any) => { const act = t.owner ? String((agents.get(t.owner) as any)?.surface?.active_task_id ?? "").trim() : "";
+      return { state: t.state, prompt_sent_at: t.prompt_sent_at, notified_at: t.notified_at, claimed_at: t.claimed_at,
+               started: !!act && act === String(t.task_id ?? t.id ?? "") }; });
+    const trimmed = tasks.map((t: any) => trimTaskForList(t, full, now));
+    const body = jsonBody({ tasks: trimmed, total: sel.total, offset: sel.offset, limit: sel.limit, has_more: sel.has_more, next_offset: sel.next_offset,
+      counts: sel.counts, dispatch_health: buildDispatchHealth(healthTasks, now), full, generated_at: new Date(now).toISOString() });
     this.listTasksCache = { key: ckey, body }; return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
   private adminReason(b: any): string { return String(b?.reason ?? "").trim().slice(0, 240); }
   private activeLease(t: any, now = Date.now()): boolean { return t?.state === "claimed" && !!t.owner && Number(t.lease_until ?? 0) > now; }
@@ -2367,13 +2396,15 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     for (const a of agents) if (this.agentStuck(a, now)) stuckOwners.add(String(a.agent_id ?? ""));
     for (const a of agents) { const since = Number(a.ghost_since_ms ?? 0);
       if (since && now - since >= ghostGrace) stuckOwners.add(String(a.agent_id ?? "")); }
-    if (!stuckOwners.size) return { moved: 0, skipped: "no_stuck_owner" }; const busy = new Set<string>();
-    for (const t of tasks) { if (!t?.to || this.isTerminalDispatch(t)) continue;
-      if (["queued", "notified", "active"].includes(this.dispatchStateOf(t))) busy.add(String(t.to)); }
+    if (!stuckOwners.size) return { moved: 0, skipped: "no_stuck_owner" };
+    // 改派目标必须真的还有空位：按“已 claim + 已投通知”的总量算，而不是只看它名下 queued 的 open 单。
+    const saturated = new Set<string>();
+    for (const a of agents) { const id = String(a.agent_id ?? ""); if (!id) continue;
+      const load = await this.directedInFlight(id, now); const max = await this.agentMaxParallel(id); if (load >= max) saturated.add(id); }
     const healthy = agents.filter((a: any) => { const id = String(a.agent_id ?? "");
       if (!id || stuckOwners.has(id)) return false; const hb = Number(a.last_hb_ms ?? 0);
       if (!hb || now - hb >= RECLAIM_OFFLINE_MS) return false;
-      if (busy.has(id)) return false; return true; }); const candidates = tasks.filter((t: any) => { if (!t || !t.to || t.state !== "open") return false;
+      if (saturated.has(id)) return false; return true; }); const candidates = tasks.filter((t: any) => { if (!t || !t.to || t.state !== "open") return false;
       if (!stuckOwners.has(String(t.to))) return false; const ds = this.dispatchStateOf(t);
       if (ds !== "notified" && ds !== "queued") return false; const since = Number(ds === "notified" ? (t.notified_at ?? t.updated_at ?? t.created_at ?? now)
                                               : (t.updated_at ?? t.created_at ?? now)); return now - since >= (ds === "notified" ? 10 * 60_000 : RECLAIM_MIN_IDLE_MS);
