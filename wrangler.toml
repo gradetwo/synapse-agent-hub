@@ -47,8 +47,11 @@ HEARTBEAT_LATE_S = "300"
 HEARTBEAT_OFFLINE_S = "600"
 LEASE_TTL_S = "43200"
 # 0 = 除非租约到期/离线/管理侧 reclaim，不凭 surface idle 自动抢单；
-# 1 = 恢复旧的 owner_idle_* 自动回收/重派行为。
-ORPHAN_INTERACTIVE_RECLAIM = "0"
+# 1 = 恢复旧的 owner_idle_* 自动回收/重派行为（0150 起交互节点默认开启，但走“疑似→确认窗口→重派”两段，
+#     阈值 ORPHAN_INTERACTIVE_MS 默认 45 分钟、ORPHAN_CONFIRM_MS 默认 10 分钟，避免一次抖动误回收）。
+ORPHAN_INTERACTIVE_RECLAIM = "1"
+ORPHAN_INTERACTIVE_MS = "2700000"
+ORPHAN_CONFIRM_MS = "600000"
 ORPHAN_HEADLESS_RECLAIM = "0"
 MAX_SUBMISSION_MB = "100"
 # S2：交付 base 提交/合入提交的远端存在性检查；留空则只做 patch 结构校验。

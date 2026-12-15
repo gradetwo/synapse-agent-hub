@@ -580,6 +580,35 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
                  effective_priority: this.effectivePriority(t), deadline_at: t.deadline_at ?? null, attempts: Number(t.attempts ?? 0), retried,
                  directive: taskDirective(next, project, { source: "dispatch" }),...extra }, dedupe_key: `task-dispatch:${taskId}:${count}`, });
     return { notified: true, dispatch_state: "notified", seq, max_parallel: max }; }
+  // 节点已在执行、但没有回 claim：按“工作面证据”代其落 claim。
+  // 线上常见故障是节点收到下发后直接开干、claim 调用丢了，10 分钟后通知过期被重新排队，
+  // 交付时又会 409 task_not_claimed。这里只在 surface/work 同时指向该任务且都 busy 时兜底绑定，
+  // 给客户端 60 秒正常 claim 的机会。
+  private async adoptExecutingClaims(now: number) {
+    const tasks = this.st.tasksWithState("open"); let adopted = 0;
+    for (const t of tasks) {
+      if (!t || t.state !== "open" || !t.to || t.hold === true || t.claim_only === true) continue;
+      const ds = this.dispatchStateOf(t); if (ds !== "notified" && ds !== "queued") continue;
+      const agentId = String(t.to); const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
+      const hb = Number(rec?.last_hb_ms ?? 0); if (!hb || now - hb > RECLAIM_OFFLINE_MS) continue;
+      const sf: any = rec?.surface ?? {}; const wk: any = rec?.work ?? {}; const id = String(t.task_id ?? t.id ?? "");
+      if (String(sf.active_task_id ?? "") !== id || String(wk.task_id ?? "") !== id) continue;
+      if (String(sf.state ?? "") !== "busy" || String(wk.state ?? "") !== "busy") continue;
+      if (now - Number(t.notified_at ?? t.updated_at ?? t.created_at ?? now) < 60_000) continue;
+      if (t.requirements && capabilityShortfall(t.requirements, rec).length) continue;
+      const lease = now + this.taskLeaseMs(); const claimId = `claim-${crypto.randomUUID()}`;
+      const claimEpoch = Number(t.claim_epoch ?? t.owner_epoch ?? 0) + 1;
+      const claimed = { ...t, state: "claimed", owner: agentId, claim_id: claimId, claim_epoch: claimEpoch, owner_epoch: claimEpoch,
+        claimed_at: now, lease_until: lease, dispatch_state: "active", claim_only: false, updated_at: now,
+        adopted_claim: true, adopted_claim_at: now };
+      await this.st.put(`task:${id}`, claimed); await this.clearAgentUnclaimed(agentId); adopted++;
+      await this.append({ project: String(t.project ?? this.projectName()), sender: "system", topic: "task", kind: "claimed", to: agentId,
+        payload: { task_id: id, title: t.title ?? "", owner: agentId, adopted: true, lease_until: lease,
+          message: "服务端检测到你已在实际执行该任务但未 claim，已代绑 claim；后续交付直接按该任务提交即可。" },
+        dedupe_key: `adopt-claim:${id}:${claimId}` }).catch(() => {});
+    }
+    return { adopted };
+  }
   private async expireUnclaimedNotifications(now: number) { const staleMs = Math.max(60_000, Number((this.env as any).NOTIFIED_STALE_MS ?? NOTIFIED_STALE_MS));
     const publicMs = Math.max(staleMs, Number((this.env as any).NOTIFIED_PUBLIC_MS ?? NOTIFIED_PUBLIC_MS));
     const maxAttempts = Math.max(1, Number((this.env as any).NOTIFIED_MAX_ATTEMPTS ?? NOTIFIED_MAX_ATTEMPTS)); const tasks = this.st.tasksWithState("open"); let requeued = 0;
@@ -2303,6 +2332,56 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (!id) return; const rec: any = await this.st.get(`agent:${id}`).catch(() => null);
     if (!rec || !Number(rec.unclaimed_since_ms ?? 0)) return; await this.st.put(`agent:${id}`, {...rec, unclaimed_since_ms: null, unclaimed_last_ms: 0, unclaimed_count: 0,
       unclaimed_task_id: null, }); }
+  // 清理“投递未认领”的陈旧标记：标记指向的任务已经不在该节点名下（完成/改派/退回）时必须清，
+  // 否则 agentStuck 恒真 → 该节点永远不再被派单，也永远没机会 claim 来触发清除（线上曾锁死 2 天）。
+  // 保守起见：任务仍是它待领的 notified/active 时不清；只有超过 2 小时且节点确实双 idle 才兜底清。
+  private async clearStaleUnclaimed(rec: any, now: number): Promise<boolean> {
+    const id = String(rec?.agent_id ?? "").trim(); const since = Number(rec?.unclaimed_since_ms ?? 0);
+    if (!id || !since) return false;
+    const taskId = String(rec?.unclaimed_task_id ?? "").trim(); let stale = !taskId;
+    if (!stale) {
+      const t: any = await this.st.get(`task:${taskId}`).catch(() => null);
+      if (!t) stale = true; else {
+        const owner = String(t.owner ?? ""); const toMe = String(t.to ?? "") === id;
+        const claimedByMe = t.state === "claimed" && owner === id;
+        const pendingDelivery = t.state === "open" && toMe && ["notified", "active"].includes(this.dispatchStateOf(t));
+        if (!claimedByMe && !pendingDelivery) stale = true;
+        else if (now - since >= 2 * 3600_000) { const sf: any = rec.surface ?? {}; const wk: any = rec.work ?? {};
+          if (!String(sf.active_task_id ?? "").trim() && String(sf.state ?? "") === "idle" && String(wk.state ?? "") !== "busy") stale = true; }
+      }
+    }
+    if (!stale) return false;
+    await this.st.put(`agent:${id}`, { ...rec, unclaimed_since_ms: null, unclaimed_last_ms: 0, unclaimed_count: 0, unclaimed_task_id: null });
+    rec.unclaimed_since_ms = null; rec.unclaimed_last_ms = 0; rec.unclaimed_count = 0; rec.unclaimed_task_id = null;
+    await this.append({ project: this.projectName(), sender: "system", topic: "alert", kind: "unclaimed_flag_cleared", to: "admin",
+      payload: { agent_id: id, cleared_task_id: taskId || null, age_ms: Math.max(0, now - since),
+        message: "未认领标记指向的任务已不在该节点名下（或节点双 idle 超 2 小时），标记自动清除，恢复派单。" },
+      dedupe_key: `unclaimed-clear:${id}:${taskId || "none"}:${since}` }).catch(() => {});
+    return true; }
+  // blocked 原因补录只做一次：历史实现把 `now` 放进 dedupe_key，且把兜底文案仍判为“缺原因”，
+  // 导致同一任务每个 tick 追加一条告警、updated_at 永远刷新（线上单个任务刷了 2700+ 条）。
+  private async backfillBlockedReasons(tasks: any[], now: number) {
+    let backfilled = 0;
+    for (const t of tasks) {
+      const id = String(t?.task_id ?? t?.id ?? ""); if (!id) continue;
+      const k = `task:${id}`; const reason = String(t?.blocked_reason ?? "").trim();
+      const reasonMissing = !reason || reason === BLOCKED_REASON_FALLBACK || reason.startsWith("未填写阻塞原因");
+      if (!reasonMissing) { if (t.blocked_reason_backfilled === true) await this.st.put(k, { ...t, blocked_reason_backfilled: false }); continue; }
+      if (t.blocked_reason_backfilled === true) continue;
+      const next = { ...t, blocked_at: Number(t.blocked_at ?? 0) || now, blocked_reason: reason || BLOCKED_REASON_FALLBACK,
+        blocked_reason_missing: true, blocked_reason_backfilled: true, blocked_by: t.blocked_by ?? t.released_by ?? null,
+        ...(reason ? {} : { updated_at: now }) };
+      await this.st.put(k, next);
+      // 已有兜底文案的历史任务：只打标止血，不再补发告警，也不刷新 updated_at（否则永远显示“刚刚更新”）。
+      if (reason) continue;
+      backfilled++;
+      await this.append({ project: String(t.project ?? this.projectName()),
+        sender: "system", topic: "alert", kind: "blocked_reason_backfilled", to: "admin", payload: { task_id: id,
+          blocked_reason: next.blocked_reason, blocked_by: next.blocked_by, message: "blocked 任务缺少可读原因，已补兜底文案；请 owner/管理台补录真实原因。" },
+        dedupe_key: `blocked-reason-backfill:${id}` }).catch(() => {});
+    }
+    return { scanned: tasks.length, backfilled };
+  }
   private agentStuck(rec: any, now: number): boolean { if (!rec) return false; const hb = Number(rec.last_hb_ms ?? 0);
     if (!hb || now - hb > RECLAIM_OFFLINE_MS) return false;
     if (Number(rec.unclaimed_since_ms ?? 0) > 0) return true;
@@ -2360,7 +2439,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     return { released, agents: ghost.size }; }
   private async flagStuckAgents(now: number) { const stuck: any[] = [];
     for (const a of (await this.st.list<any>({ prefix: "agent:" })).values()) { const id = String(a.agent_id ?? "");
-      if (!id) continue; const isStuck = this.agentStuck(a, now); const since = Number(a.stuck_since_ms ?? 0);
+      if (!id) continue; await this.clearStaleUnclaimed(a, now).catch(() => false); const isStuck = this.agentStuck(a, now); const since = Number(a.stuck_since_ms ?? 0);
       if (isStuck) { const started = since || now; const alertCount = Number(a.stuck_alert_count ?? (since ? 1 : 0));
         const lastAlert = Number(a.stuck_last_alert_ms ?? since ?? 0); let nextCount = alertCount; let nextLast = lastAlert;
         const unclaimed = Number(a.unclaimed_since_ms ?? 0) > 0; const deliveryFailures = Number(a.delivery_health?.consecutive_failures ?? 0);
@@ -2428,15 +2507,26 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       if (!idleSurface || s.active_task_id) continue;
       if (!interactive && !isHeadless) continue;
       if (workState === "busy") continue; const id = String(t.task_id ?? t.id ?? "");
-      const claimKey = String(t.claim_id ?? "") || String(t.claimed_at ?? "noclaim"); const allowOrphanReclaim = isHeadless
-        ? String((this.env as any).ORPHAN_HEADLESS_RECLAIM ?? "0") === "1"
-        : String((this.env as any).ORPHAN_INTERACTIVE_RECLAIM ?? "0") === "1";
-      if (!allowOrphanReclaim) { if (isHeadless) { headlessSkipped++; } else { interactiveSkipped++; await this.append({
-            project: String((t as any).project ?? this.projectName()), sender: "system", topic: "alert", kind: "orphan_claim_suspect", to: "admin", payload: {
-              task_id: id, title: t.title ?? "", owner: t.owner, surface_kind: kind || null, surface_state: String(s.state ?? ""),
-              claim_id: String(t.claim_id ?? "") || null, claimed_for_ms: Math.max(0, now - Number(t.claimed_at ?? t.updated_at ?? now)), message: "交互节点自报 idle 且 active_task_id 为空；默认不自动重派，"
-                + "避免误回收。请节点确认，或由管理侧 reclaim/reassign。", }, dedupe_key: `orphan-suspect:${id}:${claimKey}`, }).catch(() => {}); }
-        continue; }
+      const claimedAt = Number(t.claimed_at ?? t.updated_at ?? now); const claimKey = String(t.claim_id ?? "") || String(t.claimed_at ?? "noclaim");
+      // 交互节点默认开启回收，但走两段确认：先登记疑似并告警，确认窗口（默认 10 分钟）后仍 idle 才重派，
+      // 避免一次抖动就误回收。阈值 ORPHAN_INTERACTIVE_MS 默认 45 分钟。
+      const allowHeadless = String((this.env as any).ORPHAN_HEADLESS_RECLAIM ?? "0") === "1";
+      const allowInteractive = String((this.env as any).ORPHAN_INTERACTIVE_RECLAIM ?? "1") === "1";
+      const interactiveMs = Math.max(minMs, Number((this.env as any).ORPHAN_INTERACTIVE_MS ?? 45 * 60_000));
+      const confirmMs = Math.max(60_000, Number((this.env as any).ORPHAN_CONFIRM_MS ?? 10 * 60_000));
+      const suspectAlert = (why: string) => this.append({ project: String((t as any).project ?? this.projectName()), sender: "system", topic: "alert",
+            kind: "orphan_claim_suspect", to: "admin", payload: { task_id: id, title: t.title ?? "", owner: t.owner, surface_kind: kind || null,
+              surface_state: String(s.state ?? ""), claim_id: String(t.claim_id ?? "") || null, claimed_for_ms: Math.max(0, now - claimedAt),
+              message: why }, dedupe_key: `orphan-suspect:${id}:${claimKey}`, }).catch(() => {});
+      if (isHeadless) { if (!allowHeadless) { headlessSkipped++; continue; } }
+      else {
+        if (!allowInteractive) { interactiveSkipped++; await suspectAlert("交互节点自报 idle 且 active_task_id 为空；自动回收已关闭（ORPHAN_INTERACTIVE_RECLAIM=0），请节点确认或管理侧 reclaim/reassign。"); continue; }
+        if (now - claimedAt < interactiveMs) continue;
+        const suspectAt = Number((t as any).orphan_suspect_at ?? 0); const sameClaim = String((t as any).orphan_suspect_claim ?? "") === claimKey;
+        if (!sameClaim || !suspectAt) { await this.st.put(`task:${id}`, { ...t, orphan_suspect_at: now, orphan_suspect_claim: claimKey });
+          interactiveSkipped++; await suspectAlert("交互节点自报 idle 且 active_task_id 为空，claim 疑似未执行；已登记，确认窗口后仍 idle 将自动重派。"); continue; }
+        if (now - suspectAt < confirmMs) { interactiveSkipped++; continue; }
+      }
       if (claimKey && String(t.orphan_released_claim ?? "") === claimKey) continue; const leaseUntil = Number(t.lease_until ?? 0); const orphanReason = interactive
         ? "owner_idle_no_active：节点自报 idle 且 active_task_id 为空，claim 未在执行，已重新下发" : "owner_idle_headless：headless 节点自报 idle 且无 active_task_id，claim 已退回公共池"; const base: any = { ...t, state: "open", owner: null, lease_until: 0, updated_at: now,
         orphan_released_at: now, orphan_released_claim: claimKey, reclaimed_at: now, reclaimed_from: t.owner, reclaim_trigger: "owner_idle_no_active" }; const draft: any = interactive
@@ -2604,13 +2694,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const openTasks = this.st.tasksWithState("open"); const claimedTasks = this.st.tasksWithState("claimed"); const blockedTasks = this.st.tasksWithState("blocked");
     const claimableHeal = await this.healOpenTaskStates(now, openTasks).catch((e: any) => {
       console.warn("claimable task heal failed", e?.message ?? e); return { healed: 0, scanned: 0 }; });
-    for (const t of blockedTasks) { const k = `task:${String((t as any).task_id ?? (t as any).id ?? "")}`; const reason = String((t as any).blocked_reason ?? "").trim();
-      if (reason && reason !== BLOCKED_REASON_FALLBACK && !reason.startsWith("未填写阻塞原因")) continue; const next = {...t, blocked_at: Number((t as any).blocked_at ?? 0) || now,
-        blocked_reason: reason || BLOCKED_REASON_FALLBACK, blocked_reason_missing: true, blocked_by: (t as any).blocked_by ?? (t as any).released_by ?? null, updated_at: now,
-      }; await this.st.put(k, next); await this.append({ project: String((t as any).project ?? this.projectName()),
-        sender: "system", topic: "alert", kind: "blocked_reason_backfilled", to: "admin", payload: { task_id: (t as any).task_id ?? (t as any).id,
-                   blocked_reason: next.blocked_reason, blocked_by: next.blocked_by, message: "blocked 任务缺少可读原因，已补兜底文案；请 owner/管理台补录真实原因。" },
-        dedupe_key: `blocked-reason-backfill:${(t as any).task_id ?? (t as any).id}:${now}`, }).catch(() => {}); }
+    const reasonBackfill = await this.backfillBlockedReasons(blockedTasks, now).catch((e: any) => {
+      console.warn("blocked reason backfill failed", e?.message ?? e); return { scanned: 0, backfilled: 0 }; });
     const renewBefore = now + Math.floor(this.taskLeaseMs() / 2);
     for (const t of claimedTasks) { if (t.state !== "claimed" || !t.owner) continue; const k = `task:${String((t as any).task_id ?? (t as any).id ?? "")}`; const ownerId = String(t.owner); const ownerHb = hbBy.get(ownerId) ?? 0;
       const wsAlive = this.hasLiveWebSocket(ownerId);
@@ -2640,6 +2725,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         await this.appendReclaimAudit(String((t as any).project ?? this.projectName()), t, { reason: `lease_expired：租约到期（原至 ${new Date(leaseUntil).toISOString()}）`,
           trigger: "cron:tick", action: "release_to_pool", actor: "system:cron", extra: { expired_at: leaseUntil }, }); reclaimed++; } }
     const deadOwner = await this.releaseDeadOwnerClaims(now).catch((e: any) => { console.warn("dead owner release failed", e?.message ?? e); return { released: 0 }; });
+    const adopted = await this.adoptExecutingClaims(now).catch((e: any) => { console.warn("adopt executing claims failed", e?.message ?? e); return { adopted: 0 }; });
     const orphan = await this.releaseOrphanClaims(now).catch((e: any) => { console.warn("orphan claim release failed", e?.message ?? e); return { released: 0 }; });
     const notifiedRetry = await this.expireUnclaimedNotifications(now).catch((e: any) => { console.warn("notified expiry failed", e?.message ?? e);
       return { requeued: 0, released: 0, cleared_active: 0, skipped: 0 }; }); const queuePromotion = await this.promoteIdleQueues(now).catch((e: any) => {
@@ -2656,8 +2742,9 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       console.warn("rebalance failed", e?.message ?? e); return { moved: 0, skipped: "error" }; }); const project = String(b?.project ?? "").trim();
     const idle = project ? await this.idleTick(project) : { reminded: 0, flagged: 0 }; const webhook = await this.flushWebhooks(); const retry = await this.processRetries();
     return json({ ok: true, reclaimed, claimable_heal: claimableHeal, dead_owner: deadOwner, orphan, notified_retry: notifiedRetry, queue_promotion: queuePromotion,
-                  ghost: { agents: ghostFlag.agents, released: ghost.released }, stuck: { agents: stuckFlag.stuck, failover }, settled, dedupe,
+                  adopted, ghost: { agents: ghostFlag.agents, released: ghost.released }, stuck: { agents: stuckFlag.stuck, failover }, settled, dedupe,
                   blocked: { total: blocked.total, stale: blocked.stale, missing_reason: blocked.missing_reason, missing_unblock: blocked.missing_unblock,
-                             oldest_ms: blocked.oldest_ms, alerted: blocked.alerted }, stalled, rebalanced: balance, webhook, retry, ...idle }); } }
+                             oldest_ms: blocked.oldest_ms, alerted: blocked.alerted }, reason_backfill: reasonBackfill,
+                  stalled, rebalanced: balance, webhook, retry, ...idle }); } }
 function jsonBody(value: unknown): string { return JSON.stringify(value, (key, val) => key === "stack" || key === "stackTrace" ? undefined : val); }
 function json(o: unknown, status = 200) { return new Response(jsonBody(o), { status, headers: { "content-type": "application/json" } }); }
