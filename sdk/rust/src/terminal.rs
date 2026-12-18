@@ -57,6 +57,9 @@ pub fn deliver_no_verify(target: &str, text: &str, enter: bool) -> Result<bool, 
 pub fn deliver(target: &str, text: &str, marker: &str, enter: bool) -> Result<bool, String> {
     match backend_for_target(target) { Backend::Herdr => herdr::deliver(target, text, marker, enter), Backend::Tmux => tmux::deliver(target, text, marker, enter) }
 }
+pub fn looks_busy(target: &str) -> bool {
+    match backend_for_target(target) { Backend::Herdr => false, Backend::Tmux => tmux::looks_busy(target) }
+}
 
 fn herdr_env() -> bool {
     std::env::var("HERDR_ENV").ok().as_deref() == Some("1") || std::env::var("HERDR_PANE_ID").ok().filter(|s| !s.trim().is_empty()).is_some()

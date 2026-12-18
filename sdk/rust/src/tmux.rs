@@ -36,6 +36,9 @@ pub fn list_panes() -> Result<Vec<PaneInfo>, String> { let out = run(&["list-pan
     Ok(panes) }
 pub fn capture(target: &str, lines: usize) -> Result<String, String> { let start = format!("-{}", lines.max(1));
     run(&["capture-pane", "-p", "-J", "-t", target, "-S", &start]) }
+pub fn pane_text_busy(text: &str) -> bool { let lower = text.to_lowercase();
+    ["esc to interrupt", "ctrl+c to interrupt", "press esc to interrupt"].iter().any(|m| lower.contains(m)) }
+pub fn looks_busy(target: &str) -> bool { capture(target, 16).map(|t| pane_text_busy(&t)).unwrap_or(false) }
 fn contains_marker_prefix(hay: &str, prefix: &str) -> bool { if prefix.is_empty() { return false; }
     let mut offset = 0;
     while let Some(pos) = hay[offset..].find(prefix) { let end = offset + pos + prefix.len();
@@ -77,6 +80,11 @@ pub fn deliver(target: &str, text: &str, marker: &str, enter: bool) -> Result<bo
 #[cfg(test)]
 mod tests {
     use super::contains_marker_prefix;
+    #[test]
+    fn pane_busy_detects_tui_interrupt_hint() { use super::pane_text_busy;
+        assert!(pane_text_busy("\u{25c7} Running tool\u{2026} (12s \u{2022} esc to interrupt)"));
+        assert!(pane_text_busy("thinking (3s \u{2022} Ctrl+C to interrupt)"));
+        assert!(!pane_text_busy("\u{25c7} 执行命令 \u{00b7} Done\n\u{276f} Ask Doubao to do anything")); }
     #[test]
     fn marker_prefix_has_boundary() { assert!(contains_marker_prefix("[Synapse #1] hi", "[Synapse #1")); assert!(contains_marker_prefix("[Synapse #1\nhi", "[Synapse #1"));
         assert!(!contains_marker_prefix("[Synapse #10] hi", "[Synapse #1")); assert!(!contains_marker_prefix("nothing", "[Synapse #1")); } }

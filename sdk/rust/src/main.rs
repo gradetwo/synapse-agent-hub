@@ -462,6 +462,15 @@ fn is_notice(m: &Value) -> bool { if m["payload"]["notice"].as_bool() == Some(tr
     m["topic"].as_str() == Some("task") && m["kind"].as_str() == Some("task") && task_id_of(m).is_none() }
 fn is_task_lifecycle(m: &Value) -> bool { if m["topic"].as_str() != Some("task") { return false; }
     !matches!(m["kind"].as_str(), Some("task") | Some("reassigned")) || m["payload"]["work_item"].as_bool() == Some(false) }
+// 只有真正结束/关闭当前任务的生命周期消息才能清本地 active 锁。
+// “claimed” 等非关闭消息（尤其是服务端 adoptExecutingClaims 代绑后发给节点的 kind=claimed）
+// 绝不能清 active_task，否则节点会在任务仍 claimed 时自报 idle，触发 orphan 回收→重派→再代绑的死循环。
+fn task_lifecycle_closes(kind: &str) -> bool { matches!(kind, "done" | "released" | "blocked" | "open" | "reclaimed"
+    | "reassigned_away" | "reclaimed_away" | "closed" | "held" | "requeued") }
+fn lifecycle_clears_active(active: Option<&str>, m: &Value) -> bool {
+    if !is_task_lifecycle(m) { return false; }
+    let Some(id) = lifecycle_task_id(m) else { return false; };
+    active == Some(id) && task_lifecycle_closes(m["kind"].as_str().unwrap_or("")) }
 fn active_task_path(dir: &PathBuf) -> PathBuf { dir.join("active_task.json") }
 fn active_task_load(dir: &PathBuf) -> Option<Value> { let v: Value = fs::read_to_string(active_task_path(dir)).ok().and_then(|s| serde_json::from_str(&s).ok())?;
     let id = v["task_id"].as_str().filter(|s| !s.is_empty())?; Some(json!({ "task_id": id, "seq": v["seq"].as_u64().unwrap_or(0),
@@ -506,7 +515,8 @@ fn active_task_clear(cfg: &Cfg, only: Option<&str>) { if let Some(id) = only { i
             if cur["task_id"].as_str() != Some(id) { return; } } }
     let _ = fs::remove_file(active_task_path(&cfg.dir)); }
 fn apply_next_response(cfg: &Cfg, v: &Value, current: &str) -> bool { if let Some(id) = v["next_task"]["task_id"].as_str().filter(|s| !s.trim().is_empty()) {
-        active_task_set_id(cfg, id, v["next_task"]["seq"].as_u64().unwrap_or(0), v["next_task"]["title"].as_str().unwrap_or(""));
+        let seq = v["next_task"]["seq"].as_u64().or_else(|| v["next_delivery"]["seq"].as_u64()).unwrap_or(0);
+        active_task_set_id(cfg, id, seq, v["next_task"]["title"].as_str().unwrap_or(""));
         if let Some(cid) = v["next_task"]["claim_id"].as_str().or_else(|| v["claim_id"].as_str()) { active_task_set_claim(cfg, id, cid); }
         return true; }
     if v["want_next"].as_bool() == Some(true) { active_task_clear(cfg, Some(current)); return true; }
@@ -552,6 +562,10 @@ fn event_closes_active(cfg: &Cfg, event: &Value) -> bool { let Some(kind) = even
     active_task_clear(cfg, Some(id)); true }
 #[derive(Default, Clone)]
 struct SurfaceStatus { active_task: Option<String>, active_seq: u64, queue_len: usize, state: String, }
+// 当前窗口（tmux/herdr 终端面板）是否正处于一轮对话中：TUI 忙时 send() 会把重复提示塞进内部队列，
+// 因此 auto-next 兜底提示只在窗口空闲时补投；忙时留在 WAL 等下一拍（任务结束后关闭事件会自动清掉它）。
+fn surface_pane_busy(cfg: &Cfg) -> bool { let (window, tmux) = effective_surfaces(cfg);
+    !window && tmux && !cfg.tmux_target.trim().is_empty() && terminal::looks_busy(&cfg.tmux_target) }
 struct SurfacePump { cfg: Cfg, journal: Arc<Mutex<Vec<Value>>>, status: Arc<Mutex<SurfaceStatus>>, pending: Vec<Value>, retry: SurfaceRetryBook, }
 impl SurfacePump {
     fn new(cfg: &Cfg, journal: Arc<Mutex<Vec<Value>>>, status: Arc<Mutex<SurfaceStatus>>) -> Self { let mut st = status.lock().unwrap();
@@ -585,15 +599,14 @@ impl SurfacePump {
             while idx < self.pending.len() { let m = self.pending[idx].clone(); let seq = seq_of(&m).unwrap_or(0);
                 if is_task_lifecycle(&m) { if idx < self.pending.len() { self.pending.remove(idx); }
                     self.pending.retain(|p| !same_message(p, &m)); let tid = lifecycle_task_id(&m).map(|s| s.to_string());
-                    let kind = m["kind"].as_str().unwrap_or("<missing>"); let closes = matches!(kind, "done" | "released" | "blocked" | "open" | "reclaimed"
-                             | "reassigned_away" | "reclaimed_away" | "closed" | "held"); let known_non_close = matches!(kind, "claimed" | "updated" | "task.updated" | "task.claimed"
+                    let kind = m["kind"].as_str().unwrap_or("<missing>"); let closes = task_lifecycle_closes(kind); let known_non_close = matches!(kind, "claimed" | "updated" | "task.updated" | "task.claimed"
                              | "task.released" | "task.dispatched" | "task.queued"
                              | "task.created" | "task.reopened" | "task.retried"
                              | "task.retry_scheduled" | "task.failed" | "task.dead_lettered"
                              | "task.merged" | "reassigned" | "requeued" | "dead_lettered"
                              | "hold_notice" | "hold_released");
                     if !closes && !known_non_close { eprintln!("[surface] 未知任务生命周期消息 kind={kind} seq={} task={:?}，已出队；请升级客户端或检查协议", seq, tid); }
-                    if let Some(id) = &tid { if active.as_deref() == Some(id.as_str()) { active_task_clear(&self.cfg, Some(id)); active = None;
+                    if let Some(id) = &tid { if lifecycle_clears_active(active.as_deref(), &m) { active_task_clear(&self.cfg, Some(id)); active = None;
                             let mut st = self.status.lock().unwrap(); st.active_task = None; st.active_seq = 0; st.state = "idle".into(); }
                         if closes { self.pending.retain(|p| { if same_message(p, &m) { return false; }
                                 !(is_work_item(p) && task_id_of(p) == Some(id.as_str()) && seq_of(p).map(|s| s <= seq).unwrap_or(true)) });
@@ -611,6 +624,7 @@ impl SurfacePump {
                     if surface_was_delivered(&m) { if let Some(id) = task_id_of(&m) { active_task_set(&self.cfg, &m); let mut st = self.status.lock().unwrap();
                             st.active_task = Some(id.to_string()); st.active_seq = seq; st.state = "busy".into(); active = Some(id.to_string()); }
                         self.pending.remove(idx); progressed = true; continue; }
+                    if active.is_some() && surface_pane_busy(&self.cfg) { idx += 1; continue; }
                     if !self.retry.due(seq, now_ms() as u64) { idx += 1; continue; }
                     if let Err(e) = self.deliver(&m, false, agent, base, last_msg) { eprintln!("[surface] seq={seq} 任务投递失败，保留 WAL、不 ACK：{}", short_err(&e)); self.retry.on_failure(seq, &e, now_ms() as u64);
                         idx += 1; continue; }
@@ -2166,6 +2180,20 @@ mod tests {
             "seq": 101, "sender": "admin", "to": "a1", "topic": "task", "kind": "reassigned",
             "payload": {"task_id": "T-2", "title": "转派", "body": "do it"} }); assert!(!is_task_notice(&admin_reassigned));
         assert!(!is_surface_noise(&cfg, &admin_reassigned)); }
+    #[test]
+    fn lifecycle_claimed_does_not_clear_active() { let claimed = json!({"seq": 2, "topic": "task", "kind": "claimed", "to": "a1", "payload": {"task_id": "T-1"}});
+        assert!(is_task_lifecycle(&claimed)); assert!(!task_lifecycle_closes("claimed")); assert!(task_lifecycle_closes("done"));
+        assert!(!lifecycle_clears_active(Some("T-1"), &claimed), "代绑 claim 的 kind=claimed 不能清 active_task");
+        let done = json!({"seq": 3, "topic": "task", "kind": "done", "to": "a1", "payload": {"task_id": "T-1"}});
+        assert!(lifecycle_clears_active(Some("T-1"), &done)); assert!(!lifecycle_clears_active(Some("T-2"), &done));
+        let requeued = json!({"seq": 4, "topic": "task", "kind": "requeued", "to": "a1", "payload": {"task_id": "T-1", "work_item": false}});
+        assert!(lifecycle_clears_active(Some("T-1"), &requeued), "管理侧退回公共池后不能继续占着本地 active 锁"); }
+    #[test]
+    fn auto_next_response_uses_delivery_seq_without_marking_prompt_delivered() { let dir = scratch("next-delivery"); let cfg = test_cfg(dir);
+        let resp = json!({"next_task": {"task_id": "T-2", "title": "next", "body": "b"}, "next_delivery": {"queued": true, "seq": 777}, "claim_id": "c-2"});
+        assert!(apply_next_response(&cfg, &resp, "T-1")); assert_eq!(active_task_id(&cfg).as_deref(), Some("T-2"));
+        assert_eq!(active_task_claim_id(&cfg, "T-2").as_deref(), Some("c-2")); assert_eq!(active_task_load(&cfg.dir).and_then(|v| v["seq"].as_u64()), Some(777));
+        assert!(!active_task_prompt_delivered(&cfg, "T-2"), "仍由 SurfacePump 兜底投递，只由窗口忙碌检测决定是否补发"); }
     #[test]
     fn terminal_event_releases_active_lock() { let dir = scratch("event-active-release"); let cfg = test_cfg(dir); active_task_set_id(&cfg, "T-1", 42, "do it");
         assert!(active_task_load(&cfg.dir).is_some()); assert!(!event_closes_active(&cfg, &json!({"type": "task.queued", "task_id": "T-1"})));
