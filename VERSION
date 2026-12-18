@@ -1,4 +1,4 @@
 Synapse agent-hub source snapshot
 build=perf-hardened-20261215c
-sdk_version=0.7.2
-snapshot_date=2026-12-15
+sdk_version=0.7.3
+snapshot_date=2026-12-18
