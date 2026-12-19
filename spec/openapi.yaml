@@ -963,7 +963,7 @@ paths:
                 display_name: { type: string, maxLength: 80 }
                 status: { type: string, enum: [active, paused, archived] }
                 max_agents: { type: integer, minimum: 1, maximum: 1000 }
-                max_storage_mb: { type: integer, minimum: 1, maximum: 10240 }
+                max_storage_mb: { type: integer, minimum: 1, maximum: 102400 }
                 max_msgs_per_min: { type: integer, minimum: 1, maximum: 1000 }
                 retention_days: { type: integer, minimum: 1, maximum: 3650 }
                 github_repo: { type: string, description: 'owner/repo；空串表示继承 Worker 环境变量' }
@@ -985,6 +985,27 @@ paths:
           schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
       responses:
         '200': { description: '{ ok, project, entries: [{ action, actor, at, before, after }], migration_required? }' }
+  /admin/p/{project}/artifacts/cleanup:
+    post:
+      summary: 清理指定项目超过 N 天的 artifact（删除 R2 对象与 D1 artifacts 记录，不删任务/提交）
+      parameters:
+        - name: project
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-z0-9-]+$' }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                days: { type: integer, minimum: 1, maximum: 3650, default: 7 }
+                limit: { type: integer, minimum: 1, maximum: 1000, default: 300 }
+                dry_run: { type: boolean, default: false, description: 'true 时只统计与返回样例，不删除' }
+      responses:
+        '200': { description: '{ ok, dry_run, project, days, cutoff, eligible_count, eligible_mb, deleted?, deleted_mb?, remaining_count?, remaining_mb?, has_more?, total_count, total_mb, elapsed_ms }' }
+        '404': { description: project_not_found }
+        '422': { description: bad_days | bad_limit }
   /admin/visibility:
     get:
       summary: 读取可见性策略

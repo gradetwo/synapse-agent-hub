@@ -208,7 +208,7 @@ class H(BaseHTTPRequestHandler):
                 if branch and (not re.match(r"^[A-Za-z0-9._/-]{1,100}$", branch) or ".." in branch):
                     return self._out({"error": "bad_github_branch"}, 422)
                 p["github_branch"] = branch or None
-            for k, lo, hi in (("max_agents", 1, 1000), ("max_storage_mb", 1, 10240),
+            for k, lo, hi in (("max_agents", 1, 1000), ("max_storage_mb", 1, 102400),
                               ("max_msgs_per_min", 1, 1000), ("retention_days", 1, 3650)):
                 if k in b:
                     n = int(b[k])
@@ -355,7 +355,7 @@ class H(BaseHTTPRequestHandler):
                     if branch and (not re.match(r"^[A-Za-z0-9._/-]{1,100}$", branch) or ".." in branch):
                         return self._out({"error": "bad_github_branch"}, 422)
                     p["github_branch"] = branch or None
-                for k, lo, hi in (("max_agents", 1, 1000), ("max_storage_mb", 1, 10240),
+                for k, lo, hi in (("max_agents", 1, 1000), ("max_storage_mb", 1, 102400),
                                   ("max_msgs_per_min", 1, 1000), ("retention_days", 1, 3650)):
                     if k in b:
                         n = int(b[k])

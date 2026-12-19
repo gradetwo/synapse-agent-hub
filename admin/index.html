@@ -715,7 +715,7 @@ font-size:12px;line-height:1.2;white-space:nowrap;touch-action:manipulation}
 <label>项目 ID<input id="npId" placeholder="例如 acme-web" maxlength="40" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
 <label>显示名称<input id="npName" placeholder="例如 Acme Web" maxlength="80" autocomplete="off"></label> </div> <div class="row">
 <label>Agent 上限<input id="npAgents" type="number" min="1" max="1000" step="1" value="200"></label>
-<label>存储上限（MB）<input id="npStorage" type="number" min="1" max="10240" step="1" value="2048"></label> </div> <div class="row">
+<label>存储上限（MB）<input id="npStorage" type="number" min="1" max="102400" step="1" value="2048"></label> </div> <div class="row">
 <label>消息上限（条/分钟）<input id="npMsgs" type="number" min="1" max="1000" step="1" value="60"></label>
 <label>数据保留（天）<input id="npRetention" type="number" min="1" max="3650" step="1" value="30"></label> </div> <div class="row projAction">
 <button class="primary" id="npCreate" type="button">创建项目</button>
@@ -728,7 +728,7 @@ font-size:12px;line-height:1.2;white-space:nowrap;touch-action:manipulation}
 <label>基线仓库（owner/repo，留空继承环境）<input id="peRepo" placeholder="owner/repo" autocomplete="off"></label>
 <label>基线分支（留空继承环境/main）<input id="peBranch" placeholder="main" autocomplete="off"></label> </div> <div class="row">
 <label>Agent 上限<input id="peAgents" type="number" min="1" max="1000" step="1"></label>
-<label>存储上限（MB）<input id="peStorage" type="number" min="1" max="10240" step="1"></label> </div> <div class="row">
+<label>存储上限（MB）<input id="peStorage" type="number" min="1" max="102400" step="1"></label> </div> <div class="row">
 <label>消息上限（条/分钟）<input id="peMsgs" type="number" min="1" max="1000" step="1"></label>
 <label>数据保留（天）<input id="peRetention" type="number" min="1" max="3650" step="1"></label> </div> <div class="row projAction">
 <button class="primary" type="button" id="peSave">保存修改</button> <button class="ghost" type="button" id="peCancel">取消</button>
@@ -1040,7 +1040,7 @@ async function createProject() { const btn = $("npCreate");
   const hint = $("npHint"); const id = ($("npId").value || "").trim().toLowerCase();
   if (!/^[a-z0-9-]{2,40}$/.test(id)) { hint.textContent = "项目 ID 需为 2–40 位小写字母、数字或短横线，例如 acme-web。"; $("npId").focus(); return; }
   let agents, storage, msgs, retention;
-  try { agents = projectIntField("npAgents", "Agent 上限", 1, 1000); storage = projectIntField("npStorage", "存储上限", 1, 10240);
+  try { agents = projectIntField("npAgents", "Agent 上限", 1, 1000); storage = projectIntField("npStorage", "存储上限", 1, 102400);
     msgs = projectIntField("npMsgs", "消息上限", 1, 1000); retention = projectIntField("npRetention", "保留天数", 1, 3650); } catch (e) { hint.textContent = e.message; return;
   }
   const visible = policy.mode === "list" && $("npVisible").checked; btn.disabled = true; btn.textContent = "创建中…"; hint.textContent = `正在创建 ${id}…`;
@@ -1108,7 +1108,7 @@ async function loadProjectAudit(id) { if (!id) return;
   } }
 async function saveProject() { const id = editingProject;
   if (!id) return; const hint = $("peHint"); let agents, storage, msgs, retention;
-  try { agents = projectIntField("peAgents", "Agent 上限", 1, 1000); storage = projectIntField("peStorage", "存储上限", 1, 10240);
+  try { agents = projectIntField("peAgents", "Agent 上限", 1, 1000); storage = projectIntField("peStorage", "存储上限", 1, 102400);
     msgs = projectIntField("peMsgs", "消息上限", 1, 1000); retention = projectIntField("peRetention", "保留天数", 1, 3650); } catch (e) { hint.textContent = e.message; return;
   }
   const status = $("peStatus").value;

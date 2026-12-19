@@ -664,6 +664,49 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       `INSERT INTO login_guard (ip, fails, first_fail_at, blocked_until) VALUES (?, 20, ?, ?)
        ON CONFLICT(ip) DO UPDATE SET blocked_until = ?`
     ).bind(b.ip, Date.now(), until, until).run(); return Response.json({ ok: true, ip: b.ip, until }); }
+  const cleanupMatch = p.match(/^\/admin\/p\/([a-z0-9-]+)\/artifacts\/cleanup$/);
+  if (cleanupMatch && req.method === "POST") {
+    const project = cleanupMatch[1]; const t0 = Date.now(); const body: any = await req.json().catch(() => ({}));
+    const proj = await env.DB.prepare("SELECT status FROM projects WHERE project = ?").bind(project).first<any>();
+    if (!proj) return err(404, "project_not_found");
+    const daysRaw = Number(body.days ?? body.older_than_days ?? 7);
+    if (!Number.isFinite(daysRaw) || !Number.isInteger(daysRaw) || daysRaw < 1 || daysRaw > 3650)
+      return err(422, "bad_days", { hint: "days 必须是 1..3650 的整数" });
+    const limitRaw = Number(body.limit ?? 300);
+    if (!Number.isFinite(limitRaw) || !Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 1000)
+      return err(422, "bad_limit", { hint: "limit 必须是 1..1000 的整数" });
+    const dryRun = body.dry_run === true || body.dry_run === 1 || body.dry_run === "1" || body.dry_run === "true";
+    const days = daysRaw; const limit = limitRaw; const cutoff = Date.now() - days * 86_400_000;
+    const mb = (b: any) => Math.round((Number(b ?? 0) / 1_048_576) * 100) / 100;
+    const stat = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ? AND created_at < ?")
+      .bind(project, cutoff).first<any>();
+    const eligibleCount = Number(stat?.n ?? 0); const eligibleBytes = Number(stat?.bytes ?? 0);
+    if (dryRun) {
+      const sample = (await env.DB.prepare("SELECT sha, bytes, created_at FROM artifacts WHERE project = ? AND created_at < ? ORDER BY created_at ASC LIMIT 10")
+        .bind(project, cutoff).all<any>()).results ?? [];
+      const tot = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ?").bind(project).first<any>();
+      return json({ ok: true, dry_run: true, project, days, cutoff, eligible_count: eligibleCount, eligible_mb: mb(eligibleBytes),
+        total_count: Number(tot?.n ?? 0), total_mb: mb(Number(tot?.bytes ?? 0)), sample, elapsed_ms: Date.now() - t0 });
+    }
+    const rows = (await env.DB.prepare("SELECT sha, bytes FROM artifacts WHERE project = ? AND created_at < ? ORDER BY created_at ASC LIMIT ?")
+      .bind(project, cutoff, limit).all<any>()).results ?? [];
+    let deleted = 0; let deletedBytes = 0;
+    for (let i = 0; i < rows.length; i += 80) {
+      const chunk = rows.slice(i, i + 80);
+      const keys = chunk.map((r: any) => `p/${project}/artifacts/${r.sha}`);
+      await env.BLOBS.delete(keys);
+      const placeholders = chunk.map(() => "?").join(",");
+      await env.DB.prepare(`DELETE FROM artifacts WHERE project = ? AND sha IN (${placeholders})`)
+        .bind(project, ...chunk.map((r: any) => r.sha)).run();
+      for (const r of chunk) { deleted++; deletedBytes += Number(r.bytes ?? 0); }
+    }
+    const rem = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ? AND created_at < ?")
+      .bind(project, cutoff).first<any>();
+    const tot = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ?").bind(project).first<any>();
+    return json({ ok: true, dry_run: false, project, days, cutoff, limit, eligible_count: eligibleCount, eligible_mb: mb(eligibleBytes),
+      deleted, deleted_mb: mb(deletedBytes), remaining_count: Number(rem?.n ?? 0), remaining_mb: mb(Number(rem?.bytes ?? 0)),
+      has_more: Number(rem?.n ?? 0) > 0, total_count: Number(tot?.n ?? 0), total_mb: mb(Number(tot?.bytes ?? 0)), elapsed_ms: Date.now() - t0 });
+  }
   if (p === "/admin/projects" && req.method === "GET") { const policy = await loadPolicy(env); const rows = (await env.DB.prepare("SELECT * FROM projects ORDER BY created_at").all<any>()).results;
     const visible = policy.mode === "all" ? rows : rows.filter((r) => policy.projects.includes(r.project));
     const includeHidden = url.searchParams.get("include_hidden") === "1"; return Response.json({ policy, projects: visible, hidden: rows.length - visible.length,
@@ -671,7 +714,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
   if (p === "/admin/projects" && req.method === "POST") { const b: any = await req.json().catch(() => ({})); const project = String(b.project ?? "").trim();
     if (!/^[a-z0-9-]{2,40}$/.test(project)) return err(422, "bad_project_name"); const boundedInt = (v: any, fallback: number, min: number, max: number) => { const n = Number(v);
       return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback; }; const maxAgents = boundedInt(b.max_agents, 200, 1, 1000);
-    const maxStorage = boundedInt(b.max_storage_mb, 2048, 1, 10240); const maxMsgs = boundedInt(b.max_msgs_per_min, 60, 1, 1000);
+    const maxStorage = boundedInt(b.max_storage_mb, 2048, 1, 102400); const maxMsgs = boundedInt(b.max_msgs_per_min, 60, 1, 1000);
     const retention = boundedInt(b.retention_days, 30, 1, 3650); const displayName = String(b.display_name ?? project).trim().slice(0, 80) || project;
     const existing = await env.DB.prepare("SELECT * FROM projects WHERE project = ?").bind(project).first<any>();
     if (existing) { return Response.json({ ok: true, created: false, existing: true, project, display_name: existing.display_name, status: existing.status,
@@ -702,7 +745,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
     if (branchRaw && !githubBranch)
       return err(422, "bad_github_branch", { hint: "github_branch 只能含字母、数字、. _ / -，且不能有 ..；留空则继承环境变量" }); const badQuota = (key: string) => err(422, "bad_project_quota", { hint: `${key} 必须是范围内的整数`, });
     const quotaFields: Array<[string, number, number, number]> = [["max_agents", Number(row.max_agents ?? 200), 1, 1000],
-      ["max_storage_mb", Number(row.max_storage_mb ?? 2048), 1, 10240], ["max_msgs_per_min", Number(row.max_msgs_per_min ?? 60), 1, 1000],
+      ["max_storage_mb", Number(row.max_storage_mb ?? 2048), 1, 102400], ["max_msgs_per_min", Number(row.max_msgs_per_min ?? 60), 1, 1000],
       ["retention_days", Number(row.retention_days ?? 30), 1, 3650],]; const next: any = {};
     for (const [key, fallback, min, max] of quotaFields) { if (b[key] === undefined) { next[key] = fallback; continue; }
       const n = Number(b[key]);
