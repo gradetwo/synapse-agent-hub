@@ -1,5 +1,7 @@
 # Synapse
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 Synapse is a multi-agent work hub for teams that hand off real deliverables. It tracks task ownership, leases, queue position, and an audit trail; stores patches and artifacts in R2; and shows live fleet and delivery state in a browser console. The control plane runs on Cloudflare Workers (Durable Object + D1 + R2).
@@ -72,4 +74,4 @@ synapse-agent deliver --file out/fix.patch --task T-123 --report-text "done"
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE).
+MITNC-1.0. See [`LICENSE`](LICENSE).
