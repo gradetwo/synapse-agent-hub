@@ -216,7 +216,7 @@ export default { async fetch(req: Request, env: Env, ctx: ExecutionContext): Pro
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, main.sha).run().catch(() => {}); console.log("apply recheck", r.project, main.sha, out); } }
           const days = Math.max(1, Number(r.retention_days ?? 30)); const cutoff = new Date(Date.now() - days * 86400_000).toISOString(); await env.DB.prepare("DELETE FROM archive WHERE project = ? AND ts < ?")
             .bind(r.project, cutoff).run().catch(() => {}); const hbCutoff = Math.floor(Date.now() / 300_000) - 4032; await env.DB.prepare("DELETE FROM hb_hist WHERE project = ? AND bucket < ?")
-            .bind(r.project, hbCutoff).run().catch(() => {}); } catch (e) { console.warn("cron project failed", r.project, e); } }
+            .bind(r.project, hbCutoff).run().catch(() => {}); await scheduledArtifactCleanup(env, r.project); } catch (e) { console.warn("cron project failed", r.project, e); } }
       await env.DB.prepare("DELETE FROM settings WHERE key LIKE 'api_err:%' AND updated_at < ?").bind(Date.now() - 30 * 86400_000).run().catch(() => {}); await env.DB.prepare("DELETE FROM settings WHERE key LIKE 'basecheck:%' AND updated_at < ?")
         .bind(Date.now() - 30 * 86400_000).run().catch(() => {}); })()); }, };
 async function accessIdentityFromCookie(req: Request): Promise<string | null> { const cookie = req.headers.get("cookie") ?? "";
@@ -358,9 +358,10 @@ async function recordApiError(env: Env, req: Request, res: Response) { if (res.s
     `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
   ).bind(`api_err:last:${project}`, JSON.stringify({ at: now, code, path, status: res.status }), now).run(); }
-async function d1ErrorSummary(env: Env, project: string) {
-  const payload = await isoCached(`errsum:${project}`, 15_000, async () => {
-    const cutoff = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10);
+async function d1ErrorSummary(env: Env, project: string, days = 7) {
+  const windowDays = Math.max(1, Math.min(30, Math.floor(Number(days) || 7)));
+  const payload = await isoCached(`errsum:${project}:${windowDays}`, 15_000, async () => {
+    const cutoff = new Date(Date.now() - (windowDays - 1) * 86_400_000).toISOString().slice(0, 10);
     const prefix = `api_err:${project}:`;
     const [rows, lastRow] = await Promise.all([
       env.DB.prepare("SELECT key, value FROM settings WHERE key LIKE ?").bind(prefix + "%").all<any>(),
@@ -374,9 +375,65 @@ async function d1ErrorSummary(env: Env, project: string) {
       const code = rest.join(":"); const n = Number(r?.value ?? 0); counts[code] = (counts[code] ?? 0) + n; total += n;
     }
     let last: any = null; try { last = lastRow?.value ? JSON.parse(String(lastRow.value)) : null; } catch {}
-    return { ok: true, days: 7, total, counts, last, generated_at: Date.now() };
+    return { ok: true, days: windowDays, total, counts, last, generated_at: Date.now() };
   });
   return json(payload);
+}
+
+async function cleanupProjectArtifacts(env: Env, project: string, opts: { days: number; limit: number; dryRun: boolean }) {
+  const t0 = Date.now(); const { days, limit, dryRun } = opts; const cutoff = Date.now() - days * 86_400_000;
+  const mb = (b: any) => Math.round((Number(b ?? 0) / 1_048_576) * 100) / 100;
+  const stat = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ? AND created_at < ?")
+    .bind(project, cutoff).first<any>();
+  const eligibleCount = Number(stat?.n ?? 0); const eligibleBytes = Number(stat?.bytes ?? 0);
+  if (dryRun) {
+    const sample = (await env.DB.prepare("SELECT sha, bytes, created_at FROM artifacts WHERE project = ? AND created_at < ? ORDER BY created_at ASC LIMIT 10")
+      .bind(project, cutoff).all<any>()).results ?? [];
+    const tot = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ?").bind(project).first<any>();
+    return { ok: true, dry_run: true, project, days, cutoff, eligible_count: eligibleCount, eligible_mb: mb(eligibleBytes),
+      total_count: Number(tot?.n ?? 0), total_mb: mb(Number(tot?.bytes ?? 0)), sample, elapsed_ms: Date.now() - t0 };
+  }
+  const rows = (await env.DB.prepare("SELECT sha, bytes FROM artifacts WHERE project = ? AND created_at < ? ORDER BY created_at ASC LIMIT ?")
+    .bind(project, cutoff, limit).all<any>()).results ?? [];
+  let deleted = 0; let deletedBytes = 0;
+  for (let i = 0; i < rows.length; i += 80) {
+    const chunk = rows.slice(i, i + 80); const keys = chunk.map((r: any) => `p/${project}/artifacts/${r.sha}`);
+    await env.BLOBS.delete(keys);
+    const placeholders = chunk.map(() => "?").join(",");
+    await env.DB.prepare(`DELETE FROM artifacts WHERE project = ? AND sha IN (${placeholders})`)
+      .bind(project, ...chunk.map((r: any) => r.sha)).run();
+    for (const r of chunk) { deleted++; deletedBytes += Number(r.bytes ?? 0); }
+  }
+  const rem = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ? AND created_at < ?")
+    .bind(project, cutoff).first<any>();
+  const tot = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ?").bind(project).first<any>();
+  return { ok: true, dry_run: false, project, days, cutoff, limit, eligible_count: eligibleCount, eligible_mb: mb(eligibleBytes),
+    deleted, deleted_mb: mb(deletedBytes), remaining_count: Number(rem?.n ?? 0), remaining_mb: mb(Number(rem?.bytes ?? 0)),
+    has_more: Number(rem?.n ?? 0) > 0, total_count: Number(tot?.n ?? 0), total_mb: mb(Number(tot?.bytes ?? 0)), elapsed_ms: Date.now() - t0 };
+}
+async function scheduledArtifactCleanup(env: Env, project: string) {
+  try {
+    const now = Date.now(); const intervalRaw = Number(env.ARTIFACT_CLEANUP_EVERY_MS ?? 3600_000);
+    const intervalMs = Number.isFinite(intervalRaw) && intervalRaw >= 300_000 ? Math.min(intervalRaw, 86_400_000) : 3600_000;
+    const daysRaw = Number(env.ARTIFACT_RETENTION_DAYS ?? 7);
+    const days = Number.isFinite(daysRaw) && daysRaw >= 1 ? Math.min(3650, Math.floor(daysRaw)) : 7;
+    const limitRaw = Number(env.ARTIFACT_CLEANUP_LIMIT ?? 1000);
+    const limit = Number.isFinite(limitRaw) && limitRaw >= 1 ? Math.min(1000, Math.floor(limitRaw)) : 1000;
+    const gateKey = `artifact_cleanup:next_at:${project}`; const nextAt = now + intervalMs;
+    const claim = await env.DB.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+       WHERE CAST(settings.value AS INTEGER) <= ?`
+    ).bind(gateKey, String(nextAt), now, now).run();
+    if (Number(claim?.meta?.changes ?? 0) === 0) return;
+    const out = await cleanupProjectArtifacts(env, project, { days, limit, dryRun: false });
+    const summary = { at: now, days, limit, deleted: out.deleted, deleted_mb: out.deleted_mb, remaining_count: out.remaining_count,
+      remaining_mb: out.remaining_mb, total_count: out.total_count, total_mb: out.total_mb };
+    await env.DB.prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+      .bind(`artifact_cleanup:last:${project}`, JSON.stringify(summary), Date.now()).run().catch(() => {});
+    if (out.deleted > 0) console.log("artifact cleanup", project, out.deleted, out.deleted_mb, "MB");
+  } catch (e) { console.warn("artifact cleanup failed", project, e); }
 }
 async function projectQuota(env: Env, project: string) { return isoCached(`quota:${project}`, 30_000, async () => { const r = await env.DB.prepare("SELECT max_agents, max_storage_mb, max_msgs_per_min FROM projects WHERE project = ?"
     ).bind(project).first<any>().catch(() => null);
@@ -666,7 +723,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
     ).bind(b.ip, Date.now(), until, until).run(); return Response.json({ ok: true, ip: b.ip, until }); }
   const cleanupMatch = p.match(/^\/admin\/p\/([a-z0-9-]+)\/artifacts\/cleanup$/);
   if (cleanupMatch && req.method === "POST") {
-    const project = cleanupMatch[1]; const t0 = Date.now(); const body: any = await req.json().catch(() => ({}));
+    const project = cleanupMatch[1]; const body: any = await req.json().catch(() => ({}));
     const proj = await env.DB.prepare("SELECT status FROM projects WHERE project = ?").bind(project).first<any>();
     if (!proj) return err(404, "project_not_found");
     const daysRaw = Number(body.days ?? body.older_than_days ?? 7);
@@ -676,36 +733,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
     if (!Number.isFinite(limitRaw) || !Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 1000)
       return err(422, "bad_limit", { hint: "limit 必须是 1..1000 的整数" });
     const dryRun = body.dry_run === true || body.dry_run === 1 || body.dry_run === "1" || body.dry_run === "true";
-    const days = daysRaw; const limit = limitRaw; const cutoff = Date.now() - days * 86_400_000;
-    const mb = (b: any) => Math.round((Number(b ?? 0) / 1_048_576) * 100) / 100;
-    const stat = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ? AND created_at < ?")
-      .bind(project, cutoff).first<any>();
-    const eligibleCount = Number(stat?.n ?? 0); const eligibleBytes = Number(stat?.bytes ?? 0);
-    if (dryRun) {
-      const sample = (await env.DB.prepare("SELECT sha, bytes, created_at FROM artifacts WHERE project = ? AND created_at < ? ORDER BY created_at ASC LIMIT 10")
-        .bind(project, cutoff).all<any>()).results ?? [];
-      const tot = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ?").bind(project).first<any>();
-      return json({ ok: true, dry_run: true, project, days, cutoff, eligible_count: eligibleCount, eligible_mb: mb(eligibleBytes),
-        total_count: Number(tot?.n ?? 0), total_mb: mb(Number(tot?.bytes ?? 0)), sample, elapsed_ms: Date.now() - t0 });
-    }
-    const rows = (await env.DB.prepare("SELECT sha, bytes FROM artifacts WHERE project = ? AND created_at < ? ORDER BY created_at ASC LIMIT ?")
-      .bind(project, cutoff, limit).all<any>()).results ?? [];
-    let deleted = 0; let deletedBytes = 0;
-    for (let i = 0; i < rows.length; i += 80) {
-      const chunk = rows.slice(i, i + 80);
-      const keys = chunk.map((r: any) => `p/${project}/artifacts/${r.sha}`);
-      await env.BLOBS.delete(keys);
-      const placeholders = chunk.map(() => "?").join(",");
-      await env.DB.prepare(`DELETE FROM artifacts WHERE project = ? AND sha IN (${placeholders})`)
-        .bind(project, ...chunk.map((r: any) => r.sha)).run();
-      for (const r of chunk) { deleted++; deletedBytes += Number(r.bytes ?? 0); }
-    }
-    const rem = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ? AND created_at < ?")
-      .bind(project, cutoff).first<any>();
-    const tot = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS bytes FROM artifacts WHERE project = ?").bind(project).first<any>();
-    return json({ ok: true, dry_run: false, project, days, cutoff, limit, eligible_count: eligibleCount, eligible_mb: mb(eligibleBytes),
-      deleted, deleted_mb: mb(deletedBytes), remaining_count: Number(rem?.n ?? 0), remaining_mb: mb(Number(rem?.bytes ?? 0)),
-      has_more: Number(rem?.n ?? 0) > 0, total_count: Number(tot?.n ?? 0), total_mb: mb(Number(tot?.bytes ?? 0)), elapsed_ms: Date.now() - t0 });
+    return json(await cleanupProjectArtifacts(env, project, { days: daysRaw, limit: limitRaw, dryRun }));
   }
   if (p === "/admin/projects" && req.method === "GET") { const policy = await loadPolicy(env); const rows = (await env.DB.prepare("SELECT * FROM projects ORDER BY created_at").all<any>()).results;
     const visible = policy.mode === "all" ? rows : rows.filter((r) => policy.projects.includes(r.project));
@@ -836,8 +864,12 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       const r = await stub.fetch(new Request("https://do/observability", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project, window_ms: windowMs }),
       })); const d: any = await r.json().catch(() => ({})); return json({ ...d, server_version: { sdk: SDK_VERSION, build: BUILD_TAG,
                                             at: new Date().toISOString() } }, r.status); }
-    if (action === "error-stats" && req.method === "GET")
-      return d1ErrorSummary(env, project);
+    if (action === "error-stats" && req.method === "GET") {
+      const rawDays = url.searchParams.get("days");
+      const days = rawDays === null || rawDays.trim() === "" ? 7 : Number(rawDays);
+      if (!Number.isFinite(days) || !Number.isInteger(days) || days < 1 || days > 30)
+        return err(422, "bad_days", { hint: "days 必须是 1..30 的整数" });
+      return d1ErrorSummary(env, project, days); }
     if (action === "tasks/timeline" && req.method === "GET") { const taskId = String(url.searchParams.get("task_id") ?? "").trim();
       if (!taskId) return err(422, "task_id_required"); const r = await stub.fetch(new Request("https://do/tasks/timeline", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ project, task_id: taskId, sender: "admin" }), })); return Response.json(await r.json().catch(() => ({})), { status: r.status }); }
@@ -1081,8 +1113,13 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
                        action_required: { kind, ack_required: !!b.ack_required } }, max_per_min: (await projectQuota(env, project)).maxMsgsPerMin,
             dedupe_key: `dm:${t}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`, }), })); out.push({ to: t, ...(await r.json<any>().catch(() => ({}))) }); }
       return json({ ok: true, sent: out, channel: "inbox" }); }
-    if (action === "messages" && req.method === "GET") { const limit = Math.min(Number(url.searchParams.get("limit") ?? 40), 200);
-      return stub.fetch(new Request(`https://do/inbox?since=0&limit=${limit}&agent=*&desc=1`)); }
+    if (action === "messages" && req.method === "GET") {
+      const rawLimit = Number(url.searchParams.get("limit") ?? 200);
+      const limit = Math.max(1, Math.min(500, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 200));
+      const before = String(url.searchParams.get("before") ?? "").trim(); const since = String(url.searchParams.get("since") ?? "").trim();
+      const qs = new URLSearchParams({ since: /^\d+$/.test(since) ? since : "0", limit: String(limit), agent: "*", desc: "1" });
+      if (/^\d+$/.test(before)) qs.set("before", before);
+      return stub.fetch(new Request(`https://do/inbox?${qs.toString()}`)); }
     if (action === "broadcast") { if (req.method !== "POST") return err(405, "method_not_allowed"); const b: any = await req.json();
       const quota = await projectQuota(env, project); return stub.fetch(new Request("https://do/broadcast", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...b, project, sender: "admin", max_per_min: quota.maxMsgsPerMin }), })); }

@@ -988,6 +988,7 @@ paths:
   /admin/p/{project}/artifacts/cleanup:
     post:
       summary: 清理指定项目超过 N 天的 artifact（删除 R2 对象与 D1 artifacts 记录，不删任务/提交）
+      description: 'Worker 定时任务也会按 ARTIFACT_RETENTION_DAYS（默认 7 天，每 ARTIFACT_CLEANUP_EVERY_MS 默认 1 小时一次、单次最多 ARTIFACT_CLEANUP_LIMIT 默认 1000 条）自动执行同样的清理；本接口可用于立即清理或 dry-run 核对。'
       parameters:
         - name: project
           in: path

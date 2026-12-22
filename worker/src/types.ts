@@ -4,7 +4,8 @@ export const IDLE_ONLINE_MS = 120_000;
 export const IDLE_DEFAULT_MESSAGE = "你已在线且连续 {idle_minutes} 分钟名下没有任务，也没有查看任务池或 Issue。" + "请立即 GET {task_endpoint} 领取公共任务，或用 POST {issue_endpoint} 上报你发现的缺口；" + "再过 {followup_minutes} 分钟没有任何主动调用会被管理台标记。";
 export interface Env { PROJECT_ROOM: DurableObjectNamespace;
   DB: D1Database; BLOBS: R2Bucket; SESSION_SECRET: string; CF_ACCESS_TEAM_DOMAIN?: string; CF_ACCESS_AUD?: string; ADMIN_EMAILS?: string; HEARTBEAT_PERIOD_S: string;
-  LEASE_TTL_S: string; MAX_SUBMISSION_MB: string; GITHUB_REPO?: string; GITHUB_BRANCH?: string; GITHUB_TOKEN?: string; }
+  LEASE_TTL_S: string; MAX_SUBMISSION_MB: string; GITHUB_REPO?: string; GITHUB_BRANCH?: string; GITHUB_TOKEN?: string;
+  ARTIFACT_RETENTION_DAYS?: string; ARTIFACT_CLEANUP_EVERY_MS?: string; ARTIFACT_CLEANUP_LIMIT?: string; }
 export interface ClientEvent { id: string;
   version: 1; source: "synapse-agent-hub"; project: string; type: string; seq: number; ts: string; actor: string; to: string | string[] | null; task_id?: string; submission_id?: string;
   state?: string; review_state?: string; data: Record<string, unknown>; }

@@ -33,6 +33,9 @@
 - 任务可声明 `requirements`：`min_mem_mb`、`min_cpu_cores`、`build`、`platform`。
 - Rust 心跳上报 `load.mem_total_mb`、`load.cores`、`env.platform`、`build_capable`；服务端据此计算 `capabilityShortfall`。
 - `claim` 返回 `409 resource_ineligible`；`claim-next`、定向派发、队列提升都会跳过能力不匹配的节点，不会把构建单硬塞给小机器。
+- 平台匹配同时识别 `env.platform` 与 `launch.platform`（win32/darwin/linux 归一化）；未显式声明 `requirements.platform` 时，标题含“Windows + 黑盒/实机/活窗口”等实机测试任务会自动补 `platform=windows`，公共池、claim-next、改派与定向建单统一按此过滤。
+- 管理/系统事件默认 append 限流为 600 条/分钟（普通 agent 仍 60），避免批量裁决时 admin 自己触发 429；`queue_stale` 同任务提醒冷却调整为 24 小时。
+- Admin 观测：`GET /x/admin/p/{project}/error-stats?days=1..30` 生效；`GET .../messages?limit=1..500&before=<seq>` 可按 seq 向后翻页回看历史消息。
 
 ## 6. blocked 台账治理
 

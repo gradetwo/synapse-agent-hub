@@ -59,11 +59,38 @@ function normalizeTaskRequirements(raw: any): { min_mem_mb?: number; min_cpu_cor
   if (raw.build === true) out.build = true; const platform = String(raw.platform ?? "").trim().toLowerCase();
   if (/^(windows|linux|darwin|macos)(-(x64|arm64|aarch64))?$/.test(platform)) out.platform = platform;
   return Object.keys(out).length ? out : null; }
-function capabilityShortfall(req: any, rec: any): string[] { if (!req || typeof req !== "object") return []; const load = rec?.load ?? {}; const misses: string[] = [];
-  const totalMem = Number(load.mem_total_mb ?? 0); if (Number(req.min_mem_mb ?? 0) > 0 && totalMem > 0 && totalMem < Number(req.min_mem_mb)) misses.push(`mem:${Math.round(totalMem)}<${req.min_mem_mb}`);
-  const cores = Number(load.cores ?? load.cpu_cores ?? 0); if (Number(req.min_cpu_cores ?? 0) > 0 && cores > 0 && cores < Number(req.min_cpu_cores)) misses.push(`cpu:${cores}<${req.min_cpu_cores}`);
-  const platform = String(req.platform ?? "").trim().toLowerCase(); const envPlatform = String(rec?.env?.platform ?? rec?.platform ?? "").trim().toLowerCase();
-  if (platform && envPlatform && !envPlatform.includes(platform)) misses.push(`platform:${envPlatform}!=${platform}`);
+// 旧任务很多没显式带 requirements，但标题已明确是 Windows 实机/黑盒测试；保守从标题补 platform，避免公共池被 Linux 节点误领。
+function inferTaskRequirements(title: any, _body?: any): { platform?: string } | null {
+  const t = String(title ?? ""); if (!t) return null;
+  if (/windows/i.test(t) && /(黑盒|实机|活窗口|桌面|GUI|界面实操|实机走查)/i.test(t)) return { platform: "windows" };
+  return null; }
+function mergeTaskRequirements(raw: any, title: any, body?: any): { min_mem_mb?: number; min_cpu_cores?: number; build?: boolean; platform?: string } | null {
+  const base = normalizeTaskRequirements(raw); const inferred = inferTaskRequirements(title, body);
+  const out: any = { ...(base ?? {}), ...(!base?.platform && inferred ? inferred : {}) };
+  return Object.keys(out).length ? out : null; }
+function taskRequirementsOf(t: any): { min_mem_mb?: number; min_cpu_cores?: number; build?: boolean; platform?: string } | null {
+  return mergeTaskRequirements(t?.requirements, t?.title, t?.body); }
+function platformFamily(v: unknown): string { const s = String(v ?? "").trim().toLowerCase();
+  if (/^(win|win32|windows)([-_.]|$)/.test(s)) return "windows";
+  if (/^(mac|macos|darwin|osx)([-_.]|$)/.test(s)) return "macos";
+  if (/^(linux)([-_.]|$)/.test(s)) return "linux";
+  return ""; }
+function platformArch(v: unknown): string { const s = String(v ?? "").trim().toLowerCase();
+  if (/(^|[-_])(x86[-_]?64|x64|amd64)([-_]|$)/.test(s)) return "x64";
+  if (/(^|[-_])(aarch64|arm64|armv8)([-_]|$)/.test(s)) return "arm64";
+  if (/(^|[-_])(ia32|x86|i386|i686)([-_]|$)/.test(s)) return "x86";
+  return ""; }
+function effectiveAgentPlatform(rec: any): string {
+  for (const v of [rec?.env?.platform, rec?.platform, rec?.launch?.platform]) { const s = String(v ?? "").trim().toLowerCase(); if (s) return s; }
+  return ""; }
+function capabilityShortfall(req: any, rec: any): string[] { if (!req || typeof req !== "object") return []; const load = rec?.load ?? {}; const env = rec?.env ?? {}; const misses: string[] = [];
+  const totalMem = Number(load.mem_total_mb ?? env.mem_total_mb ?? 0); if (Number(req.min_mem_mb ?? 0) > 0 && totalMem > 0 && totalMem < Number(req.min_mem_mb)) misses.push(`mem:${Math.round(totalMem)}<${req.min_mem_mb}`);
+  const cores = Number(load.cores ?? load.cpu_cores ?? env.cpu_cores ?? 0); if (Number(req.min_cpu_cores ?? 0) > 0 && cores > 0 && cores < Number(req.min_cpu_cores)) misses.push(`cpu:${cores}<${req.min_cpu_cores}`);
+  const platform = String(req.platform ?? "").trim().toLowerCase(); const envPlatform = effectiveAgentPlatform(rec);
+  if (platform && envPlatform) { const rf = platformFamily(platform), ef = platformFamily(envPlatform);
+    if (rf && ef) { if (rf !== ef) misses.push(`platform:${envPlatform}!=${platform}`);
+      else { const ra = platformArch(platform), ea = platformArch(envPlatform); if (ra && ea && ra !== ea) misses.push(`platform:${envPlatform}!=${platform}`); } }
+    else if (!envPlatform.includes(platform)) misses.push(`platform:${envPlatform}!=${platform}`); }
   if (req.build === true && rec?.build_capable === false) misses.push("build:not_capable");
   return misses; }
 function percentile(values: number[], p: number): number | null { if (!values.length) return null;
@@ -398,10 +425,13 @@ class CachedStorage { private hydrated = false;
     return { ok: true, count: next.count }; }
   removeHotMessage(seq: number): void { const idx = this.msgRing.findIndex((m) => m.seq === seq); if (idx >= 0) this.msgRing.splice(idx, 1);
     this.msgBySeq.delete(seq); this.eventBySeq.delete(seq); this.msgVer++; }
-  inboxSlice(since: number, limit: number, desc: boolean): Msg[] { const ring = this.msgRing; let lo = 0, hi = ring.length;
-    while (lo < hi) { const mid = (lo + hi) >>> 1;
-      if (ring[mid].seq <= since) lo = mid + 1; else hi = mid; }
-    if (lo >= ring.length) return []; const cap = Math.max(300, limit); return desc ? ring.slice(Math.max(lo, ring.length - cap)) : ring.slice(lo, lo + cap); }
+  inboxSlice(since: number, limit: number, desc: boolean, beforeSeq = 0): Msg[] { const ring = this.msgRing; let a = 0, b = ring.length;
+    while (a < b) { const mid = (a + b) >>> 1;
+      if (ring[mid].seq <= since) a = mid + 1; else b = mid; }
+    const lo = a; let hi = ring.length;
+    if (beforeSeq > 0) { let c = lo, d = ring.length;
+      while (c < d) { const mid = (c + d) >>> 1; if (ring[mid].seq < beforeSeq) c = mid + 1; else d = mid; } hi = c; }
+    if (lo >= hi) return []; const cap = Math.max(300, limit); return desc ? ring.slice(Math.max(lo, hi - cap), hi) : ring.slice(lo, Math.min(hi, lo + cap)); }
   tasksForTo(agentId: string): any[] { const s = this.tasksByTo.get(agentId);
     if (!s || !s.size) return []; const out: any[] = [];
     for (const k of s) { const t = this.tasks.get(k); if (t) out.push(t); }
@@ -527,8 +557,10 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const mineInFlight = tasks.some((t: any) => t && t.to === agentId && !this.isTerminalDispatch(t)
       && ["queued", "notified", "active"].includes(this.dispatchStateOf(t)));
     if (mineInFlight) { this.reclaimSkip = "mine_in_flight"; return null; }
+    const meRec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
     const candidates = tasks.filter((t: any) => { if (!t || !t.to || t.to === agentId || t.state !== "open") return false;
       if (!["queued", "notified"].includes(this.dispatchStateOf(t))) return false;
+      const req = taskRequirementsOf(t); if (req && capabilityShortfall(req, meRec).length) return false;
       if (!this.retryReady(t, now)) return false; return now - Number(t.updated_at ?? t.created_at ?? 0) > RECLAIM_MIN_IDLE_MS; }).slice(0, RECLAIM_SCAN_MAX);
     if (!candidates.length) { this.reclaimSkip = "no_candidate"; return null; }
     const scored: { t: any; hbAge: number }[] = [];
@@ -557,7 +589,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     return this.serializeDispatch(() => this.dispatchTaskOrQueueUnlocked(project, t, extra)); }
   private async dispatchTaskOrQueueUnlocked(project: string, t: any, extra: any = {}): Promise<any> { if (t?.hold === true) return { notified: false, dispatch_state: "held", skipped: "held" }; if (!t?.to) return { notified: false, max_parallel: 0 };
     const targetRec: any = await this.st.get(`agent:${t.to}`).catch(() => null);
-    if (t.requirements) { const shortfall = capabilityShortfall(t.requirements, targetRec);
+    const req = taskRequirementsOf(t);
+    if (req) { const shortfall = capabilityShortfall(req, targetRec);
       if (shortfall.length) return { notified: false, dispatch_state: "queued", skipped: "resource_ineligible", shortfall }; }
     if (this.agentStuck(targetRec, Date.now()))
       return { notified: false, dispatch_state: "stuck_owner", skipped: "owner_stuck" }; const ghostSince = Number(targetRec?.ghost_since_ms ?? 0);
@@ -595,7 +628,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       if (String(sf.active_task_id ?? "") !== id || String(wk.task_id ?? "") !== id) continue;
       if (String(sf.state ?? "") !== "busy" || String(wk.state ?? "") !== "busy") continue;
       if (now - Number(t.notified_at ?? t.updated_at ?? t.created_at ?? now) < 60_000) continue;
-      if (t.requirements && capabilityShortfall(t.requirements, rec).length) continue;
+      const req = taskRequirementsOf(t); if (req && capabilityShortfall(req, rec).length) continue;
       const lease = now + this.taskLeaseMs(); const claimId = `claim-${crypto.randomUUID()}`;
       const claimEpoch = Number(t.claim_epoch ?? t.owner_epoch ?? 0) + 1;
       const claimed = { ...t, state: "claimed", owner: agentId, claim_id: claimId, claim_epoch: claimEpoch, owner_epoch: claimEpoch,
@@ -665,7 +698,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const promoted: any[] = [];
     while (inFlight < max) { const now = Date.now(); const queued = this.st.tasksForTo(agentId)
         .filter((t: any) => t.to === agentId && t.state === "open" && t.hold !== true && this.dispatchStateOf(t) === "queued" && t.claim_only !== true && this.retryReady(t, now)
-          && !(t.requirements && capabilityShortfall(t.requirements, targetRec).length))
+          && !(taskRequirementsOf(t) && capabilityShortfall(taskRequirementsOf(t), targetRec).length))
         .sort((a: any, b: any) => this.compareQueue(a, b, now)); const t = queued[0];
       if (!t) break; const taskId = String(t.task_id ?? t.id ?? ""); const count = Number(t.dispatch_count ?? 0) + 1; const retried = Number(t.attempts ?? 0) > 0;
       const next = { ...t, dispatch_state: "notified", notified_at: Date.now(), prompt_sent_at: Date.now(), next_retry_at: null, dispatch_count: count, updated_at: Date.now() };
@@ -703,7 +736,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       case "inbox":        return this.inbox(Number(url.searchParams.get("since") ?? 0),
                                              url.searchParams.get("topics"), Number(url.searchParams.get("limit") ?? 100), url.searchParams.get("agent"),
                                              url.searchParams.get("desc") === "1", url.searchParams.get("project"),
-                                             url.searchParams.get("event_role") ?? "agent");
+                                             url.searchParams.get("event_role") ?? "agent", Number(url.searchParams.get("before") ?? 0));
       case "events":       return this.eventsFeed(url);
       case "heartbeat":    return this.heartbeat(body);
       case "ack":          return this.ack(body);
@@ -977,7 +1010,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       throw new DoError(413, "payload_too_large", { size, cap: 64 * 1024 }); const who = String(m.sender ?? "unknown");
     if (m.dedupe_key) { const dup = await this.dedupeGet(who, String(m.dedupe_key));
       if (dup) return dup; }
-    const cap = Math.max(1, Math.min(1000, Number((m as any).max_per_min ?? 60))); const rl = this.st.checkRate(who, cap);
+    const defaultCap = who === "admin" || who === "system" ? 600 : 60;
+    const cap = Math.max(1, Math.min(1000, Number((m as any).max_per_min ?? defaultCap))); const rl = this.st.checkRate(who, cap);
     if (!rl.ok) throw new DoError(429, `rate_limited:${cap}/min`, { minute_count: rl.count, cap }); const seq = ((await this.st.get<number>("seq")) ?? 0) + 1;
     const { max_per_min: _internalCap, ...publicMsg } = m as any; const payload: any = { ...(publicMsg.payload ?? {}) }; delete payload.max_per_min;
     if (payload.project === (m as any).project) delete payload.project;
@@ -1026,9 +1060,10 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const dup = await this.dedupeGet(who, String(b.dedupe_key));
     if (dup) return json({ seq: dup, deduped: true }); const seq = await this.append(b); return json({ seq }); }
   private async inbox(since: number, topics: string | null, limit: number, me: string | null = null, desc = false, project: string | null = null,
-                      eventRole: string = "agent") { if (eventRole === "agent" && me && me !== "*") await this.markAgentAlive(me);
+                      eventRole: string = "agent", beforeSeq = 0) { if (eventRole === "agent" && me && me !== "*") await this.markAgentAlive(me);
     since = Math.max(0, Number.isFinite(since) ? since : 0); limit = Math.max(1, Math.min(500, Number.isFinite(limit) ? limit : 100));
-    const icSlot = `${me ?? ""}|${since}|${topics ?? ""}|${limit}|${desc ? 1 : 0}|${eventRole}`; const icVer = `${this.st.msgVer}:${this.st.taskVer}`;
+    beforeSeq = Number.isFinite(beforeSeq) && beforeSeq > 0 ? Math.floor(beforeSeq) : 0;
+    const icSlot = `${me ?? ""}|${since}|${topics ?? ""}|${limit}|${desc ? 1 : 0}|${eventRole}|${beforeSeq}`; const icVer = `${this.st.msgVer}:${this.st.taskVer}`;
     const hit = this.inboxCache.get(icSlot);
     if (hit && hit.key === icVer) { const hitHasIdle = !!me && me !== "*" && String(hit.body ?? "").includes("idle_reminder");
       const hitIdle = Number(hit.idleCutoff ?? 0); const nowIdle = hitHasIdle ? await this.idleCutoff(String(me)) : hitIdle;
@@ -1037,13 +1072,16 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (since >= total) { const epoch = await this.room();
       const body = JSON.stringify({ messages: [], events: [], next_cursor: since, next_event_cursor: since, epoch, has_more: false });
       return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
-    let archived: Msg[] = [];
-    if (project && since < Math.max(0, total - LATEST_KEEP)) { const lim = Math.min(300, Math.max(limit, 100)); const q = await this.env.DB.prepare(
+    let archived: Msg[] = []; const archiveUpper = beforeSeq > 0 ? Math.min(beforeSeq - 1, Math.max(0, total - LATEST_KEEP)) : Math.max(0, total - LATEST_KEEP);
+    if (project && since < archiveUpper) { const lim = Math.min(300, Math.max(limit, 100));
+      const order = desc && beforeSeq > 0 ? "DESC" : "ASC"; const q = await this.env.DB.prepare(
         `SELECT seq, sender, topic, kind, to_agent, payload_json, ts FROM archive
-          WHERE project = ? AND room = ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?`
-      ).bind(project, await this.room(), since, Math.max(0, total - LATEST_KEEP), lim).all<any>(); archived = (q.results ?? []).map((r: any) => ({
+          WHERE project = ? AND room = ? AND seq > ? AND seq <= ? ORDER BY seq ${order} LIMIT ?`
+      ).bind(project, await this.room(), since, archiveUpper, lim).all<any>(); const rows = q.results ?? [];
+      if (order === "DESC") rows.reverse(); archived = rows.map((r: any) => ({
         seq: Number(r.seq), sender: r.sender, topic: r.topic, kind: r.kind, to: r.to_agent ?? undefined, payload: safeJson(r.payload_json), ts: r.ts, })) as Msg[]; }
-    const hot = this.st.inboxSlice(since, limit, desc); let messages: Msg[] = archived.length ? [...archived, ...hot] : hot;
+    const hot = this.st.inboxSlice(since, limit, desc, beforeSeq);
+    let messages: Msg[] = archived.length ? [...archived, ...hot] : hot;
     if (topics) { const t = topics.split(",").map((x) => x.trim()).filter(Boolean); messages = messages.filter((m) => t.includes(m.topic)); }
     const rawMessages = messages; let visible = messages.filter((m: any) => this.agentCanSee(m, me));
     if (me && me !== "*") visible = await this.dropStaleTaskAnnouncements(visible, me); if (me && me !== "*") visible = await this.dropStaleIdleReminders(visible, me); const page = desc ? visible.slice(-limit) : visible.slice(0, limit);
@@ -1052,7 +1090,10 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       role: (me === "*" || me === null) ? "admin" : (eventRole === "observer" ? "observer" : "agent") }; const eventRows: ClientEvent[] = []; for (const m of visible) { const e = this.clientEventOf(m); if (e && this.eventVisible(e, eventAtt)) eventRows.push(e); }
     const eventPage = desc ? eventRows.slice(-limit) : eventRows.slice(0, limit); const events = eventPage; const nextEvent = desc
       ? (eventPage.length ? eventPage[eventPage.length - 1].seq : lastRawSeq) : (eventPage.length < limit ? lastRawSeq : eventPage[eventPage.length - 1].seq);
-    const body = jsonBody({ messages: page, events, next_cursor: next, next_event_cursor: nextEvent, epoch, has_more: rawMessages.length > page.length });
+    const nextBefore = page.length ? page[0].seq : (beforeSeq > 0 ? beforeSeq : null);
+    const hasMore = rawMessages.length > page.length || (beforeSeq > 0 && page.length === limit);
+    const body = jsonBody({ messages: page, events, next_cursor: next, next_event_cursor: nextEvent, epoch, has_more: hasMore,
+      next_before: nextBefore });
     if (body.length <= 131072) { if (this.inboxCache.size >= 64) this.inboxCache.clear();
       const idleCutoff = me && me !== "*" && body.includes("idle_reminder") ? await this.idleCutoff(me) : 0;
       this.inboxCache.set(icSlot, { key: icVer, body, idleCutoff }); }
@@ -1158,8 +1199,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (b.deadline_at !== undefined && b.deadline_at !== null && String(b.deadline_at).trim() !== "" && deadlineAt === null) return json({ error: "bad_deadline_at" }, 422);
     const maxRaw = b.max_attempts; const maxAttempts = maxRaw === undefined || maxRaw === null || String(maxRaw).trim() === "" ? DEFAULT_MAX_ATTEMPTS
       : Number.isFinite(Number(maxRaw)) ? Math.max(1, Math.min(MAX_ATTEMPTS, Math.floor(Number(maxRaw)))) : DEFAULT_MAX_ATTEMPTS;
-    const requirements = normalizeTaskRequirements(b.requirements ?? b.capabilities);
-    const body = String(b.body ?? "").trim();
+    const body = String(b.body ?? "").trim(); const requirements = mergeTaskRequirements(b.requirements ?? b.capabilities, title, body);
     if (!body) return json({ error: "body_required", hint: "建单必须带非空正文；只有标题的占位单会被拒绝。正文缺失时先补全，或建单后用 tasks/update 更新。" }, 422);
     if (body.length > 64_000) return json({ error: "body_too_long", max: 64_000 }, 422);
     const dedupeKey = String(b.dedupe_key ?? "").trim().slice(0, 200); const allowDuplicate = b.allow_duplicate === true || b.dedupe === false;
@@ -1175,6 +1215,10 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
            AND (expires_at IS NULL OR expires_at > ?) LIMIT 1`
       ).bind(project, to, now).first<any>().catch(() => null);
       if (!active) return json({ error: "target_not_found", to }, 422);
+      if (requirements) { const targetRec: any = await this.st.get(`agent:${to}`).catch(() => null);
+        const shortfall = capabilityShortfall(requirements, targetRec);
+        if (shortfall.length) return json({ error: "resource_ineligible", to, requirements, shortfall,
+          hint: "目标节点不满足任务 requirements；请改派能力匹配的节点，或省略 to 让公共池按能力领取。" }, 422); }
       if (b.enforce_agent_limit === true) { const load = await this.activeTaskLoad(to); const limit = await this.activeTaskLimit(to);
         if (load.active_tasks >= limit)
           return json({ error: "agent_task_limit_exceeded", active_tasks: load.active_tasks, limit, task_ids: load.task_ids, hint: "先完成或释放部分任务，再认领新任务；管理员推送到名下的排队提示不占坑，但节点自己 claim（含定向单）同样受单节点并发上限约束。", use: {
@@ -1196,7 +1240,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         t.task_id_allocated = true; t.id_prefix = retry.prefix;
         if (!(await this.putNewTask(t))) return json({ error: "task_id_allocation_failed" }, 500); } else { return json({ error: "task_exists", task_id: id }, 409); } }
     let dispatchTo = hold ? null : to; let dispatchTask: any = t;
-    if (!to && !hold) { const waiter = await this.pickWantNextAgent(projectName);
+    if (!to && !hold) { const waiter = await this.pickWantNextAgent(projectName, requirements);
       if (waiter) { dispatchTo = waiter; dispatchTask = { ...t, to: waiter, dispatch_state: "queued" }; await this.st.put(`task:${id}`, dispatchTask);
         await this.setWantNext(waiter, false); } }
     let issueLinked = false;
@@ -1206,13 +1250,13 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
         ).bind(id, now, projectName, issueId).run(); issueLinked = Number(u.meta?.changes ?? 0) > 0; } catch (e: any) { console.warn("issue task link failed", issueId, e?.message ?? e); } }
     let createdSeq: number | undefined;
     try { createdSeq = await this.append({ project: projectName, sender: String(b.sender ?? "admin"), topic: "task", kind: "created", to: "admin",
-        payload: { task_id: id, title, body: String(b.body ?? ""), state: "open", issue_id: issueId, work_item: false, hold, hold_reason: holdReason }, dedupe_key: `task-created:${id}`, });
+        payload: { task_id: id, title, body: String(b.body ?? ""), state: "open", issue_id: issueId, work_item: false, hold, hold_reason: holdReason, ...(requirements ? { requirements } : {}) }, dedupe_key: `task-created:${id}`, });
     } catch (e: any) { console.warn("task created event failed", id, e?.message ?? e); }
     const dispatch = hold ? { notified: false, dispatch_state: "held", max_parallel: 0 } : dispatchTo ? await this.dispatchTaskOrQueue(projectName, dispatchTask) : { notified: false, max_parallel: 0 };
     const seq = dispatch.seq ?? createdSeq ?? null; const hb: any = dispatchTo ? await this.st.get(`agent:${dispatchTo}`).catch(() => null) : null;
     const targetSeen = this.seenMs(hb); const targetAge = targetSeen > 0 ? now - targetSeen : Infinity; return json({ task_id: id, state: "open", seq, to: hold ? to : dispatchTo,
                   issue_id: issueId, issue_linked: issueLinked, task_id_allocated: !!allocated || b.task_id_allocated === true, id_prefix: allocated?.prefix ?? null,
-                  priority, deadline_at: deadlineAt, max_attempts: maxAttempts, attempts: 0, dispatch_state: dispatch.dispatch_state ?? (dispatchTo ? "queued" : "queued"),
+                  priority, deadline_at: deadlineAt, max_attempts: maxAttempts, attempts: 0, requirements, dispatch_state: dispatch.dispatch_state ?? (dispatchTo ? "queued" : "queued"),
                   claimable: !hold, hold, hold_reason: hold ? holdReason : null, queue_position: dispatch.queue_position ?? 0, max_parallel_tasks: dispatch.max_parallel ?? 0,
                   wake: dispatchTo ? { channel: "inbox", target: dispatchTo, online: targetAge <= 300_000,
                                alive: targetAge <= 120_000 ? "alive" : targetAge <= 300_000 ? "late" : "offline" } : null }); }
@@ -1277,9 +1321,10 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (t.to && !this.isToMe(t.to, b.agent_id)) return json({ error: "not_your_task", task_id: t.task_id ?? t.id,
       to: t.to ?? null, dispatch_state: this.dispatchStateOf(t), queued_owner: t.to ?? null, hint: "这是别的节点的定向任务，claim 会被拒；用 tasks?mine=1 只看自己的任务。",
       use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 403);
-    if (t.requirements) { const targetRec: any = await this.st.get(`agent:${b.agent_id}`).catch(() => null);
-      const shortfall = capabilityShortfall(t.requirements, targetRec);
-      if (shortfall.length) return json({ error: "resource_ineligible", task_id: String(t.task_id ?? t.id ?? b.task_id), requirements: t.requirements,
+    const claimReq = taskRequirementsOf(t);
+    if (claimReq) { const targetRec: any = await this.st.get(`agent:${b.agent_id}`).catch(() => null);
+      const shortfall = capabilityShortfall(claimReq, targetRec);
+      if (shortfall.length) return json({ error: "resource_ineligible", task_id: String(t.task_id ?? t.id ?? b.task_id), requirements: claimReq,
         shortfall, hint: "任务声明了计算能力门槛，当前节点资源不满足；不要硬领，换能力匹配的节点或等管理员改派。",
         use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` }, active_load: { method: "GET", path: `/p/${project}/tasks/active-load` } } }, 409); }
     if (t.to && this.dispatchStateOf(t) === "queued") { const load = await this.activeTaskLoad(b.agent_id, String(t.task_id ?? t.id ?? ""));
@@ -1351,12 +1396,12 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
   private async setWantNext(agentId: string, on: boolean): Promise<void> { if (!agentId) return; const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
     const now = Date.now(); await this.st.put(`agent:${agentId}`, {...(rec ?? { agent_id: agentId }), agent_id: agentId, want_next: on, want_next_at: on ? now : 0,
       ...(on ? {} : { want_next_cleared_at: now }), }).catch(() => {}); }
-  private async pickWantNextAgent(project: string): Promise<string | null> { const now = Date.now();
+  private async pickWantNextAgent(project: string, req?: any): Promise<string | null> { const now = Date.now();
     const waiters = [...(await this.st.list<any>({ prefix: "agent:" })).values()].filter((a: any) => a && a.agent_id && a.want_next === true
         && Number(a.want_next_at ?? 0) > now - 15 * 60_000).sort((a: any, b: any) => Number(a.want_next_at ?? 0) - Number(b.want_next_at ?? 0));
     for (const a of waiters) { const id = String(a.agent_id); const hb = Number(a.last_hb_ms ?? 0);
       if (!hb || now - hb > RECLAIM_OWNER_OFFLINE_MS) continue;
-      if (this.agentStuck(a, now)) continue; const active = await this.env.DB.prepare(
+      if (this.agentStuck(a, now)) continue; if (req && capabilityShortfall(req, a).length) continue; const active = await this.env.DB.prepare(
         `SELECT 1 FROM agents WHERE project = ? AND agent_id = ? AND revoked_at IS NULL
            AND (expires_at IS NULL OR expires_at > ?) LIMIT 1`
       ).bind(project, id, now).first<any>().catch(() => null);
@@ -1367,7 +1412,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const rec: any = await this.st.get(`agent:${agentId}`).catch(() => null);
     const tasks = this.st.tasksWithStates("open", "claimed"); return tasks.some((t: any) => { const id = String(t?.task_id ?? t?.id ?? "");
       if (!id || id === excludeTaskId || t.dead_letter === true || t.hold === true) return false;
-      if (t.requirements && capabilityShortfall(t.requirements, rec).length) return false;
+      const req = taskRequirementsOf(t); if (req && capabilityShortfall(req, rec).length) return false;
       if (!this.retryReady(t, now)) return false; const state = String(t.state ?? "");
       if (t.to === agentId) { if (state === "open") return true; return state === "claimed" && Number(t.lease_until ?? 0) < now; }
       if (t.to) return false; return state === "open" || (state === "claimed" && Number(t.lease_until ?? 0) < now); }); }
@@ -1381,7 +1426,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       if (active) { const r = await this.claim({ ...b, project, agent_id: agentId, task_id: taskIdOf(active) });
         const d: any = await r.json().catch(() => ({ error: "claim_bad_payload" })); return json({ ...d, single_flight: true, next_source: "already_active" }, r.status); } }
     const candidate = tasks.filter((t: any) => { if (!t || !taskIdOf(t) || t.dead_letter === true || t.hold === true) return false;
-      if (t.requirements && capabilityShortfall(t.requirements, agentRec).length) return false;
+      const req = taskRequirementsOf(t); if (req && capabilityShortfall(req, agentRec).length) return false;
       if (excluded.has(taskIdOf(t))) return false;
       if (!this.retryReady(t, now)) return false; const state = String(t.state ?? "");
       if (t.to === agentId) { if (state === "claimed" && t.owner === agentId) return true;
@@ -2490,7 +2535,8 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     }).sort((a: any, b: any) => this.compareQueue(a, b, now));
     if (!candidates.length) return { moved: 0, skipped: "no_stuck_queue" }; const project = String((candidates[0] as any).project ?? this.projectName()); let moved = 0;
     for (const t of candidates) { if (moved >= maxMoves) break; const fromKind = String((byId.get(String(t.to))?.surface?.kind) ?? "");
-      const idx = healthy.findIndex((a: any) => String(a.surface?.kind ?? "") === fromKind); const target = idx >= 0 ? healthy.splice(idx, 1)[0] : null;
+      const req = taskRequirementsOf(t); const idx = healthy.findIndex((a: any) => String(a.surface?.kind ?? "") === fromKind && !(req && capabilityShortfall(req, a).length));
+      const target = idx >= 0 ? healthy.splice(idx, 1)[0] : null;
       if (!target) break; await this.reassignStaleDispatch(project, t, String(target.agent_id), true,
         `stuck_owner_failover：${String(t.to)} work=busy/surface=idle，${this.dispatchStateOf(t)} 单已改派`); moved++; }
     return { moved, skipped: moved ? undefined : "no_idle_same_kind" }; }
@@ -2648,12 +2694,14 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       pinged++; }
     return { pinged, finalized, released }; }
   private async rebalanceOfflineQueues(now: number, maxMoves = 6) { const tasks = this.st.tasksWithState("open"); const hb = new Map<string, number>();
-    for (const a of (await this.st.list<any>({ prefix: "agent:" })).values())
-      hb.set(String(a.agent_id ?? ""), Number(a.last_hb_ms ?? 0)); const age = (id: string) => { const v = hb.get(id) ?? 0; return v ? now - v : Infinity; };
-    const idle: { id: string }[] = [];
-    for (const id of hb.keys()) { if (!id || age(id) >= RECLAIM_OFFLINE_MS) continue; const busy = tasks.some((t: any) => t && t.to === id && !this.isTerminalDispatch(t)
+    const agentRecs = await this.st.list<any>({ prefix: "agent:" });
+    const recById = new Map<string, any>();
+    for (const [, a] of agentRecs) { const aid = String(a.agent_id ?? ""); recById.set(aid, a); hb.set(aid, Number(a.last_hb_ms ?? 0)); }
+    const age = (id: string) => { const v = hb.get(id) ?? 0; return v ? now - v : Infinity; };
+    const idle: { id: string; rec: any }[] = [];
+    for (const [id, rec] of recById) { if (!id || age(id) >= RECLAIM_OFFLINE_MS) continue; const busy = tasks.some((t: any) => t && t.to === id && !this.isTerminalDispatch(t)
         && ["queued", "notified", "active"].includes(this.dispatchStateOf(t)));
-      if (!busy) idle.push({ id }); }
+      if (!busy) idle.push({ id, rec }); }
     if (!idle.length) return { moved: 0, skipped: "no_idle_online_node" }; const stale = tasks.filter((t: any) => {
       if (!t || !t.to || t.to === "" || t.state !== "open") return false;
       if (!["queued", "notified"].includes(this.dispatchStateOf(t))) return false;
@@ -2661,8 +2709,9 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       if (now - Number(t.updated_at ?? t.created_at ?? 0) <= RECLAIM_MIN_IDLE_MS) return false; return age(String(t.to)) >= RECLAIM_OFFLINE_MS;
     }).sort((a: any, b: any) => this.compareQueue(a, b, now));
     if (!stale.length) return { moved: 0, skipped: "no_stale_queue" }; const project = String((stale[0] as any).project ?? this.projectName()); let moved = 0;
-    for (const t of stale) { if (moved >= maxMoves) break; const target = idle.shift();
-      if (!target) break; await this.reassignStaleDispatch(project, t, target.id, true); moved++; }
+    for (const t of stale) { if (moved >= maxMoves) break; const req = taskRequirementsOf(t);
+      const idx = idle.findIndex((x) => !(req && capabilityShortfall(req, x.rec).length)); const target = idx >= 0 ? idle.splice(idx, 1)[0] : null;
+      if (!target) continue; await this.reassignStaleDispatch(project, t, target.id, true); moved++; }
     return { moved }; }
   private async dedupeDuplicateTasks(now: number, maxClose = 20) { const tasks = this.st.tasksWithStates("open", "claimed", "blocked"); const groups = new Map<string, any[]>();
     for (const t of tasks) { if (!t || t.dedupe_allowed || t.hold === true) continue; const title = String(t.title ?? "").trim(); const body = String(t.body ?? "").trim();
@@ -2706,7 +2755,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       const offlineAge = hb ? now - hb : Infinity;
       if (age < QUEUE_STALE_MS && offlineAge < QUEUE_OFFLINE_STALE_MS) continue; const key = `queue-alert:${String(t.task_id ?? t.id ?? "")}`;
       const last = await this.st.get<number>(key).catch(() => 0);
-      if (last && now - Number(last) < 6 * 3600_000) continue; await this.st.put(key, now).catch(() => {}); await this.append({
+      if (last && now - Number(last) < 24 * 3600_000) continue; await this.st.put(key, now).catch(() => {}); await this.append({
         project: String((t as any).project ?? this.projectName()), sender: "system", topic: "alert", kind: "queue_stale", to: "admin", payload: {
           task_id: t.task_id ?? t.id, title: t.title ?? "", to: t.to, age_ms: age, target_offline: offlineAge >= QUEUE_OFFLINE_STALE_MS,
           reason: age >= QUEUE_STALE_MS && offlineAge >= QUEUE_OFFLINE_STALE_MS ? "排队超时且目标离线" : age >= QUEUE_STALE_MS ? "排队超过 2 小时" : "目标离线超过 1 小时", message: "排队任务长期未消化；可在观测页退回公共池或改派在线节点。", },
