@@ -439,7 +439,7 @@ paths:
                 type: object
                 properties:
                   ok: { type: boolean }
-                  next_in_s: { type: integer }
+                  next_in_s: { type: integer, description: '服务端建议下次心跳秒数；未显式设置 remote_control.heartbeat_s 时默认 120' }
                   server_ms: { type: integer }
                   upgrade:
                     type: object
@@ -1258,8 +1258,12 @@ paths:
           in: query
           schema: { type: boolean, default: false }
           description: true 时返回完整 body 与完整 blocked_history
+        - name: summary
+          in: query
+          schema: { type: boolean, default: false }
+          description: true 时只返回 counts / dispatch_health / stale_count / total（不返回任务行，管理台总览用，省 CPU 与大响应）
       responses:
-        '200': { description: '{ tasks: [], total, offset, limit, has_more, next_offset, counts{total,open,claimed,released,blocked,done,failed}, dispatch_health{claimed,claimed_no_prompt,not_started,working,oldest_claim_age_ms,oldest_prompt_age_ms} }' }
+        '200': { description: '{ tasks: [], total, offset, limit, has_more, next_offset, counts{total,open,claimed,released,blocked,done,failed}, dispatch_health{claimed,claimed_no_prompt,not_started,working,oldest_claim_age_ms,oldest_prompt_age_ms}, stale_count, summary? }' }
     post:
       summary: 创建任务（task_id 幂等）
       parameters:

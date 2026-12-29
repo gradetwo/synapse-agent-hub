@@ -22,6 +22,9 @@ const QUEUE_OFFLINE_STALE_MS = 60 * 60_000;
 const NOTIFIED_STALE_MS = 10 * 60_000;
 const NOTIFIED_PUBLIC_MS = 30 * 60_000;
 const NOTIFIED_MAX_ATTEMPTS = 3;
+// 心跳是最贵的 DO 请求来源：31 个节点 30s 心跳一个月约 270 万次，已超过 DO 免费 100 万。
+// 服务端默认把心跳拉到 120s；管理员显式设置 remote_control.heartbeat_s 时以显式值为准。
+const DEFAULT_HEARTBEAT_S = 120;
 const RECLAIM_OFFLINE_MS = 10 * 60_000;
 const RECLAIM_OWNER_OFFLINE_MS = 30 * 60_000;
 const RECLAIM_MIN_IDLE_MS = 3 * 60_000;
@@ -1160,10 +1163,15 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
          VALUES (?,?,?,?,?,?,?,?)`
       ).bind(b.project ?? "unknown", b.agent_id, bucket, b.load?.cpu_pct ?? null, b.load?.mem_used_mb ?? null, b.load?.mem_total_mb ?? null,
         primary?.used_pct ?? null, b.work?.state ?? null).run().catch(() => {}); }
-    return json({ ok: true, next_in_s: Math.max(15, Math.min(300, Number(rec.remote_control?.heartbeat_s ?? 60))), server_ms: now, launch_hash: rec.launch_hash ?? null,
-      launch_required: launchRequired, control: rec.remote_control ? { rev: rec.remote_control.rev, auto_forward: rec.remote_control.auto_forward,
-        debug: rec.remote_control.debug, heartbeat_s: rec.remote_control.heartbeat_s, updated_at: rec.remote_control.updated_at, updated_by: rec.remote_control.updated_by,
-      } : null,...(outdated ? { upgrade: { required: true, current: clientVersion || null, latest: latestVersion, install_url: "/dl/install.sh", }, } : {}), }); }
+    const explicitHb = rec.remote_control?.heartbeat_s;
+    const effectiveHb = Math.max(15, Math.min(300, Number(explicitHb ?? DEFAULT_HEARTBEAT_S) || DEFAULT_HEARTBEAT_S));
+    // 没有管理员覆盖时也返回一个 rev=0 的服务端默认控制，让已支持 remote_control 的旧客户端无需升级即可把心跳降到 120s。
+    // 管理员下发 remote_control 后 rev>0，客户端仍以管理员配置为准。
+    const control = rec.remote_control ? { rev: rec.remote_control.rev, auto_forward: rec.remote_control.auto_forward,
+        debug: rec.remote_control.debug, heartbeat_s: effectiveHb, updated_at: rec.remote_control.updated_at, updated_by: rec.remote_control.updated_by,
+      } : { rev: 0, auto_forward: "inherit", debug: false, heartbeat_s: DEFAULT_HEARTBEAT_S };
+    return json({ ok: true, next_in_s: effectiveHb, server_ms: now, launch_hash: rec.launch_hash ?? null,
+      launch_required: launchRequired, control,...(outdated ? { upgrade: { required: true, current: clientVersion || null, latest: latestVersion, install_url: "/dl/install.sh", }, } : {}), }); }
   private async updateTaskBody(b: any) { const id = String(b?.task_id ?? "").trim();
     if (!id) return json({ error: "task_id_required" }, 422); const t: any = await this.st.get(`task:${id}`);
     if (!t) return json({ error: "task_not_found", task_id: id }, 404);
@@ -1782,12 +1790,50 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     if (!agentId) return json({ error: "agent_id_required" }, 422);
     if (b?.seen === true) await this.markAgentAlive(agentId); return json({ agent_id: agentId, ...(await this.activeTaskLoad(agentId)),
                   limit: await this.activeTaskLimit(agentId) }); }
+  private taskStaleCount(tasks: any[], agents: Map<string, any>, now: number) {
+    let stale = 0;
+    for (const t of tasks) {
+      if (!t) continue; const state = String(t.state ?? "");
+      if (state === "claimed") {
+        const owner = t.owner ? String(t.owner) : ""; const ownerSeen = owner ? this.seenMs(agents.get(owner)) : 0;
+        if (Number(t.lease_until ?? 0) <= now || !(ownerSeen > 0) || now - ownerSeen > 300_000) stale++;
+      } else if (state === "open" && t.to && this.dispatchStateOf(t) !== "queued") {
+        const toSeen = this.seenMs(agents.get(String(t.to))); const age = now - Number(t.notified_at || t.updated_at || 0);
+        if (!(toSeen > 0) || now - toSeen > 300_000 ? age > 120_000 : age > 600_000) stale++;
+      }
+    }
+    return stale;
+  }
+  private taskSummaryOf(tasks: any[], now = Date.now()) {
+    const counts: Record<string, number> = { total: 0, open: 0, claimed: 0, released: 0, blocked: 0, done: 0, failed: 0 };
+    const agentById = new Map<string, any>();
+    for (const [k, a] of this.st.agents) agentById.set(k.startsWith("agent:") ? k.slice(6) : k, a);
+    const healthTasks: any[] = []; const activeTasks: any[] = [];
+    for (const t of tasks) {
+      if (!t) continue; counts.total++; const state = String(t.state ?? ""); if (state in counts) counts[state]++;
+      if (state !== "open" && state !== "claimed") continue; activeTasks.push(t);
+      if (state === "claimed") { const owner = t.owner ? String(t.owner) : "";
+        const ownerActive = owner ? String((agentById.get(owner) as any)?.surface?.active_task_id ?? "").trim() : "";
+        healthTasks.push({ state, prompt_sent_at: t.prompt_sent_at, notified_at: t.notified_at, claimed_at: t.claimed_at,
+          started: !!ownerActive && ownerActive === String(t.task_id ?? t.id ?? "") }); }
+    }
+    return { counts, dispatch_health: buildDispatchHealth(healthTasks, now),
+      stale_count: this.taskStaleCount(activeTasks, agentById, now) };
+  }
   private async listTasks(sp: URLSearchParams) {
     const now = Date.now(); const sf = String(sp.get("state") ?? "").trim(); const af = String(sp.get("agent") ?? "").trim();
     const q = String(sp.get("q") ?? "").trim().slice(0, 120); const limit = parseTaskLimit(sp.get("limit")); const offset = parseTaskOffset(sp.get("offset"));
-    const full = parseTaskFull(sp.get("full"));
-    const ckey = [sf, af, q, limit, offset, full ? 1 : 0, this.st.taskVer, this.st.agentVer, Math.floor(now / 1000)].join(":");
+    const full = parseTaskFull(sp.get("full")); const summaryOnly = sp.get("summary") === "1";
+    const ckey = [summaryOnly ? "summary" : "list", sf, af, q, limit, offset, full ? 1 : 0, this.st.taskVer, this.st.agentVer, Math.floor(now / 1000)].join(":");
     if (this.listTasksCache?.key === ckey) { return new Response(this.listTasksCache.body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
+    if (summaryOnly) {
+      const sum = this.taskSummaryOf([...this.st.tasks.values()], now);
+      const body = jsonBody({ tasks: [], total: sum.counts.total, offset: 0, limit: 0, has_more: false, next_offset: null,
+        counts: sum.counts, dispatch_health: sum.dispatch_health, stale_count: sum.stale_count, summary: true, full: false,
+        generated_at: new Date(now).toISOString() });
+      this.listTasksCache = { key: ckey, body };
+      return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } });
+    }
     let sourceTasks: any[];
     if (af) {
       sourceTasks = sf ? this.st.tasksForActor(af).filter((t: any) => t.state === sf) : this.st.tasksForActor(af);
@@ -1801,7 +1847,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     // 1.3 万条任务时先切片再 enrich：以前对全量逐条算 effective_priority/在线态，单页 2–6 秒。
     const sel = selectTaskPage(sourceTasks, { q, limit, offset });
     const agents = new Map<string, any>();
-    for (const a of (await this.st.list<any>({ prefix: "agent:" })).values()) agents.set(a.agent_id, a);
+    for (const [k, a] of this.st.agents) agents.set(k.startsWith("agent:") ? k.slice(6) : k, a);
     // 队列位置始终按全项目 open 队列算，避免筛选后位置跳变。
     const queuedBy = new Map<string, any[]>();
     for (const anyT of this.st.tasksWithStates("open")) {
@@ -1831,8 +1877,9 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
       return { state: t.state, prompt_sent_at: t.prompt_sent_at, notified_at: t.notified_at, claimed_at: t.claimed_at,
                started: !!act && act === String(t.task_id ?? t.id ?? "") }; });
     const trimmed = tasks.map((t: any) => trimTaskForList(t, full, now));
+    const staleCount = (!sf && !af && !q) ? this.taskStaleCount(this.st.tasksWithStates("open", "claimed"), agents, now) : 0;
     const body = jsonBody({ tasks: trimmed, total: sel.total, offset: sel.offset, limit: sel.limit, has_more: sel.has_more, next_offset: sel.next_offset,
-      counts: sel.counts, dispatch_health: buildDispatchHealth(healthTasks, now), full, generated_at: new Date(now).toISOString() });
+      counts: sel.counts, dispatch_health: buildDispatchHealth(healthTasks, now), stale_count: staleCount, full, generated_at: new Date(now).toISOString() });
     this.listTasksCache = { key: ckey, body }; return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }); }
   private adminReason(b: any): string { return String(b?.reason ?? "").trim().slice(0, 240); }
   private activeLease(t: any, now = Date.now()): boolean { return t?.state === "claimed" && !!t.owner && Number(t.lease_until ?? 0) > now; }

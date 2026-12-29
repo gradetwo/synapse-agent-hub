@@ -26,6 +26,48 @@ async function isoCached<T>(key: string, ttlMs: number, load: () => Promise<T>):
   if (hit && hit.exp > now) return hit.val as T; const val = await load();
   if (_isoCache.size > 512) _isoCache.clear(); _isoCache.set(key, { exp: now + ttlMs, val }); return val; }
 function isoInvalidate(prefix: string) { for (const k of _isoCache.keys()) if (k.startsWith(prefix)) _isoCache.delete(k); }
+async function submissionCountsForTasks(env: Env, project: string, taskIds: string[]) {
+  const pending = new Map<string, number>();
+  const collected = new Map<string, { n: number; oldest: number }>();
+  // 脚本显式 full/大页时退回原来的项目级聚合，避免为几千条任务顺序发几十次 D1 查询。
+  if (taskIds.length > 500) {
+    const counts = await env.DB.prepare(
+      `SELECT task_id, COUNT(*) AS n FROM submissions
+        WHERE project = ? AND task_id IS NOT NULL AND state != 'archived'
+          AND review_state IN ('pending', 'accepted')
+        GROUP BY task_id`
+    ).bind(project).all<any>().catch(() => ({ results: [] }));
+    for (const row of counts.results ?? []) pending.set(String(row.task_id ?? ""), Number(row.n ?? 0));
+    const cols = await env.DB.prepare(
+      `SELECT task_id, COUNT(*) AS n, MIN(updated_at) AS oldest FROM submissions
+        WHERE project = ? AND task_id IS NOT NULL AND state = 'collected'
+        GROUP BY task_id`
+    ).bind(project).all<any>().catch(() => ({ results: [] }));
+    for (const row of cols.results ?? []) collected.set(String(row.task_id ?? ""), { n: Number(row.n ?? 0), oldest: Number(row.oldest ?? 0) || 0 });
+    return { pending, collected };
+  }
+  for (let i = 0; i < taskIds.length; i += 50) {
+    const chunk = taskIds.slice(i, i + 50).filter(Boolean);
+    if (!chunk.length) continue;
+    const placeholders = chunk.map(() => "?").join(",");
+    const q = await env.DB.prepare(
+      `SELECT task_id,
+              SUM(CASE WHEN state != 'archived' AND review_state IN ('pending', 'accepted') THEN 1 ELSE 0 END) AS pending_review,
+              SUM(CASE WHEN state = 'collected' THEN 1 ELSE 0 END) AS collected,
+              MIN(CASE WHEN state = 'collected' THEN updated_at END) AS oldest
+         FROM submissions
+        WHERE project = ? AND task_id IN (${placeholders})
+        GROUP BY task_id`
+    ).bind(project, ...chunk).all<any>().catch(() => ({ results: [] }));
+    for (const row of q.results ?? []) {
+      const id = String(row.task_id ?? "");
+      if (!id) continue;
+      pending.set(id, Number(row.pending_review ?? 0));
+      collected.set(id, { n: Number(row.collected ?? 0), oldest: Number(row.oldest ?? 0) || 0 });
+    }
+  }
+  return { pending, collected };
+}
 export default { async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> { const res = await this.handleRequest(req, env, ctx);
     try { ctx.waitUntil(recordApiError(env, req, res).catch(() => {})); } catch {  }
     return res; }, async handleRequest(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> { const url = new URL(req.url); const path = url.pathname;
@@ -935,27 +977,22 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required"); const dr = await stub.fetch(new Request("https://do/tasks/annotate-block", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, project, sender: "admin" }), }));
       const d: any = await dr.json().catch(() => ({})); return Response.json(d, { status: dr.status }); }
-    if (action === "tasks" && req.method === "GET") { const doParams = new URLSearchParams();
+    if (action === "tasks" && req.method === "GET") { const summaryOnly = url.searchParams.get("summary") === "1";
+      const doParams = new URLSearchParams();
       for (const k of ["state", "agent", "q", "limit", "offset", "full"]) { const v = url.searchParams.get(k); if (v !== null && v !== "") doParams.set(k, v); }
+      if (summaryOnly) doParams.set("summary", "1");
       const qs = doParams.toString(); const r = await stub.fetch(new Request("https://do/tasks/list" + (qs ? "?" + qs : "")));
-      if (!r.ok) return r; const data: any = await r.json().catch(() => ({ tasks: [] })); const counts = await env.DB.prepare(
-        `SELECT task_id, COUNT(*) AS n FROM submissions
-          WHERE project = ? AND task_id IS NOT NULL AND state != 'archived'
-            AND review_state IN ('pending', 'accepted')
-          GROUP BY task_id`
-      ).bind(project).all<any>().catch(() => ({ results: [] })); const byTask = new Map((counts.results ?? []).map((x: any) => [x.task_id, Number(x.n ?? 0)]));
-      const collected = await env.DB.prepare(
-        `SELECT task_id, COUNT(*) AS n, MIN(updated_at) AS oldest FROM submissions
-          WHERE project = ? AND task_id IS NOT NULL AND state = 'collected'
-          GROUP BY task_id`
-      ).bind(project).all<any>().catch(() => ({ results: [] })); const collectedBy = new Map((collected.results ?? []).map((x: any) => [x.task_id, { n: Number(x.n ?? 0), oldest: Number(x.oldest ?? 0) }]));
-      const ar = await stub.fetch(new Request("https://do/agent/list")); const ad: any = await ar.json().catch(() => ({ agents: [] }));
-      const hbBy = new Map((ad.agents ?? []).map((a: any) => [a.agent_id, Number(a.last_seen_ms ?? a.last_hb_ms ?? 0)])); data.tasks = (data.tasks ?? []).map((t: any) => {
-        const target = t.owner ?? t.to; const age = target ? Date.now() - Number(hbBy.get(target) ?? 0) : Infinity; const col = collectedBy.get(t.task_id ?? t.id) ?? { n: 0, oldest: 0 };
+      if (!r.ok) return r; const data: any = await r.json().catch(() => ({ tasks: [] }));
+      if (summaryOnly) return Response.json(data);
+      const rows: any[] = data.tasks ?? [];
+      const { pending: byTask, collected: collectedBy } = await submissionCountsForTasks(env, project,
+        rows.map((t: any) => String(t.task_id ?? t.id ?? "")).filter(Boolean));
+      data.tasks = rows.map((t: any) => {
+        const id = String(t.task_id ?? t.id ?? ""); const col = collectedBy.get(id) ?? { n: 0, oldest: 0 };
         return {...t,
           collected: col.n, oldest_collected_at: col.oldest || null, unmerged_collected: col.n > 0 && !t.merged_sha,
-          pending_review: byTask.get(t.task_id ?? t.id) ?? 0, to_online: !t.owner && t.to ? (t.to_online ?? age <= 300_000) : null, to_alive: !t.owner && t.to
-            ? (t.to_alive ?? (age <= 120_000 ? "alive" : age <= 300_000 ? "late" : "offline")) : null, }; });
+          pending_review: byTask.get(id) ?? 0, to_online: !t.owner && t.to ? (t.to_online ?? null) : null,
+          to_alive: !t.owner && t.to ? (t.to_alive ?? null) : null, }; });
       return Response.json(data); }
     if (["tasks/close", "tasks/reclaim", "tasks/reassign"].includes(action) && req.method === "POST") { const b: any = await req.json().catch(() => ({}));
       if (!String(b.task_id ?? "").trim()) return err(422, "task_id_required"); const doAction = action === "tasks/close" ? "tasks/admin-close"

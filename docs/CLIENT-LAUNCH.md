@@ -113,7 +113,7 @@ Content-Type: application/json
 - `auto_forward=inherit` 跟随客户端本地 config/CLI；`on` 强制开启；`off` 强制关闭。
 - `on` 仅在客户端最近一次 `launch` 能看出窗口/tmux/notify 目标时允许，否则返回 `delivery_target_missing`。远程控制不会下发 `exec`、代理、token 或任意命令。
 - `debug` 只控制诊断日志上传，不是远程执行开关。
-- `heartbeat_s` 范围 15–300；传 `0` 或 `null` 清除覆盖，跟随客户端本地配置。
+- `heartbeat_s` 范围 15–300；传 `0` 或 `null` 清除管理员覆盖，回到服务端默认值 120 秒（客户端本地配置默认同为 120 秒）。服务端心跳较此前 30 秒默认降频 4 倍，用于避免 DO 请求超免费额度。
 - 每次写入递增 `remote_control.rev` 并记录 `updated_by`。客户端在下一拍心跳响应中读取 `control`，应用到运行态，再把 `launch.control.rev` 回报；管理台对比 `remote_control.rev` 与 `control_applied_rev` 显示「等待应用 / 已应用」。
 - Rust 用原子变量覆盖实际投递判断，并在远程从关到开时动态创建 `SurfacePump`；Python 的 `notify_cmd` 和 TS 的心跳也会在下一拍应用远程 debug/心跳周期。
 

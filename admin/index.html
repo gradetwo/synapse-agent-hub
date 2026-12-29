@@ -928,6 +928,12 @@ let AGENTS_FAILED_PROJECTS = [];
 let TASK_LOADED = false;
 let TASK_PARTIAL = 0;
 let TASK_FAILED_PROJECTS = [];
+let TASK_PAGE_COUNT = 1;
+let TASK_SUMMARIES = {};
+let TASK_SUMMARY = null;
+let bootReady = false;
+let lastRefreshStartedAt = 0;
+let PENDING_LIVE_REFRESH = false;
 let ISSUE_PARTIAL = 0;
 let ISSUE_LOAD_ERROR = false;
 let ISSUE_FAILED_PROJECTS = [];
@@ -1217,7 +1223,8 @@ function activateProject(project) { if (!project || project === current) return;
   try { localStorage.setItem("hub.project", project); } catch {}
   updateScopeLabel(); IDLE_CFG_DIRTY = false; IDLE_CONFIG = null; IDLE_ROWS = []; lastPending = null; SUB_ROWS = []; SUB_STATE = new Map(); SUB_COUNTS = null; TASK_ROWS = [];
   ISSUE_ROWS = []; ISSUE_COUNTS = {}; MSG_ROWS = []; PROJECT_HEALTH = null; window._agents = []; AGENTS_LOADED = false; AGENTS_PARTIAL = 0; AGENTS_FAILED_PROJECTS = [];
-  TASK_LOADED = false; TASK_PARTIAL = 0; TASK_FAILED_PROJECTS = []; ISSUE_PARTIAL = 0; ISSUE_FAILED_PROJECTS = []; ISSUE_LOAD_ERROR = false; ANALYTICS_STATE = "loading";
+  TASK_LOADED = false; TASK_PARTIAL = 0; TASK_FAILED_PROJECTS = []; TASK_PAGE_COUNT = 1; TASK_SUMMARIES = {}; TASK_SUMMARY = null; PENDING_LIVE_REFRESH = false;
+  ISSUE_PARTIAL = 0; ISSUE_FAILED_PROJECTS = []; ISSUE_LOAD_ERROR = false; ANALYTICS_STATE = "loading";
   ANALYTICS = {}; STATS_DATA = null; STATS_STATE = "loading"; OBS = null; BADGES.task = 0; BADGES.deli = 0; BADGES.msg = 0; BADGES.issue = 0; BADGES.access = 0;
   updateBadges(); const resetTable = (id, cols, text) => { const el = $(id);
     if (el) el.replaceChildren(emptyTableRow(cols, text)); };
@@ -1648,7 +1655,7 @@ function taskIsStale(t) { if (!t) return false;
     if (t.dispatch_state === "queued") return false; const at = Number(t.notified_at || t.updated_at || 0); const age = at ? Date.now() - at : Infinity;
     if (t.to_alive === "offline") return age > 2 * 60 * 1000; return age > 10 * 60 * 1000; }
   if (t.state === "claimed") return t.owner_online === false || (hasNum(t.lease_left_ms) && Number(t.lease_left_ms) <= 0); return false; }
-async function fetchTaskPages(project, { pageSize = 200, maxPages = 10 } = {}) { let offset = 0; const rows = []; const seen = new Set();
+async function fetchTaskPages(project, { pageSize = 100, maxPages = TASK_PAGE_COUNT } = {}) { let offset = 0; const rows = []; const seen = new Set();
   let total = 0; let meta = { counts: null, dispatch_health: null, has_more: false };
   for (let i = 0; i < maxPages; i++) {
     const d = await api(`/admin/p/${encodeURIComponent(project)}/tasks?limit=${pageSize}&offset=${offset}`);
@@ -1661,41 +1668,72 @@ async function fetchTaskPages(project, { pageSize = 200, maxPages = 10 } = {}) {
   }
   return { rows, total: total || rows.length, partial: (total || rows.length) > rows.length, meta };
 }
+function taskSummaryFromMeta(meta, rows, total) { const counts = meta && meta.counts && typeof meta.counts === "object" ? meta.counts : null;
+  if (!counts) return null; const n = (k) => Math.max(0, Number(counts[k] || 0)); const active = ["open", "claimed", "released", "blocked"].reduce((a, k) => a + n(k), 0);
+  return { counts, total: Math.max(Number(meta.total ?? total ?? counts.total ?? 0), n("total")), active,
+    stale_count: hasNum(meta.stale_count) ? Math.max(0, Number(meta.stale_count)) : (rows || []).filter(taskIsStale).length,
+    dispatch_health: meta.dispatch_health && Number(meta.dispatch_health.claimed ?? 0) > 0 ? meta.dispatch_health : null }; }
+function summarizeTaskMaps(map) { const counts = { total: 0, open: 0, claimed: 0, released: 0, blocked: 0, done: 0, failed: 0 };
+  let stale = 0; const dh = { claimed: 0, claimed_no_prompt: 0, not_started: 0, working: 0, oldest_claim_age_ms: 0, oldest_prompt_age_ms: 0 }; let hasDh = false;
+  for (const s of Object.values(map || {})) { if (!s) continue; for (const k of Object.keys(counts)) counts[k] += Number(s.counts?.[k] || 0);
+    stale += Number(s.stale_count || 0); const x = s.dispatch_health; if (!x || Number(x.claimed ?? 0) <= 0) continue; hasDh = true;
+    dh.claimed += Number(x.claimed || 0); dh.claimed_no_prompt += Number(x.claimed_no_prompt || 0); dh.not_started += Number(x.not_started || 0);
+    dh.working += Number(x.working || 0); dh.oldest_claim_age_ms = Math.max(dh.oldest_claim_age_ms, Number(x.oldest_claim_age_ms || 0));
+    dh.oldest_prompt_age_ms = Math.max(dh.oldest_prompt_age_ms, Number(x.oldest_prompt_age_ms || 0)); }
+  const active = ["open", "claimed", "released", "blocked"].reduce((a, k) => a + Number(counts[k] || 0), 0);
+  return { counts, total: counts.total, active, stale_count: stale, dispatch_health: hasDh ? dh : null }; }
+function syncTaskMoreButton(loaded, total, partial) { const b = document.querySelector("[data-task-more]"); if (!b) return;
+  if (current === "*") { b.disabled = true; b.textContent = "加载更多"; b.title = "全部项目视图只读，请选具体项目"; return; }
+  b.disabled = !partial || TASK_PAGE_COUNT >= 10;
+  b.textContent = !partial ? "已全部加载" : (TASK_PAGE_COUNT >= 10 ? `已载 ${loaded}/${total}` : `加载更多 (${loaded}/${total})`);
+  b.title = b.disabled ? "已加载全部（最多 10 页）" : "再加载下一页（每页 100 条）"; }
+async function loadTaskSummary() { if (!current) return; const scope = current;
+  const projects = scope === "*" ? (allProjects || []).filter((p) => p.project !== "*").map((p) => p.project) : [scope];
+  const got = await Promise.allSettled(projects.map((p) => api(`/admin/p/${encodeURIComponent(p)}/tasks?summary=1`)));
+  if (current !== scope) return; const map = {};
+  got.forEach((r, i) => { if (r.status !== "fulfilled") { console.warn("[hub] task summary failed", projects[i], r.reason); return; }
+    const d = r.value || {}; const s = taskSummaryFromMeta(d, [], Number(d.total ?? 0)); if (s) map[projects[i]] = s; });
+  TASK_SUMMARIES = map; TASK_SUMMARY = scope === "*" ? (Object.keys(map).length ? summarizeTaskMaps(map) : null) : (map[scope] || null);
+  TASK_PARTIAL = scope === "*" ? Math.max(0, projects.length - Object.keys(map).length) : 0;
+  if (TASK_SUMMARY) { BADGES.task = TASK_SUMMARY.active; updateBadges(); } renderDashboard(); }
 async function loadTasks() { const project = current;
   const isAll = project === "*"; let rows = []; let failedProjects = 0; const failedNames = []; let meta = {}; let total = 0; let partialRows = false;
   TASK_LOADED = false; TASK_PARTIAL = 0; TASK_FAILED_PROJECTS = [];
-  if (isAll) { const projects = (allProjects || []).filter((p) => p.project !== "*");
-    const got = await Promise.allSettled(projects.map((p) => api(`/admin/p/${p.project}/tasks?limit=200`)));
+  if (isAll) { const projects = (allProjects || []).filter((p) => p.project !== "*"); const summaries = {};
+    const got = await Promise.allSettled(projects.map((p) => api(`/admin/p/${p.project}/tasks?limit=100`)));
     if (current !== project) return; got.forEach((r, i) => { if (r.status !== "fulfilled") { failedProjects++; failedNames.push(projects[i]?.project);
         console.warn("[hub] task list failed", projects[i]?.project, r.reason); return; }
       const raw = r.value; const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.tasks) ? raw.tasks : null);
       if (!list) { failedProjects++; failedNames.push(projects[i]?.project); console.warn("[hub] task list bad payload", projects[i]?.project); return; }
-      rows.push(...list.map((t) => ({ ...t, project: t.project || projects[i].project }))); }); TASK_FAILED_PROJECTS = failedNames.filter(Boolean); } else { let page;
+      const summary = taskSummaryFromMeta(raw, list, Number(raw?.total ?? list.length)); if (summary) summaries[projects[i].project] = summary;
+      rows.push(...list.map((t) => ({ ...t, project: t.project || projects[i].project }))); });
+    TASK_SUMMARIES = summaries; TASK_SUMMARY = Object.keys(summaries).length ? summarizeTaskMaps(summaries) : null; TASK_FAILED_PROJECTS = failedNames.filter(Boolean); } else { let page;
     try { page = await fetchTaskPages(project);
       if (!Array.isArray(page.rows)) throw new Error("bad tasks payload"); } catch (e) { if (current !== project) return;
-      if (e instanceof AuthError) throw e; console.warn("[hub] tasks failed", e); TASK_ROWS = []; BADGES.task = 0; updateBadges(); $("taskStat").textContent = "任务读取失败";
+      if (e instanceof AuthError) throw e; console.warn("[hub] tasks failed", e); TASK_ROWS = []; TASK_SUMMARY = null; BADGES.task = 0; updateBadges(); $("taskStat").textContent = "任务读取失败";
       $("tasks").replaceChildren(emptyTableRow(8, "任务读取失败，请稍后重试")); renderDashboard(); syncBulkAvailability(); return; }
-    if (current !== project) return; rows = page.rows; total = page.total; partialRows = page.partial; meta = page.meta || {}; }
-  if (isAll && failedProjects && failedProjects === (allProjects || []).filter((p) => p.project !== "*").length) { TASK_ROWS = []; TASK_PARTIAL = failedProjects;
+    if (current !== project) return; rows = page.rows; total = page.total; partialRows = page.partial; meta = page.meta || {};
+    const summary = taskSummaryFromMeta(meta, rows, total); if (summary) { TASK_SUMMARIES = { ...TASK_SUMMARIES, [project]: summary }; } TASK_SUMMARY = summary || null; }
+  if (isAll && failedProjects && failedProjects === (allProjects || []).filter((p) => p.project !== "*").length) { TASK_ROWS = []; TASK_SUMMARY = null; TASK_PARTIAL = failedProjects;
     BADGES.task = 0; updateBadges(); $("taskStat").textContent = `任务读取失败：${failedProjects} 个项目全部未加载`; $("tasks").replaceChildren(emptyTableRow(8, "任务读取失败，请稍后重试"));
     renderDashboard(); syncBulkAvailability(); return; }
   TASK_PARTIAL = isAll ? failedProjects : 0; TASK_LOADED = true; const rank = (st) => st === "claimed" ? 0 : st === "open" ? 1 : st === "released" ? 2
     : st === "blocked" ? 3 : st === "failed" ? 4 : 5; rows.sort((a, b) => rank(a.state) - rank(b.state)
     || Number(b.updated_at ?? b.created_at ?? 0) - Number(a.updated_at ?? a.created_at ?? 0)); TASK_ROWS = rows;
-  const active = rows.filter((t) => !["done", "failed"].includes(String(t.state))).length; const staleCount = rows.filter(taskIsStale).length;
-  const unmergedCount = rows.filter((t) => Number(t.unmerged_collected ?? 0) > 0).length;
-  const dh = meta && meta.dispatch_health && Number(meta.dispatch_health.claimed ?? 0) > 0 ? meta.dispatch_health : null;
+  const summary = TASK_SUMMARY; const active = Number(summary?.active ?? rows.filter((t) => !["done", "failed"].includes(String(t.state))).length);
+  const staleCount = Number(summary?.stale_count ?? rows.filter(taskIsStale).length); const unmergedCount = rows.filter((t) => Number(t.unmerged_collected ?? 0) > 0).length;
+  const totalN = Math.max(Number(summary?.total ?? 0), Number(total ?? 0), rows.length); const dh = summary?.dispatch_health || null;
   const dhNote = dh ? ` · 派单 ${dh.claimed}（未投 ${dh.claimed_no_prompt} / 未开工 ${dh.not_started} / 在跑 ${dh.working}，最久 ${Math.round(Number(dh.oldest_claim_age_ms ?? 0) / 60000)}m）` : "";
-  const totalNote = isAll ? "" : partialRows ? `（已载 ${rows.length}/${total}）` : "";
+  const totalNote = isAll ? "" : partialRows ? `（已载 ${rows.length}/${totalN}）` : "";
   const partialNote = isAll && TASK_PARTIAL ? ` · ${TASK_PARTIAL} 个项目未加载` : ""; $("taskStat").textContent = isAll && TASK_PARTIAL
     ? `≥${active} 活跃 · ≥${rows.length} 条已加载${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""} · 全部项目（只读）${partialNote}`
     : isAll
-      ? `${active} 活跃 / 共 ${rows.length}${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""} · 全部项目（只读）${partialNote}`
-      : `${active} 活跃 / 共 ${total || rows.length}${totalNote}${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""}${dhNote}`; BADGES.task = active; updateBadges(); const keepTo = $("taskTo").value;
+      ? `${active} 活跃 / 共 ${totalN}${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""} · 全部项目（只读）${partialNote}`
+      : `${active} 活跃 / 共 ${totalN}${totalNote}${staleCount ? ` · 滞留 ${staleCount}` : ""}${unmergedCount ? ` · 未合入 ${unmergedCount}` : ""}${dhNote}`; BADGES.task = active; updateBadges(); const keepTo = $("taskTo").value;
   _setHtml($("taskTo"), taskAgentOptions(keepTo));
   if (keepTo) $("taskTo").value = keepTo; window._tasks = rows; const emptyTaskText = isAll ? "全部项目还没有任务" : "当前项目还没有任务，先在上面派一件";
   $("tasks").replaceChildren(...(rows.length ? rows.map((t) => taskRow(t, isAll)) : [emptyTableRow(8, emptyTaskText)])); reapplyFilters(); renderDashboard();
-  syncBulkAvailability(); syncTaskHoldBar(); }
+  syncBulkAvailability(); syncTaskMoreButton(rows.length, totalN, partialRows); syncTaskHoldBar(); }
 const ISSUE_STATE_LABEL = { open: "待处理", closed: "已关闭", merged: "已合并" };
 const ISSUE_PRIORITY_LABEL = { low: "低", normal: "普通", high: "高", urgent: "紧急" };
 function issueCountsOf(d, list) { const c = d && !Array.isArray(d) ? d.counts : null;
@@ -2202,20 +2240,26 @@ function renderDashboard() { if (!document.getElementById("dashTaskBar")) return
     { key: "open", label: "待领取", color: chartColor("--chart-task-open"), value: 0 }, { key: "claimed", label: "执行中", color: chartColor("--chart-task-claimed"), value: 0 },
     { key: "released", label: "待取", color: chartColor("--chart-task-released"), value: 0 }, { key: "blocked", label: "阻塞", color: chartColor("--chart-task-blocked"), value: 0 },
     { key: "failed", label: "死信", color: chartColor("--chart-task-failed"), value: 0 }, { key: "done", label: "完成", color: chartColor("--chart-task-done"), value: 0 },];
-  if (taskReady) { for (const t of (TASK_ROWS || [])) { const p = taskParts.find((x) => x.key === t.state);
+  const taskSum = TASK_SUMMARY; const taskCounts = taskSum && taskSum.counts ? taskSum.counts : null; const taskKnown = !!taskCounts || taskReady;
+  if (taskCounts) { for (const p of taskParts) p.value = Math.max(0, Number(taskCounts[p.key] || 0)); }
+  else if (taskReady) { for (const t of (TASK_ROWS || [])) { const p = taskParts.find((x) => x.key === t.state);
       if (p) p.value++; } } else { taskParts.forEach((p) => { p.unknown = true; }); }
-  const taskTotal = taskParts.reduce((a, p) => a + p.value, 0); $("dashTaskTotal").textContent = taskReady ? `${TASK_PARTIAL ? "≥" : ""}${taskTotal}` : "—";
-  renderStack($("dashTaskBar"), taskParts); renderLegend($("dashTaskLegend"), taskParts, "task"); const stale = taskReady ? (TASK_ROWS || []).filter(taskIsStale).length : 0;
+  const taskTotal = taskCounts ? Math.max(0, Number(taskCounts.total ?? taskParts.reduce((a, p) => a + p.value, 0))) : taskParts.reduce((a, p) => a + p.value, 0);
+  $("dashTaskTotal").textContent = taskKnown ? `${TASK_PARTIAL ? "≥" : ""}${taskTotal}` : "—";
+  renderStack($("dashTaskBar"), taskParts); renderLegend($("dashTaskLegend"), taskParts, "task");
+  const stale = taskCounts ? Math.max(0, Number(taskSum.stale_count ?? 0)) : (taskReady ? (TASK_ROWS || []).filter(taskIsStale).length : 0);
   const staleBtn = $("dashStale");
-  if (staleBtn) { staleBtn.hidden = !taskReady || !stale; staleBtn.textContent = current === "*" ? `滞留 ${stale} 个 · 点这里筛选` : `滞留 ${stale} 个 · 点这里筛选并回收`;
+  if (staleBtn) { staleBtn.hidden = !taskKnown || !stale; staleBtn.textContent = current === "*" ? `滞留 ${stale} 个 · 点这里筛选` : `滞留 ${stale} 个 · 点这里筛选并回收`;
     staleBtn.onclick = () => showCardFilter("任务", "task", "stale"); }
   const projStrip = $("dashProjects");
   if (projStrip) { const projects = (allProjects || []).filter((p) => p.project !== "*"); projStrip.hidden = current !== "*" || !projects.length;
     if (!projStrip.hidden) { _setHtml(projStrip, projects.map((p) => { const tasks = (TASK_ROWS || []).filter((t) => (t.project || "") === p.project);
-        const active = tasks.filter((t) => !["done", "failed"].includes(String(t.state))).length;
+        const ps = TASK_SUMMARIES?.[p.project]; const pc = ps && ps.counts ? ps.counts : null;
+        const active = pc ? ["open", "claimed", "released", "blocked"].reduce((a, k) => a + Math.max(0, Number(pc[k] || 0)), 0)
+          : tasks.filter((t) => !["done", "failed"].includes(String(t.state))).length;
         const agents = (window._agents || []).filter((a) => (a.project || "") === p.project); const online = agents.filter((a) => a.alive === "alive").length;
         const c = ISSUE_COUNTS[p.project]; const agentFailed = AGENTS_FAILED_PROJECTS.includes(p.project); const taskFailed = TASK_FAILED_PROJECTS.includes(p.project);
-        const activeText = taskReady && !taskFailed ? `${active} 活跃` : "活跃 —";
+        const activeText = (pc || (taskReady && !taskFailed)) ? `${!pc && taskFailed ? "≥" : ""}${active} 活跃` : "活跃 —";
         const onlineText = agentsReady && !agentFailed ? `${online}/${agents.length} 在线` : "在线 —";
         const issueText = c && hasNum(c.open) ? `${c.exact ? "" : "≥"}${c.open} Issue` : "Issue ?";
         return `<button class="projChip" data-goto-project="${p.project}" title="切到该项目">
@@ -2729,7 +2773,8 @@ function bindAutoRefresh() { const sel = $("autoRef");
   if (!sel) return; let saved = null;
   try { saved = localStorage.getItem("hub.autoRef"); } catch {}
   if (saved !== null) sel.value = saved; let timer = null; const arm = () => { if (timer) clearInterval(timer); timer = null; const sec = Number(sel.value);
-    if (sec > 0) timer = setInterval(() => { if (!document.body.classList.contains("locked")) refresh(); }, sec * 1000); }; sel.onchange = () => {
+    if (sec > 0) timer = setInterval(() => {
+      if (document.visibilityState === "visible" && !document.body.classList.contains("locked")) refresh(); }, sec * 1000); }; sel.onchange = () => {
     try { localStorage.setItem("hub.autoRef", sel.value); } catch {}
     arm(); refresh(); }; arm(); }
 function addFilter(card, placeholder, opts) { if (card.querySelector(".filterbar")) return;
@@ -2799,15 +2844,16 @@ function titleOf(c) { return (c.querySelector("h2")?.textContent || "").trim(); 
 function bindTabs() { const bar = $("tabs");
   if (!bar || bar.dataset.done) return; bar.dataset.done = "1"; _setHtml(bar, GROUPS.map((g) =>
     `<button data-tab="${g.id}">${g.label}<span class="cnt" data-cnt="${g.id}"></span></button>`).join(""));
-  const saved = localStorage.getItem("hub.tab") || "overview"; const apply = (id) => { ACTIVE_TAB = id; const g = GROUPS.find((x) => x.id === id) || GROUPS[0];
+  const saved = localStorage.getItem("hub.tab") || "overview"; const apply = (id) => { const prevTab = ACTIVE_TAB; ACTIVE_TAB = id; const g = GROUPS.find((x) => x.id === id) || GROUPS[0];
     cardsAll().forEach((c) => { const t = titleOf(c); const inGroup = g.cards.some((name) => t.startsWith(name));
       const anyGroup = GROUPS.some((x) => x.cards.some((n) => t.startsWith(n))); c.style.display = !anyGroup || inGroup ? "" : "none";
       if (!inGroup) c.classList.remove("maxed"); }); [...bar.querySelectorAll("button")].forEach((b) => b.classList.toggle("on", b.dataset.tab === g.id));
     localStorage.setItem("hub.tab", g.id);
     if (g.id === "msg") markMsgSeen();
-    if (g.id === "project") loadProjectHealth(); const groupCards = cardsAll().filter((c) => { const t = titleOf(c); return g.cards.some((name) => t.startsWith(name)); });
+    if (g.id === "project" && !bootReady) loadProjectHealth(); const groupCards = cardsAll().filter((c) => { const t = titleOf(c); return g.cards.some((name) => t.startsWith(name)); });
     if (groupCards.length && !groupCards.some((c) => !c.classList.contains("collapsed"))) { setCardOpen(g.cards[0], true); }
-    window.scrollTo({ top: 0 }); setTimeout(renderDashboard, 30); }; bar.onclick = (e) => { const b = e.target.closest("[data-tab]");
+    window.scrollTo({ top: 0 }); setTimeout(renderDashboard, 30);
+    if (prevTab !== g.id && bootReady && current) refresh(); }; bar.onclick = (e) => { const b = e.target.closest("[data-tab]");
     if (b) apply(b.dataset.tab); }; window.hubTab = (id) => apply(id); apply(saved); }
 function cardByTitle(name) { return [...document.querySelectorAll(".card")].find(
     (c) => (c.querySelector("h2")?.textContent || "").trim().startsWith(name)); }
@@ -2841,7 +2887,11 @@ function bindBulk() { const projCard = cardByTitle("项目管理");
     for (const id of ids) { try { await api(`/admin/p/${current}/tasks/reclaim`, "POST", { task_id: id, reason: "回收滞留任务" }); ok++;
       } catch (e) { lastErr = e?.message || String(e); console.warn("[hub] reclaim failed", id, e); } }
     showToast(`已回收 ${ok}/${ids.length} 个滞留任务${ok < ids.length && lastErr ? ` · ${lastErr}` : ""}`, 6000); await refresh(); }, true);
-  if (taskBulk) taskBulk.dataset.taskBulk = "1"; syncBulkAvailability(); }
+  if (taskBulk) taskBulk.dataset.taskBulk = "1";
+  if (taskCard && !taskCard.querySelector("[data-task-more]")) { const more = addCardBtn(taskCard, "加载更多", async () => {
+      if (current === "*" || TASK_PAGE_COUNT >= 10) return; TASK_PAGE_COUNT = Math.min(10, TASK_PAGE_COUNT + 1); await loadTasks(); }, true);
+    if (more) more.dataset.taskMore = "1"; }
+  syncBulkAvailability(); }
 function bindFoldAll() { if (document.getElementById("foldAll")) return;
   const seg = document.querySelector(".seg") || document.body; const b = document.createElement("button"); b.id = "foldAll"; b.className = "ghost";
   b.textContent = "全收"; seg.insertBefore(b, seg.querySelector("#autoRef"));
@@ -2858,7 +2908,7 @@ function bindFoldAll() { if (document.getElementById("foldAll")) return;
 async function loadMsgs() { if (!current) return;
   const project = current;
   if (project === "*") return; let d;
-  try { d = await api(`/admin/p/${project}/messages?limit=120`);
+  try { d = await api(`/admin/p/${project}/messages?limit=50`);
     if (!d || !Array.isArray(d.messages)) throw new Error("bad messages payload"); } catch (e) { if (current !== project) return;
     if (e instanceof AuthError) throw e; console.warn("[hub] messages failed", e); $("msgStat").textContent = "消息读取失败";
     _setHtml($("msgs"), `<tr><td colspan="6" class="empty">消息读取失败，请稍后重试</td></tr>`); BADGES.msg = 0; updateBadges(); return; }
@@ -2889,7 +2939,11 @@ async function loadStats(fresh = false) { if (!current) return;
   try { d = await api("/admin/stats" + (qs.toString() ? `?${qs}` : ""));
     if (!d || typeof d !== "object") throw new Error("bad stats payload"); } catch (e) { if (scope !== current) return; STATS_STATE = STATS_DATA ? "stale" : "error";
     renderStats(); return; }
-  if (scope !== current) return; STATS_DATA = d || {}; STATS_STATE = "ready"; renderStats(); }
+  if (scope !== current) return; STATS_DATA = d || {}; STATS_STATE = "ready";
+  if (d && d.submissions && hasNum(d.submissions.delivered) && ACTIVE_TAB !== "deli") BADGES.deli = Math.max(0, Number(d.submissions.delivered));
+  if (d && d.issues && hasNum(d.issues.open) && ACTIVE_TAB !== "issue") BADGES.issue = Math.max(0, Number(d.issues.open));
+  if (d && hasNum(d.enrollments_pending) && ACTIVE_TAB !== "access") BADGES.access = Math.max(0, Number(d.enrollments_pending));
+  updateBadges(); renderStats(); }
 function renderStats() { const host = $("stats");
   if (!host) return;
   if (!STATS_DATA) { _setHtml(host, `<div class="stat"><div class="k">${STATS_STATE === "error" ? "统计不可用" : "加载中"}</div><div class="v">—</div></div>`);
@@ -2934,29 +2988,26 @@ function setProjectPanels(enabled) { document.body.classList.toggle("view-all", 
   _setHtml($("msgs"), `<tr><td colspan="6" class="empty">选择具体项目查看消息流</td></tr>`); _setHtml($("sndWho"), ""); $("sndHint").textContent = "全部项目视图为只读；请选择具体项目后再发送";
   $("bHint").textContent = "全部项目视图为只读；请选择具体项目后再广播"; const alertEl = $("deliveryAlert");
   if (alertEl) alertEl.hidden = true; document.title = BASE_TITLE; BADGES.deli = 0; BADGES.msg = 0; BADGES.task = 0; updateBadges(); TASK_ROWS = []; TASK_LOADED = false;
-  TASK_PARTIAL = 0; TASK_FAILED_PROJECTS = []; SUB_ROWS = []; SUB_STATE = new Map(); SUB_COUNTS = null; lastPending = null; const ov = $("detail");
+  TASK_PARTIAL = 0; TASK_FAILED_PROJECTS = []; TASK_SUMMARIES = {}; TASK_SUMMARY = null; SUB_ROWS = []; SUB_STATE = new Map(); SUB_COUNTS = null; lastPending = null; const ov = $("detail");
   if (ov) { ov.hidden = true; ov.style.display = ""; syncSheetLock(); }
   detailAgent = null; LAST_DETAIL = null; detailReady = false; setDetailReady(false); }
+const TAB_LOADERS = {
+  overview: async (force) => { await Promise.allSettled([loadAgents(), loadStats(force), loadAnalytics(force), loadObservability(), loadTaskSummary()]); },
+  project: async (force) => { await loadProjectHealth(!!force); },
+  task: async (force) => { await Promise.allSettled([loadAgents(), loadStats(force), loadObservability()]); await loadTasks(); },
+  issue: async (force) => { await Promise.allSettled([loadAgents(), loadStats(force)]); await loadIssues(); },
+  idle: async () => { if (current !== "*") await loadIdle(); },
+  msg: async (force) => { await Promise.allSettled([loadAgents(), loadStats(force)]); if (current !== "*") await loadMsgs(); },
+  deli: async (force) => { await loadStats(force); if (current !== "*") await loadSubs(); },
+  access: async (force) => { await Promise.allSettled([loadStats(force), loadEnr(), loadWebhook(), loadSec()]); },
+};
 async function refresh(forceFresh = false) { if (!current) return;
-  const scope = current; const epoch = ++refreshEpoch;
-  const parts = [loadAgents(), loadSec(), loadStats(forceFresh), loadEnr(), loadAnalytics(forceFresh), loadObservability()];
-  if (current !== "*") parts.push(loadIdle());
-  if (current !== "*") parts.push(loadWebhook()); const results = await Promise.allSettled(parts);
-  if (current !== scope || epoch !== refreshEpoch) return; results.forEach((r, i) => { if (r.status === "rejected") console.warn("[hub] refresh part failed", i, r.reason); });
-  if (current === "*") { setProjectPanels(false);
-    try { await loadTasks(); } catch (e) { console.warn("[hub] loadTasks failed", e); }
-    try { await loadIssues(); } catch (e) { console.warn("[hub] loadIssues failed", e); }
-    return; }
-  setProjectPanels(true);
-  try { await loadTasks(); } catch (e) { console.warn("[hub] loadTasks failed", e); }
-  if (epoch !== refreshEpoch) return;
-  try { await loadIssues(); } catch (e) { if (e instanceof AuthError) throw e; console.warn("[hub] loadIssues failed", e); }
-  if (epoch !== refreshEpoch) return;
-  try { await loadSubs(); } catch (e) { if (e instanceof AuthError) throw e; console.warn("[hub] loadSubs failed", e); }
-  if (epoch !== refreshEpoch) return;
-  try { await loadMsgs(); } catch (e) { if (e instanceof AuthError) throw e; console.warn("[hub] loadMsgs failed", e); }
-  if (current !== "*" && ACTIVE_TAB === "project") { try { await loadProjectHealth(); } catch (e) { if (e instanceof AuthError) throw e;
-      console.warn("[hub] loadProjectHealth failed", e); } } }
+  if (document.visibilityState === "hidden" && !forceFresh) { PENDING_LIVE_REFRESH = true; return; }
+  refreshEpoch++; lastRefreshStartedAt = Date.now();
+  if (current === "*") setProjectPanels(false); else setProjectPanels(true);
+  const loader = TAB_LOADERS[ACTIVE_TAB] || TAB_LOADERS.overview;
+  try { await loader(!!forceFresh); } catch (e) {
+    if (e instanceof AuthError) throw e; console.warn("[hub] refresh failed", e); } }
 $("proj").onchange = (e) => { const next = e.target.value;
   if (!next || next === current) return; activateProject(next); refresh(); }; const msgTable = $("msgs");
 if (msgTable) msgTable.addEventListener("click", (e) => { const row = e.target.closest("tr[data-seq]");
@@ -2968,8 +3019,11 @@ function paintLive(on, note, why) { const el = $("liveDot"); if (!el) return;
   if (mark) mark.textContent = on ? "●" : "○";
   if (text) text.textContent = on ? "实时" : (why || (liveMode === "ws" ? "连接中…" : "轮询")); el.classList.toggle("live-on", on);
   el.classList.toggle("live-alert", !on && /重连|超时|失败/.test(why || "")); el.title = note + (on ? "（点击切到轮询）" : "（点击尝试实时）"); }
-function scheduleRefresh(forceFresh = false) { clearTimeout(liveTimer);
-  liveTimer = setTimeout(() => refresh(forceFresh), 400); }
+function scheduleRefresh(forceFresh = false) { if (document.visibilityState === "hidden") { PENDING_LIVE_REFRESH = true; return; }
+  if (liveTimer) return;
+  const wait = Math.max(400, 3000 - (Date.now() - lastRefreshStartedAt));
+  liveTimer = setTimeout(() => { liveTimer = null;
+    if (document.visibilityState === "hidden") { PENDING_LIVE_REFRESH = true; return; } refresh(forceFresh); }, wait); }
 function detachLive(ws) { if (!ws) return;
   ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null; }
 function clearLiveTimers() { if (liveRetryTimer) { clearTimeout(liveRetryTimer); liveRetryTimer = null; }
@@ -3003,7 +3057,10 @@ const liveEl = $("liveDot");
 if (liveEl) liveEl.onclick = () => { if (liveMode === "ws" && !liveWs) { connectLive(); return; }
   liveMode = liveMode === "ws" ? "poll" : "ws"; localStorage.setItem("hub.live", liveMode); connectLive(); };
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && liveMode === "ws" && current && current !== "*" && !liveWs) connectLive(); });
+  if (document.visibilityState === "visible") {
+    if (liveMode === "ws" && current && current !== "*" && !liveWs) connectLive();
+    if (PENDING_LIVE_REFRESH) { PENDING_LIVE_REFRESH = false; scheduleRefresh(); }
+  } });
 window.addEventListener("online", () => { if (liveMode === "ws" && current && current !== "*" && !liveWs) connectLive(); });
 window.addEventListener("offline", () => { clearLiveTimers();
   if (liveWs) { const ws = liveWs; liveWs = null; detachLive(ws); try { ws.close(); } catch {} }
@@ -3270,7 +3327,7 @@ document.addEventListener("click", async (e) => { const el = e.target;
   if (diag.includes("sess=false") && !diag.includes("id=")) {  }
   await fetch("/console/whoami", { credentials: "same-origin" }).then((r) => r.json()).catch(() => null);
   try { const step = (name, fn) => { try { fn(); } catch (e) { console.error("[hub]", name, e); } }; step("decorate", decorateCards); step("foldall", bindFoldAll);
-    step("tabs", bindTabs); step("filters", bindFilters); step("autoref", bindAutoRefresh); await loadProjects(); await refresh(); unlock(); } catch (e) {
+    step("tabs", bindTabs); step("filters", bindFilters); step("autoref", bindAutoRefresh); await loadProjects(); bootReady = true; await refresh(); unlock(); } catch (e) {
     if (e instanceof AuthError) lock("需要登录：请完成 Cloudflare Access 登录，或输入 admin token。"); else lock("连接失败：" + e.message); } })(); const purgeEl = $("btnPurge");
 if (purgeEl) purgeEl.onclick = async () => { try { const regs = await navigator.serviceWorker.getRegistrations();
     await Promise.all(regs.map((r) => r.unregister())); const keys = await caches.keys(); await Promise.all(keys.map((k) => caches.delete(k))); } catch {}

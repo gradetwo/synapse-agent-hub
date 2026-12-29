@@ -73,7 +73,7 @@ export class Client { private opts: Required<ClientOptions>;
       try { host = new URL(opts.endpoint).hostname.toLowerCase(); } catch { host = ""; }
       if (!["localhost", "127.0.0.1", "::1", "[::1]"].includes(host))
         throw new Error("refuse plaintext http; use https"); }
-    this.opts = {...opts, stateDir: opts.stateDir || join(homedir(), ".synapse-agent"), heartbeatS: opts.heartbeatS || 60, } as Required<ClientOptions>;
+    this.opts = {...opts, stateDir: opts.stateDir || join(homedir(), ".synapse-agent"), heartbeatS: opts.heartbeatS || 120, } as Required<ClientOptions>;
     mkdirSync(this.opts.stateDir, { recursive: true }); this.loadErrorOutbox(); this.installExceptionHooks(); }
   static init(opts: { endpoint: string; project: string; token: string; agentId?: string; stateDir?: string }): Client { if (!opts.token) throw new Error("init 需要 token");
     const stateDir = opts.stateDir ?? join(homedir(), ".synapse-agent"); const agentId = opts.agentId ?? `agent-${Math.random().toString(16).slice(2, 8)}`;

@@ -166,7 +166,7 @@ class TaskLease:
             self.c._active_task_clear(self.task_id)
             self.c.work(Work(state="idle"))
 class Client:
-    def __init__(self, endpoint: str, project: str, token: str, agent_id: str, state_dir: Path | None = None, heartbeat_s: int = 60):
+    def __init__(self, endpoint: str, project: str, token: str, agent_id: str, state_dir: Path | None = None, heartbeat_s: int = 120):
         self.endpoint = endpoint.rstrip("/")
         self.project = project
         self._token = token
@@ -204,7 +204,7 @@ class Client:
             if legacy.exists(): cfg_path = legacy
         cfg = json.loads(cfg_path.read_text())
         token = os.environ.get("SYNAPSE_TOKEN") or os.environ.get("YANSHI_TOKEN") or cfg["token"]
-        c = cls(cfg["endpoint"], cfg["project"], token, cfg["agent_id"], state_dir=cfg.get("state_dir"), heartbeat_s=int(cfg.get("heartbeat_s", 60)))
+        c = cls(cfg["endpoint"], cfg["project"], token, cfg["agent_id"], state_dir=cfg.get("state_dir"), heartbeat_s=int(cfg.get("heartbeat_s", 120)))
         if auto: c.start_heartbeat()
         return c
     @classmethod

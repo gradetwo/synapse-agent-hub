@@ -21,16 +21,16 @@ def detect(agent_id: str | None = None) -> dict:
     host = forced if forced in ("cloud", "local") else ("cloud" if cloud_marker else "local")
     ws_blocked = (os.environ.get("SYNAPSE_NO_WS") or os.environ.get("YANSHI_NO_WS")) == "1"
     if ws_blocked or runtime == "ci": transport, heartbeat, poll, probe, queue = "poll", 120, 10, 0, 50
-    elif runtime == "doubao" and host == "local": transport, heartbeat, poll, probe, queue = "ws", 30, 4, 4, 200
-    elif runtime == "doubao": transport, heartbeat, poll, probe, queue = "ws", 30, 3, 4, 200
-    elif runtime == "workerbody": transport, heartbeat, poll, probe, queue = "ws", 60, 5, 4, 500
-    elif host == "cloud": transport, heartbeat, poll, probe, queue = "ws", 45, 4, 4, 300
-    else: transport, heartbeat, poll, probe, queue = "ws", 60, 5, 4, 200
+    elif runtime == "doubao" and host == "local": transport, heartbeat, poll, probe, queue = "ws", 120, 4, 4, 200
+    elif runtime == "doubao": transport, heartbeat, poll, probe, queue = "ws", 120, 3, 4, 200
+    elif runtime == "workerbody": transport, heartbeat, poll, probe, queue = "ws", 120, 5, 4, 500
+    elif host == "cloud": transport, heartbeat, poll, probe, queue = "ws", 120, 4, 4, 300
+    else: transport, heartbeat, poll, probe, queue = "ws", 120, 5, 4, 200
     reasons = {
-        ("doubao", "cloud"): "豆包云会话：长连优先，心跳 30s",
-        ("doubao", "local"): "豆包本地：长连优先，心跳 30s",
-        ("workerbody", "cloud"): "WorkerBody：队列大、心跳 60s",
-        ("workerbody", "local"): "WorkerBody：队列大、心跳 60s",
+        ("doubao", "cloud"): "豆包云会话：长连优先，心跳 120s",
+        ("doubao", "local"): "豆包本地：长连优先，心跳 120s",
+        ("workerbody", "cloud"): "WorkerBody：队列大、心跳 120s",
+        ("workerbody", "local"): "WorkerBody：队列大、心跳 120s",
         ("ci", "cloud"): "CI 短生命周期：轮询 + 10s 间隔",
         ("ci", "local"): "CI 短生命周期：轮询 + 10s 间隔",
         ("generic", "cloud"): "通用云机：长连优先，失败回退轮询",

@@ -10,8 +10,8 @@ export function detectProfile(agentId = ""): Profile { let runtime: Profile["run
     forced === "cloud" || forced === "local" ? forced
     : (inContainer() || has("KUBERNETES", "CF_", "AWS_", "ALIYUN", "TENCENT", "VERCEL", "GOOGLE_CLOUD")) ? "cloud" : "local";
   const wsBlocked = (process.env.SYNAPSE_NO_WS ?? process.env.YANSHI_NO_WS) === "1"; let transport: Profile["transport"] = "ws";
-  let heartbeatS = 60, pollMs = 5000, probeMs = 4000, queueMax = 200;
+  let heartbeatS = 120, pollMs = 5000, probeMs = 4000, queueMax = 200;
   if (wsBlocked || runtime === "ci") { transport = "poll"; heartbeatS = 120; pollMs = 10000; probeMs = 0; queueMax = 50; }
-  else if (runtime === "doubao") { heartbeatS = 30; pollMs = host === "local" ? 4000 : 3000; }
-  else if (runtime === "workerbody") { heartbeatS = 60; pollMs = 5000; queueMax = 500; } else if (host === "cloud") { heartbeatS = 45; pollMs = 4000; queueMax = 300; }
+  else if (runtime === "doubao") { heartbeatS = 120; pollMs = host === "local" ? 4000 : 3000; }
+  else if (runtime === "workerbody") { heartbeatS = 120; pollMs = 5000; queueMax = 500; } else if (host === "cloud") { heartbeatS = 120; pollMs = 4000; queueMax = 300; }
   return { runtime, host, wsBlocked, transport, heartbeatS, pollMs, probeMs, queueMax, reason: wsBlocked ? "YANSHI_NO_WS=1：强制轮询" : `${runtime}/${host}：长连优先，失败回退轮询`, }; }

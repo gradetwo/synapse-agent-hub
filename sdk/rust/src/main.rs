@@ -181,7 +181,7 @@ fn parse_cli_argv(argv: Vec<String>) -> (String, HashMap<String, String>) { let 
             .unwrap_or_default(); let agent_id = map.get("agent").cloned().or_else(|| saved["agent_id"].as_str().map(|s| s.to_string())).unwrap_or_else(|| "rust-agent".into());
         let role = map.get("role").cloned().or_else(|| saved["role"].as_str().map(|s| s.to_string())).or_else(|| std::env::var("SYNAPSE_AGENT_ROLE").ok())
             .map(|s| s.trim().to_ascii_lowercase()).filter(|s| matches!(s.as_str(), "agent" | "admin" | "observer")).unwrap_or_else(|| "agent".into());
-        let heartbeat_s = map.get("heartbeat").and_then(|s| s.parse().ok()).or_else(|| saved["heartbeat_s"].as_u64()).unwrap_or(60); let window_app = map.get("app").cloned()
+        let heartbeat_s = map.get("heartbeat").and_then(|s| s.parse().ok()).or_else(|| saved["heartbeat_s"].as_u64()).unwrap_or(120); let window_app = map.get("app").cloned()
             .or_else(|| saved["window_app"].as_str().map(|s| s.to_string())).unwrap_or_default(); let window_conversation = map.get("conversation").cloned()
             .or_else(|| map.get("window-conversation").cloned()).or_else(|| saved["window_conversation"].as_str().map(|s| s.to_string())).or_else(|| std::env::var("SYNAPSE_WINDOW_CONVERSATION").ok())
             .filter(|s| !s.trim().is_empty()).unwrap_or_default(); let window_forward = map.get("window").map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
