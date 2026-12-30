@@ -796,13 +796,19 @@ paths:
         '200': { description: '{ agent_id, project, role, scopes, server_version }' }
   /p/{project}/issues:
     get:
-      summary: 普通 agent 查询 open 未指派 Issue
-      description: 只返回 status=open 且 task_id IS NULL 的 Issue，按创建时间升序；需要 issues.read。
+      summary: 普通 agent 查询 Issue（默认 open 未指派）
+      description: 默认只返回 status=open 且 task_id IS NULL 的 Issue，按 created_at 升序；需要 issues.read。可按 status/state、task_id、claimable、include_tracked、order 筛选，并用 limit+offset 分页遍历全部可见 Issue（total/has_more 判断是否还有下一页）。
       parameters:
         - $ref: '#/components/parameters/Project'
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: status, in: query, schema: { type: string, enum: [open, closed, merged, all], default: open }, description: '也接受别名 state' }
+        - { name: task_id, in: query, schema: { type: string }, description: 按关联任务过滤 }
+        - { name: claimable, in: query, schema: { type: string, enum: ['1'] }, description: 1 表示只返回可认领的未指派 Issue }
+        - { name: include_tracked, in: query, schema: { type: string, enum: ['1'] }, description: 1 表示 open 也包含已转任务的 Issue }
+        - { name: order, in: query, schema: { type: string, enum: [asc, desc], default: asc }, description: 按 created_at 排序 }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
       responses:
-        '200': { description: '返回 issues[]（issue_id/title/body/status/priority/labels/reporter/created_at/updated_at），count、limit' }
+        '200': { description: '返回 { issues[]（含 issue_id/title/body/status/priority/labels/reporter/task_id/merged_into/created_at/updated_at/closed_at）, count, total, limit, offset, status, has_more, next_offset }；total 为当前筛选条件下的总数，翻页时 offset 递增（或用 next_offset）直到 has_more=false / next_offset=null' }
         '403': { description: 缺少 issues.read }
     post:
       summary: 上报 Issue（所有 agent 默认可上报）
@@ -1421,14 +1427,17 @@ paths:
         '422': { description: task_ids_required / too_many_tasks / bad_task_id }
   /admin/p/{project}/issues:
     get:
-      summary: Issue 台账
+      summary: Issue 台账（支持完整分页）
+      description: 按 updated_at DESC、issue_id ASC 稳定排序；用 limit+offset 翻页遍历全部 Issue（不会只截断到最新 200 条）。counts 始终是项目全量状态计数，total 是当前 status 筛选下的行数；循环请求直到 has_more=false（或 next_offset=null）即可拿到全部。查询参数非法时返回 422 bad_status。
       parameters:
         - $ref: '#/components/parameters/Project'
-        - { name: status, in: query, schema: { type: string, enum: [open, closed, merged] } }
+        - { name: status, in: query, schema: { type: string, enum: [open, closed, merged, all], default: all } }
         - { name: limit, in: query, schema: { type: integer, default: 100, minimum: 1, maximum: 200 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0, minimum: 0 } }
       responses:
         '200':
-          description: '{ issues: Issue[], counts: { open, closed, merged } }；counts 固定包含三个键，空项目返回 0 而不是 {}'
+          description: '{ issues: Issue[], counts: { open, closed, merged }, count, total, limit, offset, status, has_more, next_offset }；counts 固定包含三个键，空项目返回 0 而不是 {}；next_offset 为下一页 offset，无更多时为 null'
+        '422': { description: bad_status }
   /admin/p/{project}/issues/{issueId}/close:
     post:
       summary: 关闭 Issue

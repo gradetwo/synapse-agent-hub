@@ -24,9 +24,10 @@ export class Admin { constructor(private c: AdminHost) {}
       broadcast_id: id ?? `bc-${Date.now()}`, title: title || "(无标题)", body, kind, action_required: { kind, ack_required: ack }, }); }
   submissions(state?: string): Promise<any[]> { const q = state ? `/submissions?state=${encodeURIComponent(state)}` : "/submissions";
     return this.c.reqGet(this.p(q)).then((r) => Array.isArray(r) ? r : (r.submissions ?? [])); }
-  issues(status?: string, limit?: number): Promise<any> { const q: string[] = [];
+  issues(status?: string, limit?: number, offset?: number): Promise<any> { const q: string[] = [];
     if (status) q.push(`status=${encodeURIComponent(status)}`);
-    if (limit != undefined) q.push(`limit=${limit}`); return this.c.reqGet(this.p(`/issues${q.length ? `?${q.join("&")}` : ""}`)); }
+    if (limit != undefined) q.push(`limit=${limit}`);
+    if (offset != undefined) q.push(`offset=${offset}`); return this.c.reqGet(this.p(`/issues${q.length ? `?${q.join("&")}` : ""}`)); }
   issueClose(issueId: string, reason = "管理员关闭"): Promise<any> { return this.c.reqPost(this.p(`/issues/${encodeURIComponent(issueId)}/close`), { reason }); }
   issueReopen(issueId: string): Promise<any> { return this.c.reqPost(this.p(`/issues/${encodeURIComponent(issueId)}/reopen`), {}); }
   issueMerge(issueId: string, into: string): Promise<any> { return this.c.reqPost(this.p(`/issues/${encodeURIComponent(issueId)}/merge`), { into }); }

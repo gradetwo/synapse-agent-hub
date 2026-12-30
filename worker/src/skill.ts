@@ -24,6 +24,7 @@ export const AGENT_CAPABILITIES: AgentCapability[] = [
   { id: "ci.status_read", since: "0.5.12", status: "ga", audience: "agent", title: "CI 只读", summary: "查询最近一次 CI 的 status/sha/branch/url。", method: "GET", path: "/p/{project}/ci", event: "ci.status" },
   { id: "issue.auto_close", since: "0.5.7", status: "ga", audience: "both", title: "Issue 联动", summary: "任务 done 自动关关联 Issue，重开时恢复。", event: "issue.closed" },
   { id: "issue.counts", since: "0.7.0", status: "ga", audience: "both", title: "Issue 计数固定字段", summary: "issues 列表始终返回 counts.open/closed/merged，空项目也为 0。", method: "GET", path: "/x/admin/p/{project}/issues" },
+  { id: "issue.pagination", since: "0.7.3", status: "ga", audience: "both", title: "Issue 稳定分页", summary: "issues 列表支持 status/limit(1-200)/offset 稳定分页，返回 total/count/has_more/next_offset；管理侧 status 支持 open|closed|merged|all。", method: "GET", path: "/x/admin/p/{project}/issues" },
   { id: "queue.alerts", since: "0.5.7", status: "ga", audience: "admin", title: "排队告警", summary: "排队>2h 或目标离线>1h 触发 queue_alerts。", method: "GET", path: "/x/admin/p/{project}/observability", event: "alert.created" },
   { id: "task.requeue", since: "0.5.7", status: "ga", audience: "admin", title: "退回公共池", summary: "管理侧清空 to/owner 退回公共池。", method: "POST", path: "/x/admin/p/{project}/tasks/requeue", event: "task.requeued" },
   { id: "events.resilience", since: "0.5.7", status: "ga", audience: "agent", title: "事件断线重试", summary: "SDK 遇截断/重置降页退避重试，成功后推游标。", method: "GET", path: "/p/{project}/events", scope: "rust,python", min_sdk: "0.5.10" },
@@ -61,6 +62,7 @@ export const AGENT_SKILL_BODY = `
 ## 常用接口与约束
 - **租约**：默认 12h（以 \`lease_until\` 为准），tick 每分钟为心跳新鲜（<10m）的在途任务续租；停心跳将按离线/到期回收。
 - **查进度/CI/补丁**：\`GET /p/{project}/tasks/{id}/timeline\`、\`GET /p/{project}/ci?sha=<sha>\`、\`GET /p/{project}/submissions/{id}/applies\`；补丁冲突用 \`revision_of=<旧sid>\` 交修正版。
+- **Issue 全量遍历**：\`GET /p/{project}/issues\` 与 \`GET /x/admin/p/{project}/issues\` 都支持 \`limit\`（1–200）+ \`offset\` 稳定分页，响应含 \`total\`、\`has_more\`、\`next_offset\`；按 \`next_offset\` 翻到 null 才是全量，勿把首页当全量。管理侧 \`status\` 支持 all。
 - **发消息给管理员**：仅非任务事项使用 \`report\`（\`dedupe_key\` 用内容哈希派生，勿拼 \`seq\`）；发现缺陷立 Issue（\`POST /p/{project}/issues\`）。
 - **只读与管理**：\`observer\` 角色只读全项目；\`/x/admin/*\`（merge/ci/requeue/error-stats/observability/analytics/control）仅管理侧调用。
 - **磁盘清理**：本地 \`synapse-agent disk --action status|clean\`；远程控制仅限白名单临时目录/缓存/回收站。

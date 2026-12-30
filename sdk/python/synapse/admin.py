@@ -59,11 +59,12 @@ class Admin:
         payload = {"task_id": task_id, "reason": reason}
         if force: payload["force"] = True
         return self._post("/tasks/reclaim", payload)
-    def issues(self, status: str = "", limit: int | None = None) -> dict:
+    def issues(self, status: str = "", limit: int | None = None, offset: int | None = None) -> dict:
         from urllib.parse import urlencode
         q: dict[str, str] = {}
         if status: q["status"] = status
         if limit is not None: q["limit"] = str(limit)
+        if offset is not None: q["offset"] = str(offset)
         suffix = f"/issues?{urlencode(q)}" if q else "/issues"
         return self._get(suffix)
     def issue_close(self, issue_id: str, reason: str = "管理员关闭") -> dict:

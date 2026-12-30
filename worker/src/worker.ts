@@ -1005,17 +1005,7 @@ async function admin(req: Request, env: Env, url: URL) { const path = url.pathna
       if (action === "tasks/reassign" && dr.ok && b.to) { const warning = await taskLoadWarning(stub, String(b.to));
         if (warning) d.warning = warning; }
       return Response.json(d, { status: dr.status }); }
-    if (action === "issues" && req.method === "GET") { const status = String(url.searchParams.get("status") ?? "").trim();
-      if (status && !["open", "closed", "merged"].includes(status)) return err(422, "bad_status"); const rawLimit = Number(url.searchParams.get("limit") ?? 100);
-      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, rawLimit)) : 100; const where = status ? "project = ? AND status = ?" : "project = ?";
-      const vals: any[] = status ? [project, status] : [project]; const rows = await env.DB.prepare(
-        `SELECT issue_id, title, body, status, priority, labels, reporter, task_id,
-                merged_into, close_reason, closed_by, created_at, updated_at, closed_at
-           FROM issues WHERE ${where} ORDER BY updated_at DESC LIMIT ?`
-      ).bind(...vals, limit).all<any>(); const countRows = await env.DB.prepare("SELECT status, COUNT(*) AS n FROM issues WHERE project = ? GROUP BY status").bind(project).all<any>();
-      const counts: Record<string, number> = { open: 0, closed: 0, merged: 0 };
-      for (const r of countRows.results ?? []) { const k = String(r.status ?? ""); if (k in counts) counts[k] = Number(r.n ?? 0); }
-      return json({ issues: rows.results ?? [], counts }); }
+    if (action === "issues" && req.method === "GET") return listAdminIssues(env, project, url);
     const issueAction = action.match(/^issues\/([A-Za-z0-9._:-]{1,128})(?:\/(close|reopen|merge|dispatch))?$/);
     if (issueAction && req.method === "POST") { const [, issueId, op] = issueAction;
       if (!op) return err(405, "method_not_allowed"); const row = await env.DB.prepare("SELECT * FROM issues WHERE project = ? AND issue_id = ?").bind(project, issueId).first<any>();
@@ -1512,6 +1502,31 @@ function receiptTemplate(project: string, url: URL) { const base = String(url.se
       ? ["base", "branch", "commit", "logs"] : ["base", "branch", "commit", "box", "fmt", "clippy", "tests", "logs"],
     note: docLike ? "文档单：fmt/clippy/tests 写 n/a 即可，不会被要求填测试数字；logs/artifacts 里写的路径必须随交付上传（refs 文件名或 zip 内条目），否则提交会被 422。" : "把占位符替换成实际值；commit/base 用 7-64 位十六进制，base 必须等于提交的 base_sha；与 patch 一起放到 refs。logs/artifacts 里写的路径必须随交付上传，否则提交会被 422。", use: { submit: { method: "POST", path: `/p/${project}/submissions` }, skill: { method: "GET", path: "/skill#交付格式" }, },
   }); }
+async function listAdminIssues(env: Env, project: string, url: URL) {
+  const rawStatus = String(url.searchParams.get("status") ?? "").trim().toLowerCase();
+  if (rawStatus && !["open", "closed", "merged", "all"].includes(rawStatus))
+    return err(422, "bad_status", { hint: "status 可选 open / closed / merged / all；不传等同 all" });
+  const status = rawStatus || "all";
+  const rawLimit = Number(url.searchParams.get("limit") ?? 100);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 100;
+  const rawOffset = Number(url.searchParams.get("offset") ?? 0);
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+  const where = status === "all" ? "project = ?" : "project = ? AND status = ?";
+  const vals: any[] = status === "all" ? [project] : [project, status];
+  const totalRow = await env.DB.prepare(`SELECT COUNT(*) AS n FROM issues WHERE ${where}`).bind(...vals).first<any>();
+  const rows = await env.DB.prepare(
+    `SELECT issue_id, title, body, status, priority, labels, reporter, task_id,
+            merged_into, close_reason, closed_by, created_at, updated_at, closed_at
+       FROM issues WHERE ${where} ORDER BY updated_at DESC, issue_id ASC LIMIT ? OFFSET ?`
+  ).bind(...vals, limit, offset).all<any>();
+  const countRows = await env.DB.prepare("SELECT status, COUNT(*) AS n FROM issues WHERE project = ? GROUP BY status").bind(project).all<any>();
+  const counts: Record<string, number> = { open: 0, closed: 0, merged: 0 };
+  for (const r of countRows.results ?? []) { const k = String(r.status ?? ""); if (k in counts) counts[k] = Number(r.n ?? 0); }
+  const issues = rows.results ?? []; const total = Number(totalRow?.n ?? issues.length);
+  const nextOffset = offset + issues.length < total ? offset + issues.length : null;
+  return json({ issues, counts, count: issues.length, total, limit, offset, status,
+    has_more: nextOffset !== null, next_offset: nextOffset });
+}
 async function listOpenIssues(env: Env, project: string, url: URL) { const rawLimit = Number(url.searchParams.get("limit") ?? 50);
   const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, rawLimit)) : 50; const rawOffset = Number(url.searchParams.get("offset") ?? 0);
   const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
@@ -1528,9 +1543,10 @@ async function listOpenIssues(env: Env, project: string, url: URL) { const rawLi
                   merged_into, close_reason, closed_by, created_at, updated_at, closed_at`;
   const totalRow = await env.DB.prepare(`SELECT COUNT(*) AS n FROM issues WHERE ${where}`).bind(...params).first<any>(); const rows = await env.DB.prepare(
     `SELECT ${fields} FROM issues WHERE ${where}
-      ORDER BY created_at ${order} LIMIT ? OFFSET ?`
+      ORDER BY created_at ${order}, issue_id ${order} LIMIT ? OFFSET ?`
   ).bind(...params, limit, offset).all<any>(); const issues = rows.results ?? []; const total = Number(totalRow?.n ?? issues.length);
-  return json({ issues, count: issues.length, total, limit, offset, status, has_more: offset + issues.length < total }); }
+  const nextOffset = offset + issues.length < total ? offset + issues.length : null;
+  return json({ issues, count: issues.length, total, limit, offset, status, has_more: nextOffset !== null, next_offset: nextOffset }); }
 async function projectCiStatus(env: Env, project: string, url: URL) { const stub = env.PROJECT_ROOM.get(env.PROJECT_ROOM.idFromName("v9:" + project));
   const r = await stub.fetch(new Request("https://do/ci/status", { headers: { "content-type": "application/json" }, })); const d: any = await r.json().catch(() => ({ ci: null }));
   const requested = String(url.searchParams.get("sha") ?? "").trim().toLowerCase();

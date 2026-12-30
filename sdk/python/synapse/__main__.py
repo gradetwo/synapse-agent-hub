@@ -36,7 +36,7 @@ def cmd_issue_take(a):
     return 0
 def cmd_issues(a):
     c = Client.from_config(auto=False)
-    print(json.dumps(c.as_admin().issues(status=a.status or "", limit=a.limit), ensure_ascii=False, indent=2))
+    print(json.dumps(c.as_admin().issues(status=a.status or "", limit=a.limit, offset=a.offset), ensure_ascii=False, indent=2))
     return 0
 def cmd_claim_next(a):
     c = Client.from_config(auto=False)
@@ -103,8 +103,9 @@ def main(argv=None):
     issue_take.add_argument("--issue", dest="issue_id", required=True)
     issue_take.set_defaults(fn=cmd_issue_take)
     issues = sub.add_parser("issues", help="查看 Issue 台账（需 admin token）")
-    issues.add_argument("--status", choices=["", "open", "closed", "merged"], default="")
+    issues.add_argument("--status", choices=["", "open", "closed", "merged", "all"], default="")
     issues.add_argument("--limit", type=int, default=100)
+    issues.add_argument("--offset", type=int, default=None)
     issues.set_defaults(fn=cmd_issues)
     cn = sub.add_parser("claim-next", help="原子领取下一个任务（定向优先，再公共池）")
     cn.set_defaults(fn=cmd_claim_next)

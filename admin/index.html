@@ -802,7 +802,7 @@ font-size:12px;line-height:1.2;white-space:nowrap;touch-action:manipulation}
 </div> </div> <div class="scopeHint" id="whLast"></div> </div> <div class="card"> <h2>Issue <span class="muted" id="issueStat"></span></h2>
 <div class="muted" style="font-size:11px;margin:-2px 0 6px"> 所有 agent 可上报；关闭 / 合并 / 重新打开 / 派发任务仅管理员可操作。任务完成会自动关闭来源 Issue。 </div> <table> <thead><tr>
 <th>Issue</th><th>状态</th><th>优先级</th><th>报告者</th><th>关联任务</th><th>更新</th><th>操作</th> </tr></thead>
-<tbody id="issues"><tr><td colspan="7" class="empty">暂无 Issue</td></tr></tbody> </table> </div> <div class="card"> <h2>交付箱 <span class="muted" id="subStat"></span></h2>
+<tbody id="issues"><tr><td colspan="7" class="empty">暂无 Issue</td></tr></tbody> </table> <div class="row" id="issuePager" style="margin-top:8px;align-items:center;gap:8px"> <button class="ghost mini" id="btnIssuePrev" type="button">上一页</button> <span class="muted" id="issuePageInfo"></span> <button class="ghost mini" id="btnIssueNext" type="button">下一页</button> </div> </div> <div class="card"> <h2>交付箱 <span class="muted" id="subStat"></span></h2>
 <table> <thead><tr> <th>提交</th><th>任务</th><th>来源</th><th>类型</th><th>状态</th><th>裁决</th><th>时间</th><th>操作</th> </tr></thead>
 <tbody id="subs"><tr><td colspan="8" class="empty">暂无交付</td></tr></tbody> </table> </div> <div class="card"> <h2>消息流 <span class="muted" id="msgStat"></span></h2> <table>
 <thead><tr><th class="num">seq</th><th>topic</th><th>来自</th><th>收件</th><th>摘要</th><th>时间</th></tr></thead>
@@ -938,6 +938,11 @@ let ISSUE_PARTIAL = 0;
 let ISSUE_LOAD_ERROR = false;
 let ISSUE_FAILED_PROJECTS = [];
 let ISSUE_COUNTS = {};
+let ISSUE_OFFSET = 0;
+let ISSUE_TOTAL = 0;
+let ISSUE_NEXT_OFFSET = null;
+let ISSUE_LIMIT = 100;
+let ISSUE_LOAD_SEQ = 0;
 let SUB_COUNTS = null;
 let OBS = null;
 let SUB_STATE = new Map();
@@ -1222,7 +1227,7 @@ function activateProject(project) { if (!project || project === current) return;
   if (sel) sel.value = project;
   try { localStorage.setItem("hub.project", project); } catch {}
   updateScopeLabel(); IDLE_CFG_DIRTY = false; IDLE_CONFIG = null; IDLE_ROWS = []; lastPending = null; SUB_ROWS = []; SUB_STATE = new Map(); SUB_COUNTS = null; TASK_ROWS = [];
-  ISSUE_ROWS = []; ISSUE_COUNTS = {}; MSG_ROWS = []; PROJECT_HEALTH = null; window._agents = []; AGENTS_LOADED = false; AGENTS_PARTIAL = 0; AGENTS_FAILED_PROJECTS = [];
+  ISSUE_ROWS = []; ISSUE_COUNTS = {}; ISSUE_OFFSET = 0; ISSUE_TOTAL = 0; ISSUE_NEXT_OFFSET = null; ISSUE_LOAD_SEQ++; MSG_ROWS = []; PROJECT_HEALTH = null; window._agents = []; AGENTS_LOADED = false; AGENTS_PARTIAL = 0; AGENTS_FAILED_PROJECTS = [];
   TASK_LOADED = false; TASK_PARTIAL = 0; TASK_FAILED_PROJECTS = []; TASK_PAGE_COUNT = 1; TASK_SUMMARIES = {}; TASK_SUMMARY = null; PENDING_LIVE_REFRESH = false;
   ISSUE_PARTIAL = 0; ISSUE_FAILED_PROJECTS = []; ISSUE_LOAD_ERROR = false; ANALYTICS_STATE = "loading";
   ANALYTICS = {}; STATS_DATA = null; STATS_STATE = "loading"; OBS = null; BADGES.task = 0; BADGES.deli = 0; BADGES.msg = 0; BADGES.issue = 0; BADGES.access = 0;
@@ -1742,36 +1747,61 @@ function issueCountsOf(d, list) { const c = d && !Array.isArray(d) ? d.counts : 
   for (const x of list) { const st = String(x.status || "open");
     if (st in out) out[st]++; }
   return out; }
-async function loadIssues() { const project = current;
+function syncIssuePager(loaded, total, offset, nextOffset) { const pager = $("issuePager"); if (!pager) return;
+  const prev = $("btnIssuePrev"), next = $("btnIssueNext"), info = $("issuePageInfo");
+  if (current === "*") { if (prev) prev.hidden = true; if (next) next.hidden = true;
+    if (info) info.textContent = total > loaded ? `全部项目视图仅显示各项目最新 ${ISSUE_LIMIT} 条；切到具体项目可翻页查看全部` : "";
+    pager.hidden = !info || !info.textContent; return; }
+  pager.hidden = false; if (prev) { prev.hidden = false; prev.disabled = offset <= 0; }
+  if (next) { next.hidden = false; next.disabled = nextOffset === null; }
+  if (info) info.textContent = total > 0 ? `第 ${offset + 1}–${offset + loaded} 条 / 共 ${total} 条` : "共 0 条"; }
+async function loadIssues(offset = 0) { const project = current;
   const isAll = project === "*"; let rows = []; let counts = { open: 0, closed: 0, merged: 0 }; let approx = false; let failedProjects = 0; const failedNames = [];
+  const seq = ++ISSUE_LOAD_SEQ; const reqOffset = Math.max(0, Math.floor(Number(offset) || 0));
   ISSUE_COUNTS = {}; ISSUE_ROWS = []; ISSUE_PARTIAL = 0; ISSUE_LOAD_ERROR = false; ISSUE_FAILED_PROJECTS = [];
+  let pageOffset = 0, pageTotal = 0, pageNextOffset = null;
   if (isAll) { const projects = (allProjects || []).filter((p) => p.project !== "*");
     const got = await Promise.allSettled(projects.map((p) => api(`/admin/p/${p.project}/issues`)));
-    if (current !== project) return; got.forEach((r, i) => { if (r.status !== "fulfilled") { failedProjects++; failedNames.push(projects[i]?.project);
+    if (current !== project || seq !== ISSUE_LOAD_SEQ) return; got.forEach((r, i) => { if (r.status !== "fulfilled") { failedProjects++; failedNames.push(projects[i]?.project);
         console.warn("[hub] issue list failed", projects[i]?.project, r.reason); return; }
       const d = r.value; const list = Array.isArray(d) ? d : (d && Array.isArray(d.issues) ? d.issues : null);
       if (!list) { failedProjects++; failedNames.push(projects[i]?.project); console.warn("[hub] issue list bad payload", projects[i]?.project); return; }
       const c = issueCountsOf(d, list); ISSUE_COUNTS[projects[i].project] = c;
       for (const k of ["open", "closed", "merged"]) counts[k] += c[k];
-      if (!c.exact) approx = true; rows.push(...list.map((x) => ({ ...x, project: projects[i].project }))); }); ISSUE_FAILED_PROJECTS = failedNames.filter(Boolean); } else {
+      if (!c.exact) approx = true; rows.push(...list.map((x) => ({ ...x, project: projects[i].project }))); }); ISSUE_FAILED_PROJECTS = failedNames.filter(Boolean); ISSUE_OFFSET = 0; ISSUE_TOTAL = 0; ISSUE_NEXT_OFFSET = null; } else {
     let d;
-    try { d = await api(`/admin/p/${project}/issues`);
-      if (!Array.isArray(d) && !(d && Array.isArray(d.issues))) throw new Error("bad issues payload"); } catch (e) { if (current !== project) return;
-      if (e instanceof AuthError) throw e; console.warn("[hub] issues failed", e); ISSUE_LOAD_ERROR = true; BADGES.issue = 0; updateBadges(); $("issueStat").textContent = "Issue 读取失败";
-      renderIssueRows(); renderDashboard(); return; }
-    if (current !== project) return; rows = Array.isArray(d) ? d : (d.issues || []); const c = issueCountsOf(d, rows); ISSUE_COUNTS[project] = c;
-    counts = { open: c.open, closed: c.closed, merged: c.merged }; approx = !c.exact; }
+    try { d = await api(`/admin/p/${encodeURIComponent(project)}/issues?limit=${ISSUE_LIMIT}&offset=${reqOffset}`);
+      if (!Array.isArray(d) && !(d && Array.isArray(d.issues))) throw new Error("bad issues payload"); } catch (e) { if (current !== project || seq !== ISSUE_LOAD_SEQ) return;
+      if (e instanceof AuthError) throw e; console.warn("[hub] issues failed", e); ISSUE_LOAD_ERROR = true; ISSUE_TOTAL = 0; ISSUE_NEXT_OFFSET = null; BADGES.issue = 0; updateBadges(); $("issueStat").textContent = "Issue 读取失败";
+      renderIssueRows(); syncIssuePager(0, 0, 0, null); renderDashboard(); return; }
+    if (current !== project || seq !== ISSUE_LOAD_SEQ) return; rows = Array.isArray(d) ? d : (d.issues || []); const c = issueCountsOf(d, rows); ISSUE_COUNTS[project] = c;
+    counts = { open: c.open, closed: c.closed, merged: c.merged }; approx = !c.exact;
+    pageOffset = Number.isFinite(Number(d.offset)) ? Math.max(0, Number(d.offset)) : reqOffset;
+    pageTotal = Number.isFinite(Number(d.total)) ? Math.max(rows.length, Number(d.total)) : rows.length;
+    const rawNext = d.next_offset; pageNextOffset = rawNext === null || rawNext === undefined
+      ? (pageOffset + rows.length < pageTotal ? pageOffset + rows.length : null) : Number(rawNext);
+    if (!Number.isFinite(pageNextOffset)) pageNextOffset = null;
+    ISSUE_OFFSET = pageOffset; ISSUE_TOTAL = pageTotal; ISSUE_NEXT_OFFSET = pageNextOffset;
+    if (!rows.length && reqOffset > 0 && pageTotal > 0) { const lastOffset = Math.max(0, Math.floor((pageTotal - 1) / ISSUE_LIMIT) * ISSUE_LIMIT);
+      if (lastOffset !== reqOffset) return loadIssues(lastOffset); } }
   if (isAll && failedProjects && failedProjects === (allProjects || []).filter((p) => p.project !== "*").length) { ISSUE_PARTIAL = failedProjects;
     ISSUE_LOAD_ERROR = true; ISSUE_COUNTS = {}; BADGES.issue = 0; updateBadges(); $("issueStat").textContent = `Issue 读取失败：${failedProjects} 个项目全部未加载`; renderIssueRows();
-    renderDashboard(); return; }
-  const rank = (st) => st === "open" ? 0 : st === "closed" ? 1 : 2; rows.sort((a, b) => rank(a.status) - rank(b.status)
-    || Number(b.updated_at ?? b.created_at ?? 0) - Number(a.updated_at ?? a.created_at ?? 0)); ISSUE_ROWS = rows; ISSUE_PARTIAL = isAll ? failedProjects : 0;
+    syncIssuePager(0, 0, 0, null); renderDashboard(); return; }
+  if (isAll) { const rank = (st) => st === "open" ? 0 : st === "closed" ? 1 : 2;
+    rows.sort((a, b) => rank(a.status) - rank(b.status)
+      || Number(b.updated_at ?? b.created_at ?? 0) - Number(a.updated_at ?? a.created_at ?? 0)
+      || String(a.issue_id || "").localeCompare(String(b.issue_id || ""))); }
+  ISSUE_ROWS = rows; ISSUE_PARTIAL = isAll ? failedProjects : 0;
   const prefix = (approx || ISSUE_PARTIAL) ? "≥" : ""; const open = counts.open; const total = counts.open + counts.closed + counts.merged;
+  const pageNote = !isAll && ISSUE_TOTAL > rows.length
+    ? (rows.length ? ` · 当前第 ${ISSUE_OFFSET + 1}–${ISSUE_OFFSET + rows.length} 条 / 共 ${ISSUE_TOTAL} 条` : "") : "";
   $("issueStat").textContent = `${prefix}${open} 待处理 · ${prefix}${counts.closed} 已关闭 · ${prefix}${counts.merged} 已合并 · 共 ${prefix}${total}`
     + (isAll ? " · 全部项目" : "")
     + (approx ? " · 计数只覆盖当前列表" : "")
-    + (total > rows.length ? ` · 列表仅显示 ${rows.length} 条` : "")
-    + (isAll && ISSUE_PARTIAL ? ` · ${ISSUE_PARTIAL} 个项目未加载` : ""); BADGES.issue = open; updateBadges(); renderIssueRows(); renderDashboard(); }
+    + (isAll && total > rows.length ? ` · 列表仅显示 ${rows.length} 条` : "")
+    + pageNote
+    + (isAll && ISSUE_PARTIAL ? ` · ${ISSUE_PARTIAL} 个项目未加载` : ""); BADGES.issue = open; updateBadges(); renderIssueRows();
+  syncIssuePager(rows.length, isAll ? total : ISSUE_TOTAL, ISSUE_OFFSET, ISSUE_NEXT_OFFSET); renderDashboard(); }
 async function loadIdle() { const project = current;
   if (!project || project === "*") { IDLE_ROWS = []; IDLE_CONFIG = null; $("idleStat").textContent = "选择具体项目"; $("idleHint").textContent = "";
     _setHtml($("idleAgents"), `<tr><td colspan="10" class="empty">选择具体项目查看</td></tr>`); return; }
@@ -2995,7 +3025,7 @@ const TAB_LOADERS = {
   overview: async (force) => { await Promise.allSettled([loadAgents(), loadStats(force), loadAnalytics(force), loadObservability(), loadTaskSummary()]); },
   project: async (force) => { await loadProjectHealth(!!force); },
   task: async (force) => { await Promise.allSettled([loadAgents(), loadStats(force), loadObservability()]); await loadTasks(); },
-  issue: async (force) => { await Promise.allSettled([loadAgents(), loadStats(force)]); await loadIssues(); },
+  issue: async (force) => { await Promise.allSettled([loadAgents(), loadStats(force)]); await loadIssues(ISSUE_OFFSET); },
   idle: async () => { if (current !== "*") await loadIdle(); },
   msg: async (force) => { await Promise.allSettled([loadAgents(), loadStats(force)]); if (current !== "*") await loadMsgs(); },
   deli: async (force) => { await loadStats(force); if (current !== "*") await loadSubs(); },
@@ -3161,6 +3191,9 @@ $("btnIdleSave").onclick = async () => { if (!current || current === "*") return
   try { const r = await api(`/admin/p/${current}/idle/check`, "POST", {}); showToast(`检查完成：新提醒 ${r.reminded ?? 0} 个，新上榜 ${r.flagged ?? 0} 个`, 6000); await loadIdle();
   } catch (e) { showToast(`检查失败：${e.message || e}`, 8000); } finally { $("btnIdleCheck").disabled = false; } }; $("btnWhSave").onclick = saveWebhook;
 $("btnWhTest").onclick = testWebhook;
+const issuePrevBtn = $("btnIssuePrev"), issueNextBtn = $("btnIssueNext");
+if (issuePrevBtn) issuePrevBtn.onclick = () => { if (current === "*" || ISSUE_OFFSET <= 0) return; loadIssues(Math.max(0, ISSUE_OFFSET - ISSUE_LIMIT)); };
+if (issueNextBtn) issueNextBtn.onclick = () => { if (current === "*" || ISSUE_NEXT_OFFSET === null) return; loadIssues(ISSUE_NEXT_OFFSET); };
 $("btnTaskCreate").onclick = async () => { if (current === "*") return alert("先选择具体项目再派单");
   const title = $("taskTitle").value.trim(); const body = $("taskBody").value.trim();
   if (!title) return $("taskTitle").focus(); let prefix = $("taskIdPrefix").value.trim();
