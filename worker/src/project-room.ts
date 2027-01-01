@@ -1374,6 +1374,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     // 定向任务过去只在 dispatch_state=queued 时查上限，notified 的定向单可被无限领走（muse-ext-001 一次占 19 件）。
     // 这里对所有“新 claim”统一查活跃上限，已在自己名下且租约有效的 claim 早在上面的 already 分支返回。
     if (t.state === "open" || t.state === "released" || (t.state === "claimed" && Number(t.lease_until ?? 0) < now)) {
+      if (!t.to) { const agentRec: any = await this.st.get(`agent:${b.agent_id}`).catch(() => null);
+        if (this.agentStuck(agentRec, now)) return json({ error: "agent_stuck", retryable: true,
+          hint: "本节点投递连续失败或工作面卡死，已暂停领取公共池新任务；先恢复投递（synapse-agent retry-reset 或重启节点），再 claim。",
+          delivery_health: agentRec?.delivery_health ?? null, unclaimed_since_ms: agentRec?.unclaimed_since_ms ?? null,
+          use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409); }
       const load = await this.activeTaskLoad(b.agent_id, String(t.task_id ?? t.id ?? "")); const limit = await this.activeTaskLimit(b.agent_id);
       if (load.active_tasks >= limit) return json({ error: "agent_task_limit_exceeded", active_tasks: load.active_tasks, limit, task_ids: load.task_ids, retryable: false,
         hint: "先完成或释放部分任务，再领取新任务；定向任务同样受单节点并发上限约束，不要再换个 task_id 继续领。",
@@ -1433,6 +1438,11 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
           && Number(t.lease_until ?? 0) > now).sort((a: any, b2: any) => this.compareQueue(a, b2, now))[0];
       if (active) { const r = await this.claim({ ...b, project, agent_id: agentId, task_id: taskIdOf(active) });
         const d: any = await r.json().catch(() => ({ error: "claim_bad_payload" })); return json({ ...d, single_flight: true, next_source: "already_active" }, r.status); } }
+    // 投递连续失败/工作面卡死的节点不能再领新单，否则只会占住并发位却收不到 prompt（pangzi-doubao-002 曾失败 37 次仍领走 T-FIX-2020716）。
+    if (this.agentStuck(agentRec, now)) return json({ error: "agent_stuck", retryable: true,
+      hint: "本节点投递连续失败或工作面卡死，已暂停领取新任务；先恢复投递（synapse-agent retry-reset 或重启节点），再 claim-next。",
+      delivery_health: agentRec?.delivery_health ?? null, unclaimed_since_ms: agentRec?.unclaimed_since_ms ?? null,
+      use: { mine: { method: "GET", path: `/p/${project}/tasks?mine=1` } } }, 409);
     const candidate = tasks.filter((t: any) => { if (!t || !taskIdOf(t) || t.dead_letter === true || t.hold === true) return false;
       const req = taskRequirementsOf(t); if (req && capabilityShortfall(req, agentRec).length) return false;
       if (excluded.has(taskIdOf(t))) return false;
@@ -1519,9 +1529,12 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
     const id = String(task?.task_id ?? task?.id ?? "").trim();
     if (!id) return { queued: false, error: "missing_task_id" };
     const now = Date.now(); const stored: any = await this.st.get(`task:${id}`).catch(() => null);
-    if (stored) await this.st.put(`task:${id}`, { ...stored, prompt_sent_at: stored.prompt_sent_at ?? now, updated_at: now });
     const count = Number(task?.dispatch_count ?? 0);
-    const dedupeKey = `task-dispatch:${id}:${count}`;
+    // 同一任务的重复派发会复用 dispatch_count；auto-next 再次认领时若沿用旧 dedupe_key，append 会返回旧 seq，
+    // 节点 inbox cursor 已越过该 seq 就会把新 prompt 当作重复跳过（线上 agy-apple2011 卡 4h 的根因）。
+    // 因此每次 claim 必须生成新的投递键；claim_id 在 claim() 中生成，重复调用同一 claim 时仍保持幂等。
+    const claimKey = String(task?.claim_id ?? task?.claimed_at ?? now);
+    const dedupeKey = `task-dispatch:${id}:${count}:${claimKey}`;
     try {
       const seq = await this.append({
         project, sender: "admin", topic: "task", kind: "task", to: agentId,
@@ -1532,6 +1545,7 @@ export class ProjectRoom implements DurableObject { private st: CachedStorage;
           directive: taskDirective(task, project, { source: "auto-next", claimId: task?.claim_id, leaseUntil: task?.lease_until }) },
         dedupe_key: dedupeKey,
       });
+      if (stored) await this.st.put(`task:${id}`, { ...stored, prompt_sent_at: stored.prompt_sent_at ?? now, updated_at: now });
       return { queued: true, seq, dedupe_key: dedupeKey, transport: "inbox" };
     } catch (e: any) {
       console.warn("auto-next task announcement failed", id, e?.message ?? e);
